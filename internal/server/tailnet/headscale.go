@@ -52,10 +52,15 @@ type Config struct {
 	TLSKeyFile  string
 	// STUNAddr is the UDP host:port of the embedded STUN server.
 	STUNAddr string
+	// ServerNodePort is the UDP port the server's own tsnet node binds.
+	// Zero means DefaultServerNodePort.
+	ServerNodePort uint16
 }
 
 // Tailnet is a running embedded Headscale.
 type Tailnet struct {
+	cfg     Config
+	node    nodeState
 	app     *hscontrol.Headscale
 	user    types.UserID
 	cancel  context.CancelFunc
@@ -80,7 +85,7 @@ func Start(ctx context.Context, c Config) (*Tailnet, error) {
 		return nil, fmt.Errorf("starting headscale: %w", err)
 	}
 
-	t := &Tailnet{app: app, cancel: cancel, done: make(chan struct{})}
+	t := &Tailnet{cfg: c, app: app, cancel: cancel, done: make(chan struct{})}
 	go t.serve(runCtx)
 
 	err = t.waitReady(ctx)
@@ -128,6 +133,7 @@ func (t *Tailnet) Err() error {
 // returns the error Headscale stopped with, nil after a clean stop.
 func (t *Tailnet) Close() error {
 	t.closing.Store(true)
+	t.closeNode()
 	t.cancel()
 	<-t.done
 	return t.err
