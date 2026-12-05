@@ -638,3 +638,40 @@ func TestSecondAgentRefused(t *testing.T) {
 	}
 	f.assertSocketModes()
 }
+
+// flakyGPU fails until healed, then reads as g.
+type flakyGPU struct {
+	g      gpu.GPU
+	mu     sync.Mutex
+	broken bool
+}
+
+func (f *flakyGPU) ok() bool { f.mu.Lock(); defer f.mu.Unlock(); return !f.broken }
+func (f *flakyGPU) heal()    { f.mu.Lock(); defer f.mu.Unlock(); f.broken = false }
+
+func (f *flakyGPU) Devices() ([]gpu.Device, error) {
+	if !f.ok() {
+		return nil, errors.New("nvml gone")
+	}
+	return f.g.Devices()
+}
+
+func (f *flakyGPU) Processes(u string) ([]gpu.Process, error) {
+	if !f.ok() {
+		return nil, errors.New("nvml gone")
+	}
+	return f.g.Processes(u)
+}
+
+func TestGPUUnreadableAtStartClearsWhenReadable(t *testing.T) {
+	f := newFixture(t)
+	fg := &flakyGPU{g: f.gpu, broken: true}
+	f.cfg.GPU = fg
+	f.start()
+	st := f.do(api.OpStatus)
+	if !slices.Contains(st.Holds, string(state.GPUUnreadable)) {
+		t.Fatalf("status = %+v", st)
+	}
+	fg.heal()
+	f.waitPhase(state.Lending)
+}

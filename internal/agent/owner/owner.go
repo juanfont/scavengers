@@ -67,7 +67,7 @@ func vanished(err error) bool {
 }
 
 // Loop polls every interval until ctx is done. A poll error holds the machine
-// as GPUUnreadable, and a good poll clears it. A host job not seen before
+// as GPUUnreadable, and a good poll clears that hold, whoever set it. A host job not seen before
 // sets the host jobs and calls reclaim once. Jobs ending set the host jobs
 // without reclaim.
 func Loop(ctx context.Context, interval time.Duration, poll func() ([]state.HostJob, error), m *machine.Machine, reclaim func()) {
@@ -96,7 +96,9 @@ func Loop(ctx context.Context, interval time.Duration, poll func() ([]state.Host
 			unreadable = true
 			continue
 		}
-		if unreadable {
+		// Clear the hold whoever set it: this loop, the poll before it,
+		// or an agent before a restart.
+		if _, ok := m.Snapshot().Holds[state.GPUUnreadable]; unreadable || ok {
 			if err := m.ClearHold(state.GPUUnreadable); err != nil {
 				log.Printf("owner: clear gpu-unreadable: %v", err)
 				continue

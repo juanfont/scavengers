@@ -8,7 +8,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -109,12 +108,17 @@ func runAgent(args []string) int {
 	}
 	switch *gpuKind {
 	case "nvml":
-		g, check, closeFn, err := openNVML(*procRoot)
+		open := func() (gpu.GPU, func() (bool, error), func(), error) { return openNVML(*procRoot) }
+		g, check, closeFn, err := open()
 		if err != nil {
 			// The agent still runs, so the machine is held as
-			// gpu-unreadable instead of lent blind.
-			log.Printf("nvml: %v", err)
-			cfg.GPU = unreadable{err}
+			// gpu-unreadable instead of lent blind, until a retry opens
+			// NVML.
+			log.Printf("nvml: %v, retrying every %s", err, retryEvery)
+			r := newRetryGPU(open, err, time.Now)
+			defer r.Close()
+			cfg.GPU = r
+			cfg.DriverCheck = r.DriverCheck
 			break
 		}
 		defer closeFn()
@@ -180,15 +184,4 @@ func tenantPIDs(cri *runtime.CRI, procRoot string) []int {
 		}
 	}
 	return pids
-}
-
-// unreadable is the GPU when NVML cannot be opened: every read fails.
-type unreadable struct{ err error }
-
-func (u unreadable) Devices() ([]gpu.Device, error) {
-	return nil, errors.Join(errors.New("gpu unreadable"), u.err)
-}
-
-func (u unreadable) Processes(string) ([]gpu.Process, error) {
-	return nil, errors.Join(errors.New("gpu unreadable"), u.err)
 }

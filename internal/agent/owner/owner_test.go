@@ -92,10 +92,17 @@ func (f *loopFixture) poll() ([]state.HostJob, error) {
 
 func newLoop(t *testing.T) *loopFixture {
 	t.Helper()
+	return newLoopWith(t, func(*machine.Machine) {})
+}
+
+// newLoopWith runs setup on the machine before the loop starts.
+func newLoopWith(t *testing.T, setup func(*machine.Machine)) *loopFixture {
+	t.Helper()
 	m, err := machine.New(filepath.Join(t.TempDir(), "state.json"), gate.New(), time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
+	setup(m)
 	m.Start()
 	f := &loopFixture{m: m}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -162,4 +169,19 @@ func TestLoopPIDReuse(t *testing.T) {
 	if got := f.m.Snapshot().HostJobs; len(got) != 1 || got[0].StartTime != 2 {
 		t.Fatalf("host jobs = %+v", got)
 	}
+}
+
+// The poll before the loop starts (the daemon's first poll) may have set
+// gpu-unreadable. The loop's first good poll must clear it.
+func TestLoopClearsUnreadableHeldBeforeIt(t *testing.T) {
+	f := newLoopWith(t, func(m *machine.Machine) {
+		if err := m.SetHold(state.GPUUnreadable, "first poll failed"); err != nil {
+			t.Fatal(err)
+		}
+	})
+	waitFor(t, "clear", func() bool {
+		_, ok := f.m.Snapshot().Holds[state.GPUUnreadable]
+		return !ok
+	})
+	waitFor(t, "lending", func() bool { return f.m.Phase(false) == state.Lending })
 }

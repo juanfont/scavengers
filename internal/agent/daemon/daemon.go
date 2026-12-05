@@ -338,9 +338,10 @@ func (d *daemon) poll() ([]state.HostJob, error) {
 	})
 }
 
-// firstPoll does one owner poll before the gate opens. owner.Loop only
-// clears the gpu-unreadable hold it set itself, so a hold carried from
-// before a restart is cleared here when the GPU reads again.
+// firstPoll does one owner poll before the gate opens, so an unreadable
+// GPU holds the machine before it can lend. A gpu-unreadable hold, set
+// here or carried from before a restart, clears on the first good poll,
+// here or in owner.Loop.
 func (d *daemon) firstPoll() {
 	jobs, err := d.poll()
 	if err != nil {
