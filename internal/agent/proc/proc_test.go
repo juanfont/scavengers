@@ -69,3 +69,27 @@ func TestStartTimeMissing(t *testing.T) {
 		t.Fatalf("want not-exist error, got %v", err)
 	}
 }
+
+func TestCgroupPath(t *testing.T) {
+	got, err := CgroupPath("testdata", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1234.slice/cri-containerd-" + testID + ".scope"
+	if got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestCgroupPathNoV2(t *testing.T) {
+	if _, err := CgroupPath("testdata", 103); err == nil {
+		t.Fatal("want error for pid without a 0:: line")
+	}
+}
+
+func TestCgroupPathMissing(t *testing.T) {
+	_, err := CgroupPath("testdata", 999)
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("want not-exist error, got %v", err)
+	}
+}

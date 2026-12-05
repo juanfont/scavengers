@@ -1,0 +1,233 @@
+package runtime
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
+)
+
+type fakeCRI struct {
+	runtimeapi.UnimplementedRuntimeServiceServer
+
+	mu         sync.Mutex
+	containers map[string]*runtimeapi.Container
+	pids       map[string]int
+	stopped    []*runtimeapi.StopContainerRequest
+}
+
+func (f *fakeCRI) ListContainers(_ context.Context, _ *runtimeapi.ListContainersRequest) (*runtimeapi.ListContainersResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []*runtimeapi.Container
+	for _, c := range f.containers {
+		out = append(out, c)
+	}
+	return &runtimeapi.ListContainersResponse{Containers: out}, nil
+}
+
+func (f *fakeCRI) StopContainer(_ context.Context, r *runtimeapi.StopContainerRequest) (*runtimeapi.StopContainerResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stopped = append(f.stopped, r)
+	if r.ContainerId == "missing" {
+		return nil, status.Error(codes.NotFound, "no such container")
+	}
+	return &runtimeapi.StopContainerResponse{}, nil
+}
+
+func (f *fakeCRI) ContainerStatus(_ context.Context, r *runtimeapi.ContainerStatusRequest) (*runtimeapi.ContainerStatusResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c, ok := f.containers[r.ContainerId]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "no such container")
+	}
+	resp := &runtimeapi.ContainerStatusResponse{
+		Status: &runtimeapi.ContainerStatus{Id: c.Id, State: c.State},
+	}
+	if r.Verbose {
+		resp.Info = map[string]string{"info": fmt.Sprintf(`{"pid": %d, "sandboxID": "x"}`, f.pids[c.Id])}
+	}
+	return resp, nil
+}
+
+const (
+	idA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	idB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	idC = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+)
+
+func ctr(id, ns string, state runtimeapi.ContainerState) *runtimeapi.Container {
+	return &runtimeapi.Container{
+		Id:    id,
+		State: state,
+		Labels: map[string]string{
+			labelNamespace: ns,
+			labelPod:       "pod-" + id[:1],
+			labelName:      "main",
+		},
+	}
+}
+
+// startFake serves f on a unix socket and returns the socket path and a stop func.
+func startFake(t *testing.T, f *fakeCRI) (string, func()) {
+	t.Helper()
+	sock := filepath.Join(t.TempDir(), "cri.sock")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := grpc.NewServer()
+	runtimeapi.RegisterRuntimeServiceServer(s, f)
+	go func() { _ = s.Serve(l) }()
+	stop := func() { s.Stop() }
+	t.Cleanup(stop)
+	return sock, stop
+}
+
+func newFake() *fakeCRI {
+	return &fakeCRI{
+		containers: map[string]*runtimeapi.Container{
+			idA: ctr(idA, "kube-system", runtimeapi.ContainerState_CONTAINER_RUNNING),
+			idB: ctr(idB, "team-a", runtimeapi.ContainerState_CONTAINER_RUNNING),
+			idC: {Id: idC, State: runtimeapi.ContainerState_CONTAINER_RUNNING}, // no labels, not CRI
+		},
+		pids: map[string]int{idB: 4321},
+	}
+}
+
+// procRootFor writes a /proc/4321/cgroup fixture and returns the root.
+func procRootFor(t *testing.T, path string) string {
+	t.Helper()
+	root := t.TempDir()
+	dir := filepath.Join(root, "4321")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cgroup"), []byte("0::"+path+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func newCRI(t *testing.T, f *fakeCRI) (*CRI, func()) {
+	t.Helper()
+	sock, stop := startFake(t, f)
+	exempt := map[string]bool{"kube-system": true, "kube-public": true}
+	c, err := NewCRI(sock, procRootFor(t, "/kubepods.slice/x.scope"), exempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c, stop
+}
+
+func TestTenantsFiltersExempt(t *testing.T) {
+	c, _ := newCRI(t, newFake())
+	got, err := c.Tenants(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("want 1 tenant, got %+v", got)
+	}
+	want := Container{ID: idB, Namespace: "team-a", Pod: "pod-b", Name: "main", Running: true, CgroupPath: "/kubepods.slice/x.scope"}
+	if got[0] != want {
+		t.Errorf("got %+v, want %+v", got[0], want)
+	}
+}
+
+func TestStopUsesZeroTimeout(t *testing.T) {
+	f := newFake()
+	c, _ := newCRI(t, f)
+	if err := c.Stop(context.Background(), idB); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.stopped) != 1 || f.stopped[0].Timeout != 0 || f.stopped[0].ContainerId != idB {
+		t.Fatalf("stop requests: %+v", f.stopped)
+	}
+}
+
+func TestStopMissingIsNil(t *testing.T) {
+	c, _ := newCRI(t, newFake())
+	if err := c.Stop(context.Background(), "missing"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCachedSurvivesOutage(t *testing.T) {
+	c, stop := newCRI(t, newFake())
+	if c.Cached() != nil {
+		t.Fatal("Cached before any call should be nil")
+	}
+	if _, err := c.Tenants(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	if _, err := c.Tenants(context.Background()); err == nil {
+		t.Fatal("want error with the runtime down")
+	}
+	got := c.Cached()
+	if len(got) != 1 || got[0].ID != idB || got[0].CgroupPath == "" {
+		t.Fatalf("Cached after outage: %+v", got)
+	}
+}
+
+func TestState(t *testing.T) {
+	f := newFake()
+	f.containers["dddd"] = ctr("dddd", "team-a", runtimeapi.ContainerState_CONTAINER_EXITED)
+	f.containers["eeee"] = ctr("eeee", "team-a", runtimeapi.ContainerState_CONTAINER_CREATED)
+	c, _ := newCRI(t, f)
+	tests := []struct {
+		id            string
+		running, gone bool
+	}{
+		{idB, true, false},
+		{"dddd", false, true},
+		{"eeee", false, false},
+		{"missing", false, true},
+	}
+	for _, tt := range tests {
+		r, g, err := c.State(context.Background(), tt.id)
+		if err != nil {
+			t.Fatalf("%s: %v", tt.id, err)
+		}
+		if r != tt.running || g != tt.gone {
+			t.Errorf("%s: got (%v, %v), want (%v, %v)", tt.id, r, g, tt.running, tt.gone)
+		}
+	}
+}
+
+func TestKillCgroupWritesOne(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "kubepods.slice", "x.scope")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f := filepath.Join(dir, "cgroup.kill")
+	if err := os.WriteFile(f, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := KillCgroup(root, "/kubepods.slice/x.scope"); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(f)
+	if string(b) != "1" {
+		t.Errorf("cgroup.kill = %q, want 1", b)
+	}
+}
+
+func TestKillCgroupMissingIsNil(t *testing.T) {
+	if err := KillCgroup(t.TempDir(), "/gone.scope"); err != nil {
+		t.Fatalf("missing cgroup should be nil, got %v", err)
+	}
+}

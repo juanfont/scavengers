@@ -76,3 +76,18 @@ func StartTime(procRoot string, pid int) (uint64, error) {
 	}
 	return v, nil
 }
+
+// CgroupPath returns the cgroup v2 path of pid, the part after "0::" in
+// /proc/<pid>/cgroup. It is an error if there is no such line.
+func CgroupPath(procRoot string, pid int) (string, error) {
+	data, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "cgroup"))
+	if err != nil {
+		return "", err
+	}
+	for line := range strings.Lines(string(data)) {
+		if path, ok := strings.CutPrefix(strings.TrimRight(line, "\r\n"), "0::"); ok {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("proc: no cgroup v2 entry for pid %d", pid)
+}
