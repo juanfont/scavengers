@@ -1,0 +1,213 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/juanfont/scavengers/internal/agent/gate"
+)
+
+type fake struct {
+	mu     sync.Mutex
+	active map[string]bool
+	next   int
+	ends   []string
+	refuse bool
+}
+
+func newFake() *fake { return &fake{active: map[string]bool{}} }
+
+func (f *fake) phase() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.active) > 0 {
+		return "OwnerHeld"
+	}
+	return "Lending"
+}
+func (f *fake) Status() Reply                 { return Reply{OK: true, Phase: f.phase()} }
+func (f *fake) Pause() Reply                  { return Reply{OK: true, Phase: "Paused"} }
+func (f *fake) Resume() Reply                 { return Reply{OK: true} }
+func (f *fake) Release() Reply                { return Reply{OK: true} }
+func (f *fake) Reclaim(context.Context) Reply { return Reply{OK: true} }
+func (f *fake) BeginExec(ctx context.Context) (string, Reply) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.next++
+	id := string(rune('a' + f.next))
+	f.active[id] = true
+	if f.refuse {
+		return id, Reply{Error: "refused"}
+	}
+	return id, Reply{OK: true, Phase: "OwnerHeld"}
+}
+func (f *fake) EndExec(s string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.active, s)
+	f.ends = append(f.ends, s)
+}
+func (f *fake) endCount() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.ends) }
+
+func listen(t *testing.T) (net.Listener, string) {
+	t.Helper()
+	d, err := os.MkdirTemp("", "scav")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(d) })
+	p := filepath.Join(d, "s")
+	l, err := net.Listen("unix", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l, p
+}
+
+func startOwner(t *testing.T, h OwnerHandler) *Client {
+	l, p := listen(t)
+	done := make(chan error, 1)
+	go func() { done <- ServeOwner(l, h) }()
+	t.Cleanup(func() {
+		l.Close()
+		if err := <-done; err != nil {
+			t.Errorf("ServeOwner returned %v", err)
+		}
+	})
+	c, err := Dial(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func startHook(t *testing.T, admit func(gate.Admission) error) *Client {
+	l, p := listen(t)
+	done := make(chan error, 1)
+	go func() { done <- ServeHook(l, admit) }()
+	t.Cleanup(func() {
+		l.Close()
+		if err := <-done; err != nil {
+			t.Errorf("ServeHook returned %v", err)
+		}
+	})
+	c, err := Dial(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func eventually(t *testing.T, ok func() bool) {
+	t.Helper()
+	for i := 0; i < 200; i++ {
+		if ok() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("condition not met")
+}
+
+func TestAdmitShutRefuses(t *testing.T) {
+	var got gate.Admission
+	c := startHook(t, func(a gate.Admission) error { got = a; return gate.ErrShut })
+	rep, err := c.Do(Request{Op: "admit", ID: "c1", Namespace: "ns", Pod: "p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.OK || rep.Error != gate.ErrShut.Error() {
+		t.Fatalf("rep = %+v", rep)
+	}
+	if got.ID != "c1" || got.Namespace != "ns" || got.Pod != "p" {
+		t.Fatalf("admission = %+v", got)
+	}
+	c2 := startHook(t, func(gate.Admission) error { return nil })
+	if rep, _ := c2.Do(Request{Op: "admit"}); !rep.OK {
+		t.Fatalf("rep = %+v", rep)
+	}
+}
+
+func TestHookUnknownOp(t *testing.T) {
+	c := startHook(t, func(gate.Admission) error { return errors.New("x") })
+	rep, err := c.Do(Request{Op: "status"})
+	if err != nil || rep.OK || rep.Error != "unknown op" {
+		t.Fatalf("rep = %+v err = %v", rep, err)
+	}
+}
+
+func TestExecSessionEndsOnClose(t *testing.T) {
+	f := newFake()
+	c := startOwner(t, f)
+	release, rep, err := c.Exec(context.Background())
+	if err != nil || !rep.OK {
+		t.Fatalf("rep = %+v err = %v", rep, err)
+	}
+	if st, _ := c.Do(Request{Op: "status"}); st.Phase != "OwnerHeld" {
+		t.Fatalf("phase = %q", st.Phase)
+	}
+	if f.endCount() != 0 {
+		t.Fatal("ended early")
+	}
+	release()
+	release()
+	eventually(t, func() bool { return f.endCount() == 1 })
+	time.Sleep(50 * time.Millisecond)
+	if f.endCount() != 1 {
+		t.Fatalf("EndExec called %d times", f.endCount())
+	}
+	if st, _ := c.Do(Request{Op: "status"}); st.Phase != "Lending" {
+		t.Fatalf("phase = %q", st.Phase)
+	}
+}
+
+func TestTwoExecSessions(t *testing.T) {
+	f := newFake()
+	c := startOwner(t, f)
+	r1, _, err := c.Exec(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, _, err := c.Exec(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1()
+	eventually(t, func() bool { return f.endCount() == 1 })
+	if st, _ := c.Do(Request{Op: "status"}); st.Phase != "OwnerHeld" {
+		t.Fatalf("phase after first close = %q", st.Phase)
+	}
+	r2()
+	eventually(t, func() bool { return f.phase() == "Lending" })
+}
+
+func TestHookOpsRefusedOnOwnerSocket(t *testing.T) {
+	c := startOwner(t, newFake())
+	for _, op := range []string{"admit", "bogus"} {
+		rep, err := c.Do(Request{Op: op})
+		if err != nil || rep.OK || rep.Error != "unknown op" {
+			t.Fatalf("%s: rep = %+v err = %v", op, rep, err)
+		}
+	}
+}
+
+func TestExecRefusedClosesAndEnds(t *testing.T) {
+	f := newFake()
+	f.refuse = true
+	c := startOwner(t, f)
+	release, rep, err := c.Exec(context.Background())
+	if err != nil || rep.OK || release != nil || rep.Error != "refused" {
+		t.Fatalf("rep = %+v err = %v", rep, err)
+	}
+	eventually(t, func() bool { return f.endCount() == 1 })
+	time.Sleep(50 * time.Millisecond)
+	if f.endCount() != 1 {
+		t.Fatalf("EndExec called %d times", f.endCount())
+	}
+}
