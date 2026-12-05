@@ -722,3 +722,60 @@ func TestSettledOnlyOnceCached(t *testing.T) {
 		t.Fatal("settled before the tenant was cached")
 	}
 }
+
+// A reclaim cut short by shutdown is not a failed verification: the next
+// startup verifies again. verify-failed must not be saved.
+func TestShutdownDuringReclaimNotVerifyFailed(t *testing.T) {
+	f := newFixture(t)
+	pidDir := filepath.Join(f.cfg.ProcRoot, "4242")
+	must(t, os.MkdirAll(pidDir, 0o755))
+	must(t, os.WriteFile(filepath.Join(pidDir, "cgroup"),
+		[]byte("0::/kubepods.slice/kubepods-pod1.slice/cri-containerd-"+tenantID+".scope\n"), 0o644))
+	f.gpu.Add("GPU-0", gpu.Process{PID: 4242, UsedBytes: 1 << 30, Compute: true})
+	f.rt.add(tenantID)
+	f.cfg.VerifyTimeout = time.Minute
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, f.cfg) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for !dialable(f.cfg.OwnerSocket) {
+		if time.Now().After(deadline) {
+			t.Fatal("owner socket never came up")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	f.waitPhase(state.Lending)
+
+	c, err := api.Dial(f.cfg.OwnerSocket)
+	must(t, err)
+	replied := make(chan api.Reply, 1)
+	go func() {
+		rep, _ := c.Do(api.Request{Op: api.OpReclaim})
+		replied <- rep
+	}()
+	f.waitPhase(state.Reclaiming)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return")
+	}
+	select {
+	case rep := <-replied:
+		if rep.OK {
+			t.Fatalf("reclaim cut short replied OK: %+v", rep)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("reclaim never replied")
+	}
+	st, err := state.Load(f.cfg.StatePath)
+	must(t, err)
+	if _, ok := st.Holds[state.VerifyFailed]; ok {
+		t.Fatalf("verify-failed saved on shutdown: %+v", st.Holds)
+	}
+	if _, ok := st.Holds[state.Owner]; !ok {
+		t.Fatalf("owner hold lost: %+v", st.Holds)
+	}
+}

@@ -414,7 +414,8 @@ func (d *daemon) ownerReclaim() {
 
 // reclaimLocked runs a reclaim with reclaimMu held. The caller has set a
 // hold. A failed verification quarantines the machine with verify-failed,
-// and a verified one clears that hold.
+// and a verified one clears that hold. A reclaim cut short by shutdown
+// sets nothing.
 func (d *daemon) reclaimLocked() reclaim.Result {
 	d.reclaiming.Store(true)
 	defer d.reclaiming.Store(false)
@@ -427,6 +428,12 @@ func (d *daemon) reclaimLocked() reclaim.Result {
 	}
 	if res.Err != nil {
 		d.setVerified(time.Time{})
+		if d.ctx.Err() != nil {
+			// Shutdown cut it short. The hold that started it keeps the
+			// gate shut, and the next startup reclaims and verifies.
+			log.Printf("reclaim: stopped by shutdown after %s", fmtDur(res.Phases["total"]))
+			return res
+		}
 		log.Printf("reclaim: failed after %s: %v", fmtDur(res.Phases["total"]), res.Err)
 		if err := d.m.SetHold(state.VerifyFailed, res.Err.Error()); err != nil {
 			log.Printf("reclaim: hold verify-failed: %v", err)
