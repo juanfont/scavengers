@@ -45,6 +45,8 @@ The agent holds the gate. Admissions and shutting take the same mutex, and the s
 
 ## Running it
 
+The spike's code and scripts were removed once test/integration covered them, and live on in git history. These were the commands:
+
 ```
 CGO_ENABLED=0 go build -o /some/dir/gatespike ./spike/gate
 spike/gate/node/up.sh /some/dir [airgap-images-dir]
