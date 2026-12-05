@@ -45,7 +45,7 @@ type Machine struct {
 }
 
 // New loads the state at path. A missing file starts from an empty state. A
-// corrupt one sets the UnknownState hold. Either way the result is saved, and
+// corrupt one is renamed to path.corrupt and sets the UnknownState hold. Either way the result is saved, and
 // the gate stays shut until Start. It errors only if the state cannot be
 // saved.
 func New(path string, g *gate.Gate, clock func() time.Time) (*Machine, error) {
@@ -66,8 +66,17 @@ func New(path string, g *gate.Gate, clock func() time.Time) (*Machine, error) {
 	case isMissing(err):
 		m.st = state.State{Holds: map[state.Reason]state.Hold{}}
 	default:
+		// Keep the corrupt file for a look, over any older one. If it
+		// cannot be kept, the note says so and it is replaced anyway: the
+		// replacement holds the machine.
+		note := err.Error()
+		if rerr := os.Rename(path, path+".corrupt"); rerr != nil {
+			note += ", not kept: " + rerr.Error()
+		} else {
+			note += ", kept as " + path + ".corrupt"
+		}
 		m.st = state.State{Holds: map[state.Reason]state.Hold{
-			state.UnknownState: {Since: clock(), Note: err.Error()},
+			state.UnknownState: {Since: clock(), Note: note},
 		}}
 	}
 	if err := state.Save(path, m.st); err != nil {

@@ -427,3 +427,22 @@ func TestSessionEndsUnderHostJobsBackToHostJobHold(t *testing.T) {
 	must(t, f.m.SetHostJobs(nil))
 	f.wantPhase(state.Cooldown, false)
 }
+
+// A corrupt state file is kept as <state>.corrupt before it is replaced,
+// overwriting an older one.
+func TestCorruptStateKeptAside(t *testing.T) {
+	f := newFixture(t)
+	must(t, os.WriteFile(f.path+".corrupt", []byte("older"), 0o600))
+	must(t, os.WriteFile(f.path, []byte("{not json"), 0o600))
+	f.restart()
+	got, err := os.ReadFile(f.path + ".corrupt")
+	must(t, err)
+	if string(got) != "{not json" {
+		t.Fatalf("%s.corrupt = %q", filepath.Base(f.path), got)
+	}
+	s, err := state.Load(f.path)
+	must(t, err)
+	if _, ok := s.Holds[state.UnknownState]; !ok {
+		t.Fatalf("replacement holds = %+v", s.Holds)
+	}
+}
