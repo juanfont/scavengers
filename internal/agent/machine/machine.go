@@ -19,7 +19,10 @@ import (
 // Cooldown is the quiet time after the owner leaves before lending resumes.
 const Cooldown = 10 * time.Minute
 
-const hostJobNote = "host job"
+const (
+	hostJobNote = "host job"
+	sessionNote = "session"
+)
 
 // Machine is safe for concurrent use.
 type Machine struct {
@@ -141,15 +144,21 @@ func (m *Machine) HoldOwner(note string) error {
 	return err
 }
 
-// BeginSession registers an owner session and sets the Owner hold.
+// BeginSession registers an owner session and sets the Owner hold. A
+// host-job hold becomes a session hold, keeping its start time, so a
+// restart, which loses the session, keeps the hold until release.
 func (m *Machine) BeginSession() (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.nextID++
 	id := fmt.Sprintf("s%d", m.nextID)
 	next := m.cloneLocked()
-	if _, ok := next.Holds[state.Owner]; !ok {
-		setHold(&next, state.Owner, "session", m.clock())
+	switch h, ok := next.Holds[state.Owner]; {
+	case !ok:
+		setHold(&next, state.Owner, sessionNote, m.clock())
+	case h.Note == hostJobNote:
+		h.Note = sessionNote
+		next.Holds[state.Owner] = h
 	}
 	if err := m.commit(next); err != nil {
 		return "", err
@@ -159,7 +168,8 @@ func (m *Machine) BeginSession() (string, error) {
 }
 
 // EndSession ends a session. The last one out, with no host job running,
-// clears the Owner hold and starts cooldown.
+// clears the Owner hold and starts cooldown. With host jobs running, a
+// session hold that is not carried goes back to a host-job hold.
 func (m *Machine) EndSession(id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -167,8 +177,13 @@ func (m *Machine) EndSession(id string) error {
 		return fmt.Errorf("unknown session %q", id)
 	}
 	next := m.cloneLocked()
-	if len(m.sessions) == 1 && len(next.HostJobs) == 0 && !m.carried {
-		m.endOwnerLocked(&next)
+	if len(m.sessions) == 1 && !m.carried {
+		if len(next.HostJobs) == 0 {
+			m.endOwnerLocked(&next)
+		} else if h, ok := next.Holds[state.Owner]; ok && h.Note == sessionNote {
+			h.Note = hostJobNote
+			next.Holds[state.Owner] = h
+		}
 	}
 	if err := m.commit(next); err != nil {
 		return err

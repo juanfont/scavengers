@@ -387,3 +387,43 @@ func TestHoldOwnerOverHostJobsSurvivesJobsEndingAndRestart(t *testing.T) {
 	must(t, f.m.Release())
 	f.wantPhase(state.Cooldown, false)
 }
+
+// A session that begins under a host-job hold makes the hold a session
+// hold, so a restart, which loses the session, keeps it until release.
+func TestSessionOverHostJobHoldCarriedAcrossRestart(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	must(t, f.m.SetHostJobs([]state.HostJob{{PID: 5, StartTime: 9}}))
+	since := f.m.Snapshot().Holds[state.Owner].Since
+	f.now = f.now.Add(time.Minute)
+	_, err := f.m.BeginSession()
+	must(t, err)
+	if h := f.m.Snapshot().Holds[state.Owner]; h.Note != "session" || !h.Since.Equal(since) {
+		t.Fatalf("owner hold after BeginSession = %+v, want note session since %v", h, since)
+	}
+	f.restart()
+	f.m.Start()
+	must(t, f.m.SetHostJobs(nil))
+	f.wantStillHeldAfterCooldown()
+	must(t, f.m.Release())
+	f.wantPhase(state.Cooldown, false)
+}
+
+// When the last session ends while host jobs still run, the hold is a
+// host-job hold again, so it clears when they end, even after a restart.
+func TestSessionEndsUnderHostJobsBackToHostJobHold(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	must(t, f.m.SetHostJobs([]state.HostJob{{PID: 5, StartTime: 9}}))
+	id, err := f.m.BeginSession()
+	must(t, err)
+	must(t, f.m.EndSession(id))
+	if h := f.m.Snapshot().Holds[state.Owner]; h.Note != "host job" {
+		t.Fatalf("owner hold after the session = %+v", h)
+	}
+	f.restart()
+	f.m.Start()
+	f.wantPhase(state.OwnerHeld, false)
+	must(t, f.m.SetHostJobs(nil))
+	f.wantPhase(state.Cooldown, false)
+}
