@@ -1,0 +1,589 @@
+package reclaim
+
+import (
+	"context"
+	"errors"
+	"os"
+	"slices"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/juanfont/scavengers/internal/agent/gate"
+	"github.com/juanfont/scavengers/internal/agent/gpu"
+	"github.com/juanfont/scavengers/internal/agent/gpu/fake"
+	"github.com/juanfont/scavengers/internal/agent/runtime"
+)
+
+// fakeRT is an in-memory runtime. A container is running from runningAt on,
+// until it is stopped. Stopping a container also removes its pid from the
+// GPU, if one is set.
+type fakeRT struct {
+	mu         sync.Mutex
+	ctrs       map[string]*fakeCtr
+	tenantsErr error
+	stopErr    error
+	stops      []string
+	stopHook   func(id string) // called outside the lock, before stopping
+	gpu        *fake.Fake
+}
+
+type fakeCtr struct {
+	c         runtime.Container
+	runningAt time.Time
+	stopped   bool
+	pid       int
+}
+
+func newFakeRT(g *fake.Fake) *fakeRT {
+	return &fakeRT{ctrs: map[string]*fakeCtr{}, gpu: g}
+}
+
+func (f *fakeRT) add(id string, runningAt time.Time, pid int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ctrs[id] = &fakeCtr{
+		c:         runtime.Container{ID: id, Namespace: "team", Pod: "p-" + id, Name: "c", Running: true, CgroupPath: "/kubepods/" + id},
+		runningAt: runningAt,
+		pid:       pid,
+	}
+}
+
+func (f *fakeRT) setTenantsErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tenantsErr = err
+}
+
+func (f *fakeRT) Tenants(ctx context.Context) ([]runtime.Container, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.tenantsErr != nil {
+		return nil, f.tenantsErr
+	}
+	var out []runtime.Container
+	now := time.Now()
+	for _, c := range f.ctrs {
+		if !c.stopped && !now.Before(c.runningAt) {
+			out = append(out, c.c)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeRT) Stop(ctx context.Context, id string) error {
+	if f.stopHook != nil {
+		f.stopHook(id)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stops = append(f.stops, id)
+	if f.stopErr != nil {
+		return f.stopErr
+	}
+	c, ok := f.ctrs[id]
+	if !ok {
+		return nil
+	}
+	c.stopped = true
+	if c.pid != 0 && f.gpu != nil {
+		f.gpu.Remove(c.pid)
+	}
+	return nil
+}
+
+func (f *fakeRT) State(ctx context.Context, id string) (running, gone bool, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c, ok := f.ctrs[id]
+	if !ok || c.stopped {
+		return false, true, nil
+	}
+	return !time.Now().Before(c.runningAt), false, nil
+}
+
+func (f *fakeRT) stopped() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.stops)
+}
+
+// pids maps a pid to its container, like proc.ContainerOf.
+type pids struct {
+	mu sync.Mutex
+	m  map[int]string
+}
+
+func (p *pids) set(pid int, id string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.m == nil {
+		p.m = map[int]string{}
+	}
+	p.m[pid] = id
+}
+
+func (p *pids) containerOf(pid int) (string, bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	id, ok := p.m[pid]
+	return id, ok && id != "", nil
+}
+
+// brokenGPU fails every call.
+type brokenGPU struct{ err error }
+
+func (b brokenGPU) Devices() ([]gpu.Device, error)          { return nil, b.err }
+func (b brokenGPU) Processes(string) ([]gpu.Process, error) { return nil, b.err }
+
+const dev = "GPU-0"
+
+func shutGate(t *testing.T, admitted ...string) *gate.Gate {
+	t.Helper()
+	g := gate.New()
+	g.Open()
+	for _, id := range admitted {
+		if err := g.Admit(gate.Admission{ID: id, Namespace: "team", Pod: "p-" + id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g.Shut()
+	return g
+}
+
+func deps(g *gate.Gate, rt runtime.Runtime, card gpu.GPU, p *pids) Deps {
+	return Deps{
+		Gate:        g,
+		Runtime:     rt,
+		Cached:      func() []runtime.Container { return nil },
+		Kill:        func(string) error { return nil },
+		GPU:         card,
+		ContainerOf: p.containerOf,
+		Settle:      2 * time.Second,
+		Verify:      300 * time.Millisecond,
+	}
+}
+
+func checkPhases(t *testing.T, r Result) {
+	t.Helper()
+	for _, k := range []string{"settle", "kill", "verify", "total"} {
+		if _, ok := r.Phases[k]; !ok {
+			t.Errorf("phase %q missing: %v", k, r.Phases)
+		}
+	}
+	if len(r.Phases) != 4 {
+		t.Errorf("phases = %v", r.Phases)
+	}
+}
+
+func TestSettleWaitsForInflight(t *testing.T) {
+	card := fake.New(gpu.Device{UUID: dev})
+	rt := newFakeRT(card)
+	rt.add("a", time.Now().Add(300*time.Millisecond), 100)
+	card.Add(dev, gpu.Process{PID: 100, Compute: true})
+	p := &pids{}
+	p.set(100, "a")
+	g := shutGate(t, "a")
+
+	r := Run(context.Background(), deps(g, rt, card, p))
+	if r.Err != nil {
+		t.Fatalf("err = %v", r.Err)
+	}
+	if r.Phases["settle"] < 300*time.Millisecond {
+		t.Fatalf("settle = %v, want >= 300ms", r.Phases["settle"])
+	}
+	if !slices.Equal(r.Killed, []string{"a"}) {
+		t.Fatalf("killed = %v", r.Killed)
+	}
+	if len(g.Inflight()) != 0 {
+		t.Fatalf("inflight = %v", g.Inflight())
+	}
+	checkPhases(t, r)
+}
+
+func TestSettleTimeoutIsNotAnError(t *testing.T) {
+	// The start never shows up running within Settle. Verification keeps
+	// polling it, and it settles once it runs, then gets killed.
+	card := fake.New(gpu.Device{UUID: dev})
+	rt := newFakeRT(card)
+	rt.add("a", time.Now().Add(150*time.Millisecond), 0)
+	g := shutGate(t, "a")
+	d := deps(g, rt, card, &pids{})
+	d.Settle = 50 * time.Millisecond
+	d.Verify = time.Second
+
+	r := Run(context.Background(), d)
+	if r.Err != nil {
+		t.Fatalf("err = %v", r.Err)
+	}
+	if !slices.Equal(r.Killed, []string{"a"}) {
+		t.Fatalf("killed = %v", r.Killed)
+	}
+}
+
+func TestInflightNeverSettlingFailsVerify(t *testing.T) {
+	card := fake.New(gpu.Device{UUID: dev})
+	rt := newFakeRT(card)
+	rt.add("a", time.Now().Add(time.Hour), 0)
+	g := shutGate(t, "a")
+	d := deps(g, rt, card, &pids{})
+	d.Settle = 40 * time.Millisecond
+	d.Verify = 100 * time.Millisecond
+
+	if r := Run(context.Background(), d); r.Err == nil {
+		t.Fatal("want error while a start is still in flight")
+	}
+}
+
+func TestKillHasNoGrace(t *testing.T) {
+	card := fake.New(gpu.Device{UUID: dev})
+	rt := newFakeRT(card)
+	ids := []string{"a", "b", "c", "d"}
+	for i, id := range ids {
+		rt.add(id, time.Time{}, 200+i)
+		card.Add(dev, gpu.Process{PID: 200 + i, Compute: true})
+	}
+	p := &pids{}
+	for i, id := range ids {
+		p.set(200+i, id)
+	}
+
+	// Every Stop waits until all of them have started: this passes only if
+	// they are issued in parallel, with nothing waiting in between.
+	var wg sync.WaitGroup
+	wg.Add(len(ids))
+	rt.stopHook = func(string) {
+		wg.Done()
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("stops are not issued in parallel")
+		}
+	}
+
+	r := Run(context.Background(), deps(shutGate(t), rt, card, p))
+	if r.Err != nil {
+		t.Fatalf("err = %v", r.Err)
+	}
+	got := rt.stopped()
+	slices.Sort(got)
+	if !slices.Equal(got, ids) {
+		t.Fatalf("stopped = %v", got)
+	}
+	killed := slices.Clone(r.Killed)
+	slices.Sort(killed)
+	if !slices.Equal(killed, ids) {
+		t.Fatalf("killed = %v", r.Killed)
+	}
+	if r.Phases["kill"] > 500*time.Millisecond {
+		t.Fatalf("kill took %v", r.Phases["kill"])
+	}
+	checkPhases(t, r)
+}
+
+func TestRuntimeDownFallsBackToCgroupKill(t *testing.T) {
+	card := fake.New(gpu.Device{UUID: dev})
+	rt := newFakeRT(card)
+	rt.setTenantsErr(errors.New("containerd: connection refused"))
+	card.Add(dev, gpu.Process{PID: 300, Compute: true})
+	card.Add(dev, gpu.Process{PID: 4242, Compute: true}) // the owner
+	p := &pids{}
+	p.set(300, "a")
+
+	cached := []runtime.Container{
+		{ID: "a", CgroupPath: "/kubepods/a", Running: true},
+		{ID: "b", CgroupPath: "/kubepods/b", Running: true},
+		{ID: "nopath", Running: true},
+	}
+	var mu sync.Mutex
+	var killed []string
+	d := deps(shutGate(t), rt, card, p)
+	d.Cached = func() []runtime.Container { return slices.Clone(cached) }
+	d.Kill = func(path string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if path == "" {
+			t.Error("Kill called with an empty path")
+		}
+		killed = append(killed, path)
+		if path == "/kubepods/a" {
+			card.Remove(300)
+		}
+		return nil
+	}
+
+	r := Run(context.Background(), d)
+	if r.Err != nil {
+		t.Fatalf("err = %v", r.Err)
+	}
+	mu.Lock()
+	got := slices.Clone(killed)
+	mu.Unlock()
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"/kubepods/a", "/kubepods/b"}) {
+		t.Fatalf("cgroup kills = %v", got)
+	}
+	k := slices.Clone(r.Killed)
+	slices.Sort(k)
+	if !slices.Equal(k, []string{"a", "b"}) {
+		t.Fatalf("killed = %v", r.Killed)
+	}
+	if len(rt.stopped()) != 0 {
+		t.Fatalf("Stop called with the runtime down: %v", rt.stopped())
+	}
+	checkPhases(t, r)
+}
+
+func TestRuntimeDownVerificationStillRuns(t *testing.T) {
+	// cgroup.kill did not clear the card: verification must catch it.
+	card := fake.New(gpu.Device{UUID: dev})
+	rt := newFakeRT(card)
+	rt.setTenantsErr(errors.New("down"))
+	card.Add(dev, gpu.Process{PID: 300, Compute: true})
+	p := &pids{}
+	p.set(300, "a")
+	d := deps(shutGate(t), rt, card, p)
+	d.Cached = func() []runtime.Container {
+		return []runtime.Container{{ID: "a", CgroupPath: "/kubepods/a"}}
+	}
+	d.Verify = 100 * time.Millisecond
+
+	if r := Run(context.Background(), d); r.Err == nil {
+		t.Fatal("want error: a tenant pid is still on the card")
+	}
+}
+
+func TestUnknownContainerFailsClosed(t *testing.T) {
+	// Runtime down and no cache: any container pid on the card counts.
+	card := fake.New(gpu.Device{UUID: dev})
+	rt := newFakeRT(card)
+	rt.setTenantsErr(errors.New("down"))
+	card.Add(dev, gpu.Process{PID: 300, Compute: true})
+	p := &pids{}
+	p.set(300, "mystery")
+	d := deps(shutGate(t), rt, card, p)
+	d.Verify = 100 * time.Millisecond
+
+	if r := Run(context.Background(), d); r.Err == nil {
+		t.Fatal("want error: unknown container on the card")
+	}
+}
+
+func TestVerifyIgnoresOwnerProcesses(t *testing.T) {
+	card := fake.New(gpu.Device{UUID: dev})
+	card.Add(dev, gpu.Process{PID: 4242, UsedBytes: 8 << 30, Compute: true})
+	rt := newFakeRT(card)
+
+	r := Run(context.Background(), deps(shutGate(t), rt, card, &pids{}))
+	if r.Err != nil {
+		t.Fatalf("err = %v", r.Err)
+	}
+	if len(r.Killed) != 0 {
+		t.Fatalf("killed = %v", r.Killed)
+	}
+	checkPhases(t, r)
+}
+
+func TestVerifyIgnoresNonTenantContainers(t *testing.T) {
+	// A container the runtime does not list as a tenant (an exempt one, say)
+	// is not Scav's once the tenant list is known.
+	card := fake.New(gpu.Device{UUID: dev})
+	card.Add(dev, gpu.Process{PID: 500, Compute: true})
+	p := &pids{}
+	p.set(500, "system")
+	rt := newFakeRT(card)
+
+	if r := Run(context.Background(), deps(shutGate(t), rt, card, p)); r.Err != nil {
+		t.Fatalf("err = %v", r.Err)
+	}
+}
+
+func TestVerifyIgnoresVanishedPid(t *testing.T) {
+	card := fake.New(gpu.Device{UUID: dev})
+	card.Add(dev, gpu.Process{PID: 600, Compute: true})
+	card.Add(dev, gpu.Process{PID: 601, Compute: true})
+	d := deps(shutGate(t), newFakeRT(card), card, &pids{})
+	d.ContainerOf = func(pid int) (string, bool, error) {
+		if pid == 600 {
+			return "", false, &os.PathError{Op: "open", Path: "/proc/600/cgroup", Err: syscall.ENOENT}
+		}
+		return "", false, syscall.ESRCH
+	}
+
+	if r := Run(context.Background(), d); r.Err != nil {
+		t.Fatalf("err = %v", r.Err)
+	}
+}
+
+func TestVerifyFailsOnScavProcess(t *testing.T) {
+	card := fake.New(gpu.Device{UUID: dev})
+	rt := newFakeRT(card)
+	rt.add("a", time.Time{}, 0) // stopping it leaves the pid on the card
+	card.Add(dev, gpu.Process{PID: 700, Compute: true})
+	p := &pids{}
+	p.set(700, "a")
+	d := deps(shutGate(t), rt, card, p)
+	d.Verify = 150 * time.Millisecond
+
+	start := time.Now()
+	r := Run(context.Background(), d)
+	if r.Err == nil {
+		t.Fatal("want error: tenant pid stayed on the card")
+	}
+	if time.Since(start) < 150*time.Millisecond {
+		t.Fatalf("gave up before Verify elapsed")
+	}
+	checkPhases(t, r)
+}
+
+func TestVerifyPassesOnceScavProcessLeaves(t *testing.T) {
+	card := fake.New(gpu.Device{UUID: dev})
+	rt := newFakeRT(card)
+	rt.add("a", time.Time{}, 0)
+	card.Add(dev, gpu.Process{PID: 700, Compute: true})
+	p := &pids{}
+	p.set(700, "a")
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		card.Remove(700)
+	}()
+	d := deps(shutGate(t), rt, card, p)
+	d.Verify = time.Second
+
+	if r := Run(context.Background(), d); r.Err != nil {
+		t.Fatalf("err = %v", r.Err)
+	}
+}
+
+func TestVerifyKillsLateTenant(t *testing.T) {
+	// An admitted start outlives Settle and comes up running during
+	// verification, with a pid on the card: it is killed then.
+	card := fake.New(gpu.Device{UUID: dev})
+	rt := newFakeRT(card)
+	runningAt := time.Now().Add(120 * time.Millisecond)
+	rt.add("late", runningAt, 800)
+	p := &pids{}
+	p.set(800, "late")
+	go func() {
+		time.Sleep(time.Until(runningAt))
+		card.Add(dev, gpu.Process{PID: 800, Compute: true})
+	}()
+	d := deps(shutGate(t, "late"), rt, card, p)
+	d.Settle = 30 * time.Millisecond
+	d.Verify = time.Second
+
+	r := Run(context.Background(), d)
+	if r.Err != nil {
+		t.Fatalf("err = %v", r.Err)
+	}
+	if !slices.Equal(r.Killed, []string{"late"}) {
+		t.Fatalf("killed = %v", r.Killed)
+	}
+}
+
+func TestVerifyKillsReappearingTenant(t *testing.T) {
+	// The first Stop does nothing: the tenant is still running on the next
+	// round and is stopped again.
+	card := fake.New(gpu.Device{UUID: dev})
+	rt := newFakeRT(card)
+	rt.add("a", time.Time{}, 900)
+	card.Add(dev, gpu.Process{PID: 900, Compute: true})
+	p := &pids{}
+	p.set(900, "a")
+	var mu sync.Mutex
+	first := true
+	rt.stopHook = func(string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if first {
+			first = false
+			rt.mu.Lock()
+			rt.stopErr = errors.New("transient")
+			rt.mu.Unlock()
+			return
+		}
+		rt.mu.Lock()
+		rt.stopErr = nil
+		rt.mu.Unlock()
+	}
+	d := deps(shutGate(t), rt, card, p)
+	d.Kill = nil
+	d.Verify = time.Second
+
+	r := Run(context.Background(), d)
+	if r.Err != nil {
+		t.Fatalf("err = %v", r.Err)
+	}
+	if n := len(rt.stopped()); n < 2 {
+		t.Fatalf("stops = %d, want a second one", n)
+	}
+	if !slices.Equal(r.Killed, []string{"a"}) {
+		t.Fatalf("killed = %v", r.Killed)
+	}
+}
+
+func TestNVMLErrorFailsVerify(t *testing.T) {
+	rt := newFakeRT(nil)
+	d := deps(shutGate(t), rt, brokenGPU{err: errors.New("nvml: unknown error")}, &pids{})
+	d.Verify = 100 * time.Millisecond
+
+	r := Run(context.Background(), d)
+	if r.Err == nil {
+		t.Fatal("GPU errors must never read as idle")
+	}
+	checkPhases(t, r)
+}
+
+func TestTransientNVMLErrorRetries(t *testing.T) {
+	card := fake.New(gpu.Device{UUID: dev})
+	card.FailNext(errors.New("nvml: busy"))
+	d := deps(shutGate(t), newFakeRT(card), card, &pids{})
+
+	if r := Run(context.Background(), d); r.Err != nil {
+		t.Fatalf("err = %v", r.Err)
+	}
+}
+
+func TestContextCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	d := deps(shutGate(t), newFakeRT(nil), brokenGPU{err: errors.New("x")}, &pids{})
+	d.Verify = time.Hour
+	start := time.Now()
+	r := Run(ctx, d)
+	if r.Err == nil {
+		t.Fatal("want error")
+	}
+	if time.Since(start) > time.Second {
+		t.Fatal("ignored the context")
+	}
+}
+
+func TestStopErrorFallsBackToCgroupKill(t *testing.T) {
+	card := fake.New(gpu.Device{UUID: dev})
+	rt := newFakeRT(card)
+	rt.stopErr = errors.New("stop failed")
+	rt.add("a", time.Time{}, 0)
+	var mu sync.Mutex
+	var paths []string
+	d := deps(shutGate(t), rt, card, &pids{})
+	d.Kill = func(path string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		paths = append(paths, path)
+		return nil
+	}
+
+	r := Run(context.Background(), d)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(paths) == 0 || paths[0] != "/kubepods/a" {
+		t.Fatalf("cgroup kills = %v", paths)
+	}
+	if !slices.Contains(r.Killed, "a") {
+		t.Fatalf("killed = %v", r.Killed)
+	}
+}
