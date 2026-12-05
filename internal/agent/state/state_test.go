@@ -105,3 +105,14 @@ func TestSaveFailureLeavesOldFile(t *testing.T) {
 		t.Fatalf("old file changed: %+v", got)
 	}
 }
+
+func TestLoadNullIsCorrupt(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(p, []byte("null"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Load(p)
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("err = %v, want corrupt error", err)
+	}
+}

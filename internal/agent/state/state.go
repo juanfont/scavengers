@@ -85,11 +85,14 @@ func Load(path string) (State, error) {
 	if err != nil {
 		return State{}, err
 	}
-	var s State
+	var s *State
 	if err := json.Unmarshal(b, &s); err != nil {
 		return State{}, fmt.Errorf("corrupt state file %s: %w", path, err)
 	}
-	return s, nil
+	if s == nil {
+		return State{}, fmt.Errorf("corrupt state file %s: null document", path)
+	}
+	return *s, nil
 }
 
 // Save writes the state to a temp file, fsyncs it, renames it over path and
