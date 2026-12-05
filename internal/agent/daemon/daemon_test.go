@@ -1,0 +1,421 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/juanfont/scavengers/internal/agent/api"
+	"github.com/juanfont/scavengers/internal/agent/gpu"
+	"github.com/juanfont/scavengers/internal/agent/gpu/fake"
+	"github.com/juanfont/scavengers/internal/agent/runtime"
+	"github.com/juanfont/scavengers/internal/agent/state"
+)
+
+const tenantID = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+// fakeRT is a runtime whose containers are running until stopped.
+type fakeRT struct {
+	mu       sync.Mutex
+	running  map[string]bool
+	stops    []string
+	stopHook func(id string)
+}
+
+func newFakeRT() *fakeRT { return &fakeRT{running: map[string]bool{}} }
+
+func (f *fakeRT) add(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.running[id] = true
+}
+
+func (f *fakeRT) stopped() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.stops)
+}
+
+func (f *fakeRT) Tenants(ctx context.Context) ([]runtime.Container, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []runtime.Container
+	for id, r := range f.running {
+		if r {
+			out = append(out, runtime.Container{ID: id, Namespace: "team", Pod: "p-" + id[:4], Running: true})
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeRT) Stop(ctx context.Context, id string) error {
+	if f.stopHook != nil {
+		f.stopHook(id)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.running[id] = false
+	f.stops = append(f.stops, id)
+	return nil
+}
+
+func (f *fakeRT) State(ctx context.Context, id string) (running, gone bool, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r, ok := f.running[id]
+	if !ok {
+		return false, true, nil
+	}
+	return r, !r, nil
+}
+
+type fixture struct {
+	t   *testing.T
+	cfg Config
+	rt  *fakeRT
+	gpu *fake.Fake
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	// Short paths: unix socket paths are limited to 108 bytes.
+	dir, err := os.MkdirTemp("", "scavd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	cg := filepath.Join(dir, "cg")
+	must(t, os.MkdirAll(cg, 0o755))
+	must(t, os.WriteFile(filepath.Join(cg, "cgroup.controllers"), []byte("cpu memory pids\n"), 0o644))
+	procRoot := filepath.Join(dir, "proc")
+	must(t, os.MkdirAll(procRoot, 0o755))
+
+	f := &fixture{t: t, rt: newFakeRT(), gpu: fake.New(gpu.Device{UUID: "GPU-0"})}
+	f.cfg = Config{
+		StatePath:      filepath.Join(dir, "state", "state.json"),
+		HookSocket:     filepath.Join(dir, "run", "hook.sock"),
+		OwnerSocket:    filepath.Join(dir, "run", "agent.sock"),
+		ProcRoot:       procRoot,
+		CgroupRoot:     cg,
+		GPU:            f.gpu,
+		Runtime:        f.rt,
+		OwnerInterval:  50 * time.Millisecond,
+		SettleInterval: 20 * time.Millisecond,
+		ReapInterval:   100 * time.Millisecond,
+		TickInterval:   50 * time.Millisecond,
+		SettleTimeout:  200 * time.Millisecond,
+		VerifyTimeout:  300 * time.Millisecond,
+	}
+	return f
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *fixture) persist(holds ...state.Reason) {
+	f.t.Helper()
+	st := state.State{Holds: map[state.Reason]state.Hold{}}
+	for _, r := range holds {
+		st.Holds[r] = state.Hold{Since: time.Now(), Note: "test"}
+	}
+	must(f.t, state.Save(f.cfg.StatePath, st))
+}
+
+// start runs the daemon until the test ends and waits for the owner socket.
+func (f *fixture) start() {
+	f.t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, f.cfg) }()
+	f.t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			f.t.Error("Run did not return")
+		}
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if c, err := net.Dial("unix", f.cfg.OwnerSocket); err == nil {
+			c.Close()
+			return
+		}
+		select {
+		case err := <-done:
+			f.t.Fatalf("Run returned early: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			f.t.Fatal("owner socket never came up")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func (f *fixture) do(op string) api.Reply {
+	f.t.Helper()
+	c, err := api.Dial(f.cfg.OwnerSocket)
+	must(f.t, err)
+	rep, err := c.Do(api.Request{Op: op})
+	must(f.t, err)
+	return rep
+}
+
+func (f *fixture) waitPhase(p state.Phase) api.Reply {
+	f.t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		rep := f.do(api.OpStatus)
+		if rep.Phase == string(p) {
+			return rep
+		}
+		if time.Now().After(deadline) {
+			f.t.Fatalf("phase %s, want %s (holds %v)", rep.Phase, p, rep.Holds)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func dialable(path string) bool {
+	c, err := net.Dial("unix", path)
+	if err != nil {
+		return false
+	}
+	c.Close()
+	return true
+}
+
+func TestStartupReapsBeforeOpeningGate(t *testing.T) {
+	f := newFixture(t)
+	f.persist(state.Owner)
+	f.rt.add(tenantID)
+	var mu sync.Mutex
+	var early []string
+	f.rt.stopHook = func(id string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if dialable(f.cfg.OwnerSocket) || dialable(f.cfg.HookSocket) {
+			early = append(early, id)
+		}
+	}
+	f.start()
+	if got := f.rt.stopped(); len(got) == 0 || got[0] != tenantID {
+		t.Fatalf("stops when the owner socket accepted = %v", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(early) > 0 {
+		t.Fatalf("stopped %v after a socket was already accepting", early)
+	}
+	f.waitPhase(state.OwnerHeld)
+}
+
+func TestStartRefusesWithoutCgroupV2(t *testing.T) {
+	f := newFixture(t)
+	must(t, os.Remove(filepath.Join(f.cfg.CgroupRoot, "cgroup.controllers")))
+	err := Run(context.Background(), f.cfg)
+	if err == nil || !strings.Contains(err.Error(), "scav needs cgroup v2") {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Stat(f.cfg.StatePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state touched before the cgroup check: %v", err)
+	}
+}
+
+func TestReaperKillsWhileShut(t *testing.T) {
+	t.Run("shut", func(t *testing.T) {
+		f := newFixture(t)
+		f.cfg.ReapInterval = 0 // the default, 1 s
+		f.persist(state.Admin)
+		f.start()
+		f.rt.add(tenantID)
+		deadline := time.Now().Add(2 * time.Second)
+		for !slices.Contains(f.rt.stopped(), tenantID) {
+			if time.Now().After(deadline) {
+				t.Fatal("tenant not stopped within 2 s while the gate is shut")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
+	t.Run("open", func(t *testing.T) {
+		f := newFixture(t)
+		f.start()
+		f.waitPhase(state.Lending)
+		f.rt.add(tenantID)
+		time.Sleep(500 * time.Millisecond)
+		if got := f.rt.stopped(); len(got) > 0 {
+			t.Fatalf("stopped %v with the gate open", got)
+		}
+	})
+}
+
+func TestReclaimFailureQuarantines(t *testing.T) {
+	f := newFixture(t)
+	// pid 4242 belongs to the tenant and never leaves the card.
+	pidDir := filepath.Join(f.cfg.ProcRoot, "4242")
+	must(t, os.MkdirAll(pidDir, 0o755))
+	must(t, os.WriteFile(filepath.Join(pidDir, "cgroup"),
+		[]byte("0::/kubepods.slice/kubepods-pod1.slice/cri-containerd-"+tenantID+".scope\n"), 0o644))
+	f.gpu.Add("GPU-0", gpu.Process{PID: 4242, UsedBytes: 1 << 30, Compute: true})
+	f.rt.add(tenantID)
+	f.start()
+	f.waitPhase(state.Lending)
+
+	rep := f.do(api.OpReclaim)
+	if rep.OK || rep.Error == "" {
+		t.Fatalf("reclaim reply = %+v", rep)
+	}
+	if rep.Phases["total"] == "" {
+		t.Fatalf("no phases in %+v", rep)
+	}
+	st := f.do(api.OpStatus)
+	if st.Phase != string(state.Quarantined) || !slices.Contains(st.Holds, string(state.VerifyFailed)) || !slices.Contains(st.Holds, string(state.Owner)) {
+		t.Fatalf("status = %+v", st)
+	}
+}
+
+func TestOwnerCommands(t *testing.T) {
+	f := newFixture(t)
+	f.rt.add(tenantID)
+	f.start()
+	f.waitPhase(state.Lending)
+
+	if rep := f.do(api.OpPause); !rep.OK {
+		t.Fatalf("pause = %+v", rep)
+	}
+	st := f.waitPhase(state.Quarantined)
+	if !slices.Equal(st.Holds, []string{"pause"}) {
+		t.Fatalf("holds = %v", st.Holds)
+	}
+	if rep := f.do(api.OpResume); !rep.OK {
+		t.Fatalf("resume = %+v", rep)
+	}
+	f.waitPhase(state.Lending)
+
+	rep := f.do(api.OpReclaim)
+	if !rep.OK || rep.Phases["total"] == "" {
+		t.Fatalf("reclaim = %+v", rep)
+	}
+	if _, err := time.ParseDuration(rep.Phases["total"]); err != nil {
+		t.Fatalf("total %q: %v", rep.Phases["total"], err)
+	}
+	if !slices.Contains(f.rt.stopped(), tenantID) {
+		t.Fatal("tenant not stopped by reclaim")
+	}
+	f.waitPhase(state.OwnerHeld)
+
+	if rep := f.do(api.OpRelease); !rep.OK {
+		t.Fatalf("release = %+v", rep)
+	}
+	f.waitPhase(state.Cooldown)
+}
+
+func TestExecSessionHoldsUntilClosed(t *testing.T) {
+	f := newFixture(t)
+	f.start()
+	f.waitPhase(state.Lending)
+
+	c, err := api.Dial(f.cfg.OwnerSocket)
+	must(t, err)
+	release, rep, err := c.Exec(context.Background())
+	must(t, err)
+	if !rep.OK {
+		t.Fatalf("exec = %+v", rep)
+	}
+	f.waitPhase(state.OwnerHeld)
+	release()
+	f.waitPhase(state.Cooldown)
+}
+
+func TestHookAdmitsOnlyWhileLending(t *testing.T) {
+	f := newFixture(t)
+	f.start()
+	f.waitPhase(state.Lending)
+	hc, err := api.Dial(f.cfg.HookSocket)
+	must(t, err)
+	if rep, err := hc.Do(api.Request{Op: api.OpAdmit, ID: "c1", Namespace: "team", Pod: "p"}); err != nil || !rep.OK {
+		t.Fatalf("admit while lending = %+v, %v", rep, err)
+	}
+	// c1 is unknown to the runtime, so the settle loop sees it gone.
+	deadline := time.Now().Add(2 * time.Second)
+	for f.do(api.OpStatus).Inflight != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("admission never settled")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	f.do(api.OpPause)
+	rep, err := hc.Do(api.Request{Op: api.OpAdmit, ID: "c2", Namespace: "team", Pod: "p"})
+	if err != nil || rep.OK || rep.Error == "" {
+		t.Fatalf("admit while paused = %+v, %v", rep, err)
+	}
+}
+
+func TestSocketModes(t *testing.T) {
+	f := newFixture(t)
+	f.start()
+	for path, want := range map[string]os.FileMode{f.cfg.HookSocket: 0o600, f.cfg.OwnerSocket: 0o660} {
+		fi, err := os.Stat(path)
+		must(t, err)
+		if fi.Mode().Perm() != want {
+			t.Fatalf("%s mode %v, want %v", path, fi.Mode().Perm(), want)
+		}
+	}
+}
+
+func TestDriverMismatchHolds(t *testing.T) {
+	f := newFixture(t)
+	var mu sync.Mutex
+	mismatch := true
+	f.cfg.DriverInterval = 50 * time.Millisecond
+	f.cfg.DriverCheck = func() (bool, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return mismatch, nil
+	}
+	f.start()
+	st := f.waitPhase(state.Quarantined)
+	if !slices.Contains(st.Holds, string(state.DriverMismatch)) {
+		t.Fatalf("holds = %v", st.Holds)
+	}
+	mu.Lock()
+	mismatch = false
+	mu.Unlock()
+	f.waitPhase(state.Lending)
+}
+
+func TestGPUUnreadableAtStartNeverOpens(t *testing.T) {
+	f := newFixture(t)
+	f.cfg.GPU = failingGPU{errors.New("nvml gone")}
+	// Only the poll before Start can see it in time.
+	f.cfg.OwnerInterval = time.Hour
+	f.start()
+	st := f.do(api.OpStatus)
+	if st.Phase != string(state.Quarantined) || !slices.Contains(st.Holds, string(state.GPUUnreadable)) {
+		t.Fatalf("status = %+v", st)
+	}
+}
+
+func TestGPUUnreadableHoldFromBeforeRestartClears(t *testing.T) {
+	f := newFixture(t)
+	f.persist(state.GPUUnreadable)
+	f.start()
+	f.waitPhase(state.Lending)
+}
+
+type failingGPU struct{ err error }
+
+func (g failingGPU) Devices() ([]gpu.Device, error)          { return nil, g.err }
+func (g failingGPU) Processes(string) ([]gpu.Process, error) { return nil, g.err }

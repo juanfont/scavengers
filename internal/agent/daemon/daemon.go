@@ -1,0 +1,591 @@
+// Package daemon wires the agent together: the machine and its gate, the
+// hook and owner sockets, reclaim, the owner loop, and the loops that keep
+// the gate honest.
+//
+// Startup order matters. The gate is shut from the start, and tenants left
+// over from before a restart are killed and verified gone before either
+// socket accepts. The gate opens last, when Machine.Start is called.
+package daemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log"
+	"net"
+	"os"
+	"os/user"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/juanfont/scavengers/internal/agent/api"
+	"github.com/juanfont/scavengers/internal/agent/exempt"
+	"github.com/juanfont/scavengers/internal/agent/gate"
+	"github.com/juanfont/scavengers/internal/agent/gpu"
+	"github.com/juanfont/scavengers/internal/agent/machine"
+	"github.com/juanfont/scavengers/internal/agent/nriplugin"
+	"github.com/juanfont/scavengers/internal/agent/owner"
+	"github.com/juanfont/scavengers/internal/agent/proc"
+	"github.com/juanfont/scavengers/internal/agent/reclaim"
+	"github.com/juanfont/scavengers/internal/agent/runtime"
+	"github.com/juanfont/scavengers/internal/agent/state"
+)
+
+// OwnerGroup is the group that may use the owner socket.
+const OwnerGroup = "scav"
+
+// callTimeout bounds each runtime call made outside a reclaim.
+const callTimeout = 2 * time.Second
+
+// Config is everything Run needs. Zero values take the defaults noted.
+type Config struct {
+	StatePath, HookSocket, OwnerSocket, CRISocket, NRISocket string
+	// ProcRoot defaults to /proc, CgroupRoot to /sys/fs/cgroup.
+	ProcRoot, CgroupRoot string
+	// Exempt defaults to exempt.Default().
+	Exempt map[string]bool
+	GPU    gpu.GPU
+	// Clock defaults to time.Now.
+	Clock func() time.Time
+	// DriverCheck reports a kernel and userspace driver mismatch. Nil
+	// disables the check.
+	DriverCheck func() (bool, error)
+
+	// Runtime overrides the CRI client Run would build from CRISocket.
+	// Cached goes with it and may be nil.
+	Runtime runtime.Runtime
+	Cached  func() []runtime.Container
+
+	// Loop intervals. Defaults: owner poll 2 s, settle 200 ms, reaper 1 s,
+	// tick 1 s, driver check 30 s.
+	OwnerInterval, SettleInterval, ReapInterval, TickInterval, DriverInterval time.Duration
+	// Reclaim timeouts. Defaults: settle 10 s, verify 15 s.
+	SettleTimeout, VerifyTimeout time.Duration
+}
+
+func (c Config) withDefaults() Config {
+	def := func(v *time.Duration, d time.Duration) {
+		if *v <= 0 {
+			*v = d
+		}
+	}
+	def(&c.OwnerInterval, 2*time.Second)
+	def(&c.SettleInterval, 200*time.Millisecond)
+	def(&c.ReapInterval, time.Second)
+	def(&c.TickInterval, time.Second)
+	def(&c.DriverInterval, 30*time.Second)
+	def(&c.SettleTimeout, 10*time.Second)
+	def(&c.VerifyTimeout, 15*time.Second)
+	if c.ProcRoot == "" {
+		c.ProcRoot = "/proc"
+	}
+	if c.CgroupRoot == "" {
+		c.CgroupRoot = "/sys/fs/cgroup"
+	}
+	if c.Exempt == nil {
+		c.Exempt = exempt.Default()
+	}
+	if c.Clock == nil {
+		c.Clock = time.Now
+	}
+	return c
+}
+
+type daemon struct {
+	cfg  Config
+	ctx  context.Context
+	g    *gate.Gate
+	m    *machine.Machine
+	rt   runtime.Runtime
+	deps reclaim.Deps
+
+	// reclaimMu serialises reclaims. reclaiming is true while one runs.
+	reclaimMu  sync.Mutex
+	reclaiming atomic.Bool
+	// verifiedSince is the Since of the Owner hold under which the last
+	// reclaim verified. While that same hold stands the gate has stayed
+	// shut, so the owner loop need not reclaim again. Zero means none.
+	verifiedMu    sync.Mutex
+	verifiedSince time.Time
+}
+
+// Run runs the agent until ctx is done, or a socket server fails.
+func Run(ctx context.Context, c Config) error {
+	c = c.withDefaults()
+	// (1) cgroup v2, which the cgroup.kill fallback relies on.
+	if _, err := os.Stat(filepath.Join(c.CgroupRoot, "cgroup.controllers")); err != nil {
+		return fmt.Errorf("scav needs cgroup v2: %w", err)
+	}
+	if c.GPU == nil {
+		return errors.New("no gpu backend")
+	}
+	rt, cached := c.Runtime, c.Cached
+	if rt == nil {
+		cri, err := runtime.NewCRI(c.CRISocket, c.ProcRoot, c.Exempt)
+		if err != nil {
+			return err
+		}
+		defer cri.Close()
+		rt, cached = cri, cri.Cached
+	}
+
+	// (2) The machine. The gate stays shut until Start.
+	g := gate.New()
+	m, err := machine.New(c.StatePath, g, c.Clock)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	d := &daemon{cfg: c, ctx: ctx, g: g, m: m, rt: rt}
+	d.deps = reclaim.Deps{
+		Gate:        g,
+		Runtime:     rt,
+		Cached:      cached,
+		Kill:        func(path string) error { return runtime.KillCgroup(c.CgroupRoot, path) },
+		GPU:         c.GPU,
+		ContainerOf: d.containerOf,
+		Settle:      c.SettleTimeout,
+		Verify:      c.VerifyTimeout,
+	}
+	st := m.Snapshot()
+	log.Printf("state loaded: %s, holds %v", m.Phase(false), holdNames(st))
+
+	// (3) Not lending: tenants left from before must be gone before any
+	// socket accepts.
+	if p := m.Phase(false); p != state.Lending {
+		log.Printf("startup: machine is %s, killing leftover tenants", p)
+		d.reclaimLocking()
+	}
+
+	// (4) and (5) The sockets, hook first.
+	hookL, err := listen(c.HookSocket, 0o600, "")
+	if err != nil {
+		return fmt.Errorf("hook socket: %w", err)
+	}
+	defer hookL.Close()
+	ownerL, err := listen(c.OwnerSocket, 0o660, OwnerGroup)
+	if err != nil {
+		return fmt.Errorf("owner socket: %w", err)
+	}
+	defer ownerL.Close()
+
+	var wg sync.WaitGroup
+	errc := make(chan error, 2)
+	wg.Go(func() { errc <- api.ServeHook(hookL, d.admit) })
+	wg.Go(func() { errc <- api.ServeOwner(ownerL, d) })
+
+	// (6) Loops. The first driver check and owner poll run here, so a bad
+	// driver or an unreadable GPU holds the machine before the gate opens.
+	if c.DriverCheck != nil {
+		d.checkDriver()
+		wg.Go(func() { d.every(c.DriverInterval, d.checkDriver) })
+	}
+	d.firstPoll()
+	wg.Go(func() { owner.Loop(ctx, c.OwnerInterval, d.poll, m, d.ownerReclaim) })
+	wg.Go(func() { d.every(c.SettleInterval, d.settle) })
+	wg.Go(func() { d.every(c.ReapInterval, d.reap) })
+	wg.Go(func() { d.every(c.TickInterval, d.tick) })
+	if c.NRISocket != "" {
+		wg.Go(func() { nriplugin.NewPlugin(g, c.Exempt).Run(ctx, c.NRISocket) })
+	}
+
+	// (7) Last: open the gate if the machine is lending.
+	m.Start()
+	log.Printf("agent started: %s", m.Phase(false))
+
+	var runErr error
+	select {
+	case <-ctx.Done():
+	case runErr = <-errc:
+		if runErr == nil {
+			runErr = errors.New("socket server stopped")
+		}
+		log.Printf("socket server failed: %v", runErr)
+	}
+	cancel()
+	hookL.Close()
+	ownerL.Close()
+	wg.Wait()
+	return runErr
+}
+
+// listen opens a unix socket at path with mode, replacing a stale socket
+// file. With group set it hands the socket to that group, or warns.
+func listen(path string, mode os.FileMode, group string) (net.Listener, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	switch fi, err := os.Lstat(path); {
+	case err == nil && fi.Mode()&fs.ModeSocket == 0:
+		return nil, fmt.Errorf("%s exists and is not a socket", path)
+	case err == nil:
+		if err := os.Remove(path); err != nil {
+			return nil, err
+		}
+	case !errors.Is(err, fs.ErrNotExist):
+		return nil, err
+	}
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		l.Close()
+		return nil, err
+	}
+	if group != "" {
+		chgrp(path, group)
+	}
+	return l, nil
+}
+
+func chgrp(path, group string) {
+	grp, err := user.LookupGroup(group)
+	if err != nil {
+		log.Printf("warning: group %s not found, %s is root only", group, path)
+		return
+	}
+	gid, err := strconv.Atoi(grp.Gid)
+	if err == nil {
+		err = os.Chown(path, -1, gid)
+	}
+	if err != nil {
+		log.Printf("warning: cannot give %s to group %s: %v", path, group, err)
+	}
+}
+
+// every runs f every interval until the daemon stops.
+func (d *daemon) every(interval time.Duration, f func()) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-t.C:
+			f()
+		}
+	}
+}
+
+func (d *daemon) containerOf(pid int) (string, bool, error) {
+	return proc.ContainerOf(d.cfg.ProcRoot, pid)
+}
+
+func (d *daemon) poll() ([]state.HostJob, error) {
+	return owner.Poll(d.cfg.GPU, d.containerOf, func(pid int) (uint64, error) {
+		return proc.StartTime(d.cfg.ProcRoot, pid)
+	})
+}
+
+// firstPoll does one owner poll before the gate opens. owner.Loop only
+// clears the gpu-unreadable hold it set itself, so a hold carried from
+// before a restart is cleared here when the GPU reads again.
+func (d *daemon) firstPoll() {
+	jobs, err := d.poll()
+	if err != nil {
+		log.Printf("owner: gpu unreadable: %v", err)
+		if err := d.m.SetHold(state.GPUUnreadable, err.Error()); err != nil {
+			log.Printf("owner: hold gpu-unreadable: %v", err)
+		}
+		return
+	}
+	if d.held(state.GPUUnreadable) {
+		if err := d.m.ClearHold(state.GPUUnreadable); err != nil {
+			log.Printf("owner: clear gpu-unreadable: %v", err)
+		} else {
+			log.Printf("owner: gpu readable again")
+		}
+	}
+	if len(jobs) > 0 {
+		log.Printf("owner: %d host jobs on the gpu", len(jobs))
+		if err := d.m.SetHostJobs(jobs); err != nil {
+			log.Printf("owner: set host jobs: %v", err)
+		}
+		d.ownerReclaim()
+	}
+}
+
+func (d *daemon) held(r state.Reason) bool {
+	_, ok := d.m.Snapshot().Holds[r]
+	return ok
+}
+
+// admit is the hook socket's decision.
+func (d *daemon) admit(a gate.Admission) error {
+	if err := d.g.Admit(a); err != nil {
+		p := d.m.Phase(d.reclaiming.Load())
+		log.Printf("hook: refused %s %s/%s, machine is %s", short(a.ID), a.Namespace, a.Pod, p)
+		return fmt.Errorf("machine is %s", p)
+	}
+	log.Printf("hook: admitted %s %s/%s", short(a.ID), a.Namespace, a.Pod)
+	return nil
+}
+
+// reclaimLocking runs one reclaim, waiting for any running one first.
+func (d *daemon) reclaimLocking() reclaim.Result {
+	d.reclaimMu.Lock()
+	defer d.reclaimMu.Unlock()
+	return d.reclaimLocked()
+}
+
+// ownerReclaim is the owner loop's reclaim. It skips when a reclaim is
+// running, or when the machine is still under the Owner hold a reclaim
+// already verified.
+func (d *daemon) ownerReclaim() {
+	if !d.reclaimMu.TryLock() {
+		log.Printf("owner: reclaim already running")
+		return
+	}
+	defer d.reclaimMu.Unlock()
+	if d.m.Phase(false) == state.OwnerHeld && d.stillVerified() {
+		return
+	}
+	d.reclaimLocked()
+}
+
+// reclaimLocked runs a reclaim with reclaimMu held. The caller has set a
+// hold. A failed verification quarantines the machine.
+func (d *daemon) reclaimLocked() reclaim.Result {
+	d.reclaiming.Store(true)
+	defer d.reclaiming.Store(false)
+	res := reclaim.Run(d.ctx, d.deps)
+	if len(res.Killed) > 0 {
+		log.Printf("reclaim: killed %v", shortAll(res.Killed))
+	}
+	if res.Err != nil {
+		d.setVerified(time.Time{})
+		log.Printf("reclaim: failed after %s: %v", fmtDur(res.Phases["total"]), res.Err)
+		if err := d.m.SetHold(state.VerifyFailed, res.Err.Error()); err != nil {
+			log.Printf("reclaim: hold verify-failed: %v", err)
+		}
+		return res
+	}
+	d.setVerified(d.m.Snapshot().Holds[state.Owner].Since)
+	log.Printf("reclaim: verified in %s (settle %s, kill %s, verify %s)",
+		fmtDur(res.Phases["total"]), fmtDur(res.Phases["settle"]), fmtDur(res.Phases["kill"]), fmtDur(res.Phases["verify"]))
+	return res
+}
+
+func (d *daemon) setVerified(since time.Time) {
+	d.verifiedMu.Lock()
+	defer d.verifiedMu.Unlock()
+	d.verifiedSince = since
+}
+
+// stillVerified reports whether the Owner hold standing now is the one the
+// last reclaim verified under.
+func (d *daemon) stillVerified() bool {
+	d.verifiedMu.Lock()
+	since := d.verifiedSince
+	d.verifiedMu.Unlock()
+	h, ok := d.m.Snapshot().Holds[state.Owner]
+	return ok && !since.IsZero() && h.Since.Equal(since)
+}
+
+// settle marks in-flight admissions settled once the runtime sees them
+// running or gone. A reclaim settles on its own.
+func (d *daemon) settle() {
+	if d.reclaiming.Load() {
+		return
+	}
+	for _, a := range d.g.Inflight() {
+		ctx, cancel := context.WithTimeout(d.ctx, callTimeout)
+		running, gone, err := d.rt.State(ctx, a.ID)
+		cancel()
+		if err == nil && (running || gone) {
+			d.g.Settled(a.ID)
+		}
+	}
+}
+
+// reap stops running tenants while the gate is shut. It is cleanup, not
+// the barrier: an admission still in flight is left to settle.
+func (d *daemon) reap() {
+	if d.g.IsOpen() || d.reclaiming.Load() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(d.ctx, callTimeout)
+	tenants, err := d.rt.Tenants(ctx)
+	cancel()
+	if err != nil {
+		return
+	}
+	inflight := map[string]bool{}
+	for _, a := range d.g.Inflight() {
+		inflight[a.ID] = true
+	}
+	for _, t := range tenants {
+		if !t.Running || inflight[t.ID] {
+			continue
+		}
+		log.Printf("reaper: stopping %s %s/%s while the gate is shut", short(t.ID), t.Namespace, t.Pod)
+		ctx, cancel := context.WithTimeout(d.ctx, callTimeout)
+		err := d.rt.Stop(ctx, t.ID)
+		cancel()
+		if err == nil {
+			continue
+		}
+		log.Printf("reaper: stop %s: %v", short(t.ID), err)
+		if t.CgroupPath != "" {
+			if err := runtime.KillCgroup(d.cfg.CgroupRoot, t.CgroupPath); err != nil {
+				log.Printf("reaper: kill cgroup of %s: %v", short(t.ID), err)
+			}
+		}
+	}
+}
+
+func (d *daemon) tick() {
+	d.m.Tick()
+	if d.m.Phase(false) == state.Lending {
+		d.setVerified(time.Time{})
+	}
+}
+
+// checkDriver holds the machine while the kernel and userspace drivers
+// differ. An error leaves the hold as it is.
+func (d *daemon) checkDriver() {
+	mismatch, err := d.cfg.DriverCheck()
+	if err != nil {
+		log.Printf("driver check: %v", err)
+		return
+	}
+	held := d.held(state.DriverMismatch)
+	switch {
+	case mismatch && !held:
+		log.Printf("driver check: kernel and userspace drivers differ")
+		if err := d.m.SetHold(state.DriverMismatch, "kernel and userspace drivers differ"); err != nil {
+			log.Printf("driver check: hold driver-mismatch: %v", err)
+		}
+	case !mismatch && held:
+		log.Printf("driver check: drivers match again")
+		if err := d.m.ClearHold(state.DriverMismatch); err != nil {
+			log.Printf("driver check: clear driver-mismatch: %v", err)
+		}
+	}
+}
+
+// Status implements api.OwnerHandler.
+func (d *daemon) Status() api.Reply {
+	return api.Reply{
+		OK:       true,
+		Phase:    string(d.m.Phase(d.reclaiming.Load())),
+		Holds:    holdNames(d.m.Snapshot()),
+		Inflight: len(d.g.Inflight()),
+	}
+}
+
+// Pause implements api.OwnerHandler.
+func (d *daemon) Pause() api.Reply {
+	log.Printf("owner: pause")
+	return replyErr(d.m.SetHold(state.Pause, "paused by owner"))
+}
+
+// Resume implements api.OwnerHandler.
+func (d *daemon) Resume() api.Reply {
+	log.Printf("owner: resume")
+	return replyErr(d.m.ClearHold(state.Pause))
+}
+
+// Reclaim implements api.OwnerHandler. The Owner hold it sets stays until
+// release. If saving the hold fails the gate is shut anyway, so the
+// reclaim still runs and the owner gets the card, but the reply says the
+// hold was not saved.
+func (d *daemon) Reclaim(context.Context) api.Reply {
+	log.Printf("owner: reclaim")
+	holdErr := d.m.HoldOwner("reclaim")
+	if holdErr != nil {
+		log.Printf("owner: hold: %v", holdErr)
+	}
+	res := d.reclaimLocking()
+	rep := resultReply(res)
+	if rep.OK && holdErr != nil {
+		rep.OK, rep.Error = false, "owner hold not saved: "+holdErr.Error()
+	}
+	return rep
+}
+
+// BeginExec implements api.OwnerHandler.
+func (d *daemon) BeginExec(context.Context) (string, api.Reply) {
+	id, err := d.m.BeginSession()
+	if err != nil {
+		log.Printf("owner: exec session: %v", err)
+		return "", api.Reply{Error: err.Error()}
+	}
+	log.Printf("owner: exec session %s", id)
+	return id, resultReply(d.reclaimLocking())
+}
+
+// EndExec implements api.OwnerHandler.
+func (d *daemon) EndExec(session string) {
+	log.Printf("owner: exec session %s ended", session)
+	if err := d.m.EndSession(session); err != nil {
+		log.Printf("owner: end session %s: %v", session, err)
+	}
+}
+
+// Release implements api.OwnerHandler.
+func (d *daemon) Release() api.Reply {
+	log.Printf("owner: release")
+	err := d.m.Release()
+	if err == nil {
+		d.setVerified(time.Time{})
+	}
+	return replyErr(err)
+}
+
+func replyErr(err error) api.Reply {
+	if err != nil {
+		return api.Reply{Error: err.Error()}
+	}
+	return api.Reply{OK: true}
+}
+
+func resultReply(res reclaim.Result) api.Reply {
+	phases := make(map[string]string, len(res.Phases))
+	for k, v := range res.Phases {
+		phases[k] = fmtDur(v)
+	}
+	if res.Err != nil {
+		return api.Reply{Error: res.Err.Error(), Phases: phases}
+	}
+	return api.Reply{OK: true, Phases: phases}
+}
+
+// fmtDur rounds to the millisecond, or the microsecond below that.
+func fmtDur(v time.Duration) string {
+	if v >= time.Millisecond {
+		return v.Round(time.Millisecond).String()
+	}
+	return v.Round(time.Microsecond).String()
+}
+
+func holdNames(st state.State) []string {
+	out := make([]string, 0, len(st.Holds))
+	for r := range st.Holds {
+		out = append(out, string(r))
+	}
+	slices.Sort(out)
+	return out
+}
+
+func short(id string) string {
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
+}
+
+func shortAll(ids []string) []string {
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = short(id)
+	}
+	return out
+}
