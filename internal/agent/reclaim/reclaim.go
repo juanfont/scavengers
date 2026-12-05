@@ -91,11 +91,12 @@ func callCtx(ctx context.Context, deadline time.Time) (context.Context, context.
 type run struct {
 	d Deps
 
-	// known holds every tenant container ID seen in this run, from Cached
-	// or a successful Tenants, and paths their cgroup paths. A stopped
+	// known holds every tenant container ID seen in this run, from Cached,
+	// Tenants or TenantIDs, and paths their cgroup paths. A stopped
 	// container stays known, since its processes may linger on the card.
-	// determined is false until Tenants succeeds in this run: until then
-	// every container process on the card counts as Scav's.
+	// determined is false until TenantIDs, which lists tenants in any
+	// state, succeeds in this run: until then every container process on
+	// the card counts as Scav's.
 	known      map[string]bool
 	paths      map[string]string
 	determined bool
@@ -123,10 +124,19 @@ func (r *run) remember(cs []runtime.Container) {
 	}
 }
 
-// learn records a successful Tenants result.
-func (r *run) learn(cs []runtime.Container) {
+// classify lists the tenants in any state. On success the tenant set is
+// known, so a container process outside it is not Scav's.
+func (r *run) classify(ctx context.Context, deadline time.Time) {
+	cctx, cancel := callCtx(ctx, deadline)
+	defer cancel()
+	ids, err := r.d.Runtime.TenantIDs(cctx)
+	if err != nil {
+		return
+	}
 	r.determined = true
-	r.remember(cs)
+	for id := range ids {
+		r.known[id] = true
+	}
 }
 
 func (r *run) markKilled(id string) {
@@ -186,7 +196,8 @@ func (r *run) kill(ctx context.Context) {
 		r.killCached()
 		return
 	}
-	r.learn(tenants)
+	r.remember(tenants)
+	r.classify(ctx, time.Time{})
 	r.stopAll(ctx, tenants, time.Time{})
 }
 
@@ -237,7 +248,8 @@ func (r *run) verify(ctx context.Context) error {
 		r.settleOnce(ctx, deadline)
 		tenants, terr := r.tenants(ctx, deadline)
 		if terr == nil {
-			r.learn(tenants)
+			r.remember(tenants)
+			r.classify(ctx, deadline)
 			if len(tenants) > 0 {
 				r.stopAll(ctx, tenants, deadline)
 			}

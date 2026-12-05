@@ -24,11 +24,14 @@ type fakeCRI struct {
 	stopped    []*runtimeapi.StopContainerRequest
 }
 
-func (f *fakeCRI) ListContainers(_ context.Context, _ *runtimeapi.ListContainersRequest) (*runtimeapi.ListContainersResponse, error) {
+func (f *fakeCRI) ListContainers(_ context.Context, r *runtimeapi.ListContainersRequest) (*runtimeapi.ListContainersResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []*runtimeapi.Container
 	for _, c := range f.containers {
+		if st := r.GetFilter().GetState(); st != nil && st.GetState() != c.State {
+			continue
+		}
 		out = append(out, c)
 	}
 	return &runtimeapi.ListContainersResponse{Containers: out}, nil
@@ -143,6 +146,26 @@ func TestTenantsFiltersExempt(t *testing.T) {
 	want := Container{ID: idB, Namespace: "team-a", Pod: "pod-b", Name: "main", Running: true, CgroupPath: "/kubepods.slice/x.scope"}
 	if got[0] != want {
 		t.Errorf("got %+v, want %+v", got[0], want)
+	}
+}
+
+func TestTenantIDsAnyState(t *testing.T) {
+	const idD = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+	const idE = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	f := newFake()
+	f.containers[idD] = ctr(idD, "team-a", runtimeapi.ContainerState_CONTAINER_EXITED)
+	f.containers[idE] = ctr(idE, "kube-system", runtimeapi.ContainerState_CONTAINER_EXITED)
+	c, _ := newCRI(t, f)
+	ids, err := c.TenantIDs(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 2 || !ids[idB] || !ids[idD] {
+		t.Fatalf("tenant ids = %v, want %s and %s", ids, idB[:4], idD[:4])
+	}
+	running, err := c.Tenants(context.Background())
+	if err != nil || len(running) != 1 || running[0].ID != idB {
+		t.Fatalf("running tenants = %+v, %v", running, err)
 	}
 }
 

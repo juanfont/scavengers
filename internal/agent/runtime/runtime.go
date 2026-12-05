@@ -33,7 +33,11 @@ type Container struct {
 
 // Runtime is the container runtime as the agent uses it.
 type Runtime interface {
+	// Tenants lists the running tenants. It drives killing.
 	Tenants(ctx context.Context) ([]Container, error)
+	// TenantIDs lists the IDs of tenants in any state, exited ones too.
+	// It decides whose processes on the card are Scav's.
+	TenantIDs(ctx context.Context) (map[string]bool, error)
 	Stop(ctx context.Context, id string) error
 	State(ctx context.Context, id string) (running, gone bool, err error)
 }
@@ -87,8 +91,8 @@ func (c *CRI) Tenants(ctx context.Context) ([]Container, error) {
 	var out []Container
 	live := map[string]bool{}
 	for _, ct := range resp.GetContainers() {
-		ns, ok := ct.GetLabels()[labelNamespace]
-		if !ok || c.exempt[ns] {
+		ns, ok := c.tenantNamespace(ct)
+		if !ok {
 			continue
 		}
 		live[ct.GetId()] = true
@@ -111,6 +115,32 @@ func (c *CRI) Tenants(ctx context.Context) ([]Container, error) {
 	}
 	c.mu.Unlock()
 	return out, nil
+}
+
+// TenantIDs lists the IDs of tenant containers in any state, with the same
+// exempt rule as Tenants.
+func (c *CRI) TenantIDs(ctx context.Context) (map[string]bool, error) {
+	resp, err := c.rt.ListContainers(ctx, &runtimeapi.ListContainersRequest{})
+	if err != nil {
+		return nil, fmt.Errorf("runtime: list containers: %w", err)
+	}
+	ids := map[string]bool{}
+	for _, ct := range resp.GetContainers() {
+		if _, ok := c.tenantNamespace(ct); ok {
+			ids[ct.GetId()] = true
+		}
+	}
+	return ids, nil
+}
+
+// tenantNamespace returns the pod namespace of a tenant container. A
+// container without one, or in an exempt namespace, is not a tenant.
+func (c *CRI) tenantNamespace(ct *runtimeapi.Container) (string, bool) {
+	ns, ok := ct.GetLabels()[labelNamespace]
+	if !ok || c.exempt[ns] {
+		return "", false
+	}
+	return ns, true
 }
 
 // Cached returns the last successful Tenants result, or nil before one.

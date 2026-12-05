@@ -68,6 +68,17 @@ func (f *fakeRT) Tenants(ctx context.Context) ([]runtime.Container, error) {
 	return out, nil
 }
 
+// TenantIDs lists every tenant the runtime knows, stopped ones included.
+func (f *fakeRT) TenantIDs(ctx context.Context) (map[string]bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := map[string]bool{}
+	for id := range f.running {
+		out[id] = true
+	}
+	return out, nil
+}
+
 func (f *fakeRT) Stop(ctx context.Context, id string) error {
 	if f.stopHook != nil {
 		f.stopHook(id)

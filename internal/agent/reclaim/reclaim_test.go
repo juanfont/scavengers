@@ -78,6 +78,28 @@ func (f *fakeRT) Tenants(ctx context.Context) ([]runtime.Container, error) {
 	return out, nil
 }
 
+// TenantIDs lists every container in any state, stopped ones included.
+func (f *fakeRT) TenantIDs(ctx context.Context) (map[string]bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.tenantsErr != nil {
+		return nil, f.tenantsErr
+	}
+	out := map[string]bool{}
+	for id := range f.ctrs {
+		out[id] = true
+	}
+	return out, nil
+}
+
+// exit marks a container exited without touching the card, as a tenant
+// whose process lingers on the GPU after its container exited.
+func (f *fakeRT) exit(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ctrs[id].stopped = true
+}
+
 func (f *fakeRT) Stop(ctx context.Context, id string) error {
 	if f.stopHook != nil {
 		f.stopHook(id)
@@ -604,6 +626,11 @@ func (hungRT) Tenants(ctx context.Context) ([]runtime.Container, error) {
 	return nil, ctx.Err()
 }
 
+func (hungRT) TenantIDs(ctx context.Context) (map[string]bool, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
 func (hungRT) Stop(ctx context.Context, id string) error {
 	<-ctx.Done()
 	return ctx.Err()
@@ -751,5 +778,31 @@ func TestRuntimeDownRetriesCgroupKill(t *testing.T) {
 	}
 	if !slices.Equal(r.Killed, []string{"a"}) {
 		t.Fatalf("killed = %v", r.Killed)
+	}
+}
+
+// An exited tenant is not in the running list, but its pid still on the
+// card is Scav's: verification fails until it is gone.
+func TestExitedTenantStillOnCardIsScavs(t *testing.T) {
+	card := fake.New(gpu.Device{UUID: dev})
+	rt := newFakeRT(card)
+	rt.add("a", time.Time{}, 0)
+	rt.exit("a")
+	card.Add(dev, gpu.Process{PID: 800, Compute: true})
+	p := &pids{}
+	p.set(800, "a")
+	d := deps(shutGate(t), rt, card, p)
+	d.Verify = 150 * time.Millisecond
+	if r := Run(context.Background(), d); r.Err == nil {
+		t.Fatal("verified with an exited tenant's pid on the card")
+	}
+
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		card.Remove(800)
+	}()
+	d.Verify = time.Second
+	if r := Run(context.Background(), d); r.Err != nil {
+		t.Fatalf("after the pid left: %v", r.Err)
 	}
 }
