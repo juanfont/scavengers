@@ -2,7 +2,14 @@
 package fake
 
 import (
+	"bufio"
+	"bytes"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/juanfont/scavengers/internal/agent/gpu"
@@ -88,14 +95,71 @@ func (f *Fake) Processes(uuid string) ([]gpu.Process, error) {
 }
 
 type mirror struct {
-	uuid string
-	pids func() []int
+	uuid  string
+	pids  func() []int
+	extra func() ([]gpu.Process, error)
 }
 
 // Mirror returns a GPU with one device that reports every PID from pids as a
 // compute process using 1 GiB.
 func Mirror(uuid string, pids func() []int) gpu.GPU {
 	return &mirror{uuid: uuid, pids: pids}
+}
+
+// MirrorWithExtra is Mirror plus the processes extra returns on every
+// Processes call, for owner jobs in a harness. An extra error is returned.
+func MirrorWithExtra(uuid string, pids func() []int, extra func() ([]gpu.Process, error)) gpu.GPU {
+	return &mirror{uuid: uuid, pids: pids, extra: extra}
+}
+
+// ExtraFile returns a reader of extra processes from path, read on every
+// call. Each line is "pid usedBytes compute", compute being true or false.
+// Blank lines and lines starting with # are skipped. A missing file means no
+// extra processes; a malformed one is an error.
+func ExtraFile(path string) func() ([]gpu.Process, error) {
+	return func() ([]gpu.Process, error) {
+		b, err := os.ReadFile(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		var out []gpu.Process
+		sc := bufio.NewScanner(bytes.NewReader(b))
+		for n := 1; sc.Scan(); n++ {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			p, err := parseExtra(line)
+			if err != nil {
+				return nil, fmt.Errorf("%s line %d: %w", path, n, err)
+			}
+			out = append(out, p)
+		}
+		return out, sc.Err()
+	}
+}
+
+func parseExtra(line string) (gpu.Process, error) {
+	f := strings.Fields(line)
+	if len(f) != 3 {
+		return gpu.Process{}, fmt.Errorf("want 3 fields, got %d", len(f))
+	}
+	pid, err := strconv.Atoi(f[0])
+	if err != nil {
+		return gpu.Process{}, fmt.Errorf("pid: %w", err)
+	}
+	used, err := strconv.ParseUint(f[1], 10, 64)
+	if err != nil {
+		return gpu.Process{}, fmt.Errorf("used bytes: %w", err)
+	}
+	compute, err := strconv.ParseBool(f[2])
+	if err != nil {
+		return gpu.Process{}, fmt.Errorf("compute: %w", err)
+	}
+	return gpu.Process{PID: pid, UsedBytes: used, Compute: compute}, nil
 }
 
 func (m *mirror) Devices() ([]gpu.Device, error) {
@@ -109,6 +173,13 @@ func (m *mirror) Processes(uuid string) ([]gpu.Process, error) {
 	var out []gpu.Process
 	for _, pid := range m.pids() {
 		out = append(out, gpu.Process{PID: pid, UsedBytes: 1 << 30, Compute: true})
+	}
+	if m.extra != nil {
+		extra, err := m.extra()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, extra...)
 	}
 	return out, nil
 }

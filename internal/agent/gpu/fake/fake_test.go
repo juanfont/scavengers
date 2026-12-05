@@ -2,6 +2,8 @@ package fake_test
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/juanfont/scavengers/internal/agent/gpu"
@@ -72,5 +74,48 @@ func TestMirror(t *testing.T) {
 	}
 	if _, err := m.Processes("other"); err == nil {
 		t.Fatal("other uuid should error")
+	}
+}
+
+func TestMirrorWithExtra(t *testing.T) {
+	extra := []gpu.Process{{PID: 9, UsedBytes: 5}}
+	var extraErr error
+	g := fake.MirrorWithExtra("GPU-m", func() []int { return []int{3} }, func() ([]gpu.Process, error) { return extra, extraErr })
+	ps, err := g.Processes("GPU-m")
+	if err != nil || len(ps) != 2 || ps[0].PID != 3 || !ps[0].Compute || ps[1] != extra[0] {
+		t.Fatalf("processes = %+v, %v", ps, err)
+	}
+	extraErr = errors.New("bad extra")
+	if _, err := g.Processes("GPU-m"); err == nil {
+		t.Fatal("extra error not returned")
+	}
+}
+
+func TestExtraFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "extra")
+	read := fake.ExtraFile(path)
+
+	ps, err := read()
+	if err != nil || len(ps) != 0 {
+		t.Fatalf("missing file: %+v, %v", ps, err)
+	}
+
+	if err := os.WriteFile(path, []byte("# owner job\n42 1073741824 true\n\n43 0 false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ps, err = read()
+	want := []gpu.Process{{PID: 42, UsedBytes: 1 << 30, Compute: true}, {PID: 43}}
+	if err != nil || len(ps) != 2 || ps[0] != want[0] || ps[1] != want[1] {
+		t.Fatalf("got %+v, %v", ps, err)
+	}
+
+	for _, bad := range []string{"42 1\n", "x 1 true\n", "42 y true\n", "42 1 maybe\n"} {
+		if err := os.WriteFile(path, []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := read(); err == nil {
+			t.Fatalf("%q parsed", bad)
+		}
 	}
 }
