@@ -8,6 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/juanfont/scavengers/internal/agent/api"
@@ -57,7 +60,40 @@ func Decide(state io.Reader, exempt map[string]bool, admit func(api.Request) (ap
 	if !rep.OK {
 		return fmt.Errorf("scav gate: refusing %s/%s: %s", ns, pod, rep.Error)
 	}
+	if d := testDelay(); d > 0 {
+		time.Sleep(d)
+	}
 	return nil
+}
+
+// DefaultDelayFile is a test-only hook: when it exists, an admitted start
+// waits the duration it holds before the hook returns. It only ever delays
+// a start the agent already admitted. EnvDelayFile overrides the path.
+const (
+	DefaultDelayFile = "/run/scav/hook-delay"
+	EnvDelayFile     = "SCAV_HOOK_DELAY_FILE"
+)
+
+// testDelay reads the delay file: milliseconds as an integer, or a Go
+// duration. A missing or unreadable file means no delay.
+func testDelay() time.Duration {
+	path := os.Getenv(EnvDelayFile)
+	if path == "" {
+		path = DefaultDelayFile
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	s := strings.TrimSpace(string(b))
+	if ms, err := strconv.Atoi(s); err == nil {
+		return time.Duration(ms) * time.Millisecond
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0
+	}
+	return d
 }
 
 // AdmitVia returns an admit function that sends one request to the hook

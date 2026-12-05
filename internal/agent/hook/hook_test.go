@@ -2,8 +2,11 @@ package hook
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/juanfont/scavengers/internal/agent/api"
 )
@@ -77,5 +80,57 @@ func TestDecideAdmitted(t *testing.T) {
 func TestDecideBadJSONRefuses(t *testing.T) {
 	if err := Decide(strings.NewReader("nope"), exempt, never(t)); err == nil {
 		t.Fatal("want error")
+	}
+}
+
+func admitYes(api.Request) (api.Reply, error) { return api.Reply{OK: true}, nil }
+
+func TestDelayFileDelaysAdmittedStart(t *testing.T) {
+	for _, v := range []string{"200", "200ms\n"} {
+		f := filepath.Join(t.TempDir(), "hook-delay")
+		if err := os.WriteFile(f, []byte(v), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(EnvDelayFile, f)
+		start := time.Now()
+		if err := Decide(strings.NewReader(state("container", "t")), exempt, admitYes); err != nil {
+			t.Fatal(err)
+		}
+		if el := time.Since(start); el < 200*time.Millisecond {
+			t.Fatalf("%q: returned after %v, want at least 200ms", v, el)
+		}
+	}
+}
+
+func TestDelayFileMissingNoDelay(t *testing.T) {
+	t.Setenv(EnvDelayFile, filepath.Join(t.TempDir(), "absent"))
+	start := time.Now()
+	if err := Decide(strings.NewReader(state("container", "t")), exempt, admitYes); err != nil {
+		t.Fatal(err)
+	}
+	if el := time.Since(start); el > 100*time.Millisecond {
+		t.Fatalf("returned after %v", el)
+	}
+}
+
+func TestDelayFileNotUsedOnRefusalOrExempt(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "hook-delay")
+	if err := os.WriteFile(f, []byte("2s"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvDelayFile, f)
+	start := time.Now()
+	refuse := func(api.Request) (api.Reply, error) { return api.Reply{Error: "gate shut"}, nil }
+	if err := Decide(strings.NewReader(state("container", "t")), exempt, refuse); err == nil {
+		t.Fatal("want refusal")
+	}
+	if err := Decide(strings.NewReader(state("container", "kube-system")), exempt, never(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := Decide(strings.NewReader(state("sandbox", "t")), exempt, never(t)); err != nil {
+		t.Fatal(err)
+	}
+	if el := time.Since(start); el > time.Second {
+		t.Fatalf("delayed a start that was not admitted by the agent: %v", el)
 	}
 }
