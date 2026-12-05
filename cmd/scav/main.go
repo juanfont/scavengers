@@ -22,7 +22,6 @@ import (
 	"github.com/juanfont/scavengers/internal/agent/exempt"
 	"github.com/juanfont/scavengers/internal/agent/gpu"
 	"github.com/juanfont/scavengers/internal/agent/gpu/fake"
-	"github.com/juanfont/scavengers/internal/agent/gpu/nvml"
 	"github.com/juanfont/scavengers/internal/agent/hook"
 	"github.com/juanfont/scavengers/internal/agent/proc"
 	"github.com/juanfont/scavengers/internal/agent/runtime"
@@ -110,7 +109,7 @@ func runAgent(args []string) int {
 	}
 	switch *gpuKind {
 	case "nvml":
-		g, closeFn, err := nvml.Open()
+		g, check, closeFn, err := openNVML(*procRoot)
 		if err != nil {
 			// The agent still runs, so the machine is held as
 			// gpu-unreadable instead of lent blind.
@@ -120,14 +119,7 @@ func runAgent(args []string) int {
 		}
 		defer closeFn()
 		cfg.GPU = g
-		root := *procRoot
-		cfg.DriverCheck = func() (bool, error) {
-			v, err := nvml.DriverVersion()
-			if err != nil {
-				return false, err
-			}
-			return nvml.DriverMismatch(root, v)
-		}
+		cfg.DriverCheck = check
 	case "fake-mirror":
 		pids := func() []int { return tenantPIDs(cri, *procRoot) }
 		if *fakeExtra != "" {
