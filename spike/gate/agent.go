@@ -20,14 +20,12 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
-
-	"github.com/juanfont/scavengers/internal/agent/gate"
 )
 
 const labelNamespace = "io.kubernetes.pod.namespace"
 
 type agent struct {
-	gate *gate.Gate
+	gate *Gate
 	rt   runtimeapi.RuntimeServiceClient
 
 	// killMu serialises the reaper and reclaims.
@@ -47,7 +45,7 @@ func runAgent(args []string) error {
 
 	log.SetFlags(log.Lmicroseconds)
 
-	g, err := gate.Load(*statePath)
+	g, err := Load(*statePath)
 	if err != nil {
 		log.Printf("%v", err)
 	}
@@ -108,7 +106,7 @@ func (a *agent) serve(ctx context.Context, c net.Conn) {
 	var rep reply
 	switch req.Op {
 	case "admit":
-		err := a.gate.Admit(gate.Admission{ID: req.ID, Namespace: req.Namespace, Pod: req.Pod})
+		err := a.gate.Admit(Admission{ID: req.ID, Namespace: req.Namespace, Pod: req.Pod})
 		if err != nil {
 			rep.Error = "gate shut: " + a.gate.Reason()
 			log.Printf("hook: refused %s %s/%s/%s", short(req.ID), req.Namespace, req.Pod, req.Container)

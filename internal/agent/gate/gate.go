@@ -6,16 +6,12 @@
 // interleave with shutting the gate: it was either admitted before the gate
 // shut, and is then in the in-flight set Shut returns, or it is refused.
 //
-// The state is written to disk before it takes effect. A gate whose state
-// file is missing or unreadable starts shut.
+// The gate is purely in memory and a new gate is shut. What survives a
+// restart is the business of the agent's persisted state.
 package gate
 
 import (
-	"encoding/json"
 	"errors"
-	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"sync"
 	"time"
@@ -33,50 +29,24 @@ type Admission struct {
 	At        time.Time `json:"at"`
 }
 
-type state struct {
-	Open    bool      `json:"open"`
-	Reason  string    `json:"reason,omitempty"`
-	Changed time.Time `json:"changed"`
-}
-
 // Gate is safe for concurrent use.
 type Gate struct {
 	mu       sync.Mutex
-	path     string
-	st       state
+	open     bool
 	inflight map[string]Admission
 	now      func() time.Time
 }
 
-// Load reads the gate state from path. A missing or corrupt file yields a
-// shut gate, never an open one.
-func Load(path string) (*Gate, error) {
-	g := &Gate{
-		path:     path,
-		inflight: map[string]Admission{},
-		now:      time.Now,
-		st:       state{Open: false, Reason: "no state"},
-	}
-	b, err := os.ReadFile(path)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		return g, nil
-	case err != nil:
-		return g, fmt.Errorf("gate: reading state, starting shut: %w", err)
-	}
-	var st state
-	if err := json.Unmarshal(b, &st); err != nil {
-		return g, fmt.Errorf("gate: corrupt state, starting shut: %w", err)
-	}
-	g.st = st
-	return g, nil
+// New returns a shut gate.
+func New() *Gate {
+	return &Gate{inflight: map[string]Admission{}, now: time.Now}
 }
 
 // IsOpen reports whether the gate is open.
 func (g *Gate) IsOpen() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.st.Open
+	return g.open
 }
 
 // Admit lets a tenant container start through if the gate is open, and
@@ -84,7 +54,7 @@ func (g *Gate) IsOpen() bool {
 func (g *Gate) Admit(a Admission) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if !g.st.Open {
+	if !g.open {
 		return ErrShut
 	}
 	if a.At.IsZero() {
@@ -99,7 +69,7 @@ func (g *Gate) Admit(a Admission) error {
 func (g *Gate) Check() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if !g.st.Open {
+	if !g.open {
 		return ErrShut
 	}
 	return nil
@@ -130,73 +100,17 @@ func (g *Gate) inflightLocked() []Admission {
 }
 
 // Shut closes the gate and returns the admissions still in flight, which the
-// caller must wait for and kill. The gate shuts in memory even if writing the
-// state fails; the error is still returned.
-func (g *Gate) Shut(reason string) ([]Admission, error) {
+// caller must wait for and kill.
+func (g *Gate) Shut() []Admission {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	next := state{Open: false, Reason: reason, Changed: g.now()}
-	err := write(g.path, next)
-	g.st = next
-	return g.inflightLocked(), err
+	g.open = false
+	return g.inflightLocked()
 }
 
-// Open opens the gate. The new state is written first; if that fails the
-// gate stays shut.
-func (g *Gate) Open() error {
+// Open opens the gate.
+func (g *Gate) Open() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	next := state{Open: true, Changed: g.now()}
-	if err := write(g.path, next); err != nil {
-		return err
-	}
-	g.st = next
-	return nil
-}
-
-// Reason is why the gate is shut, or "" when it is open.
-func (g *Gate) Reason() string {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.st.Open {
-		return ""
-	}
-	return g.st.Reason
-}
-
-func write(path string, st state) error {
-	b, err := json.Marshal(st)
-	if err != nil {
-		return err
-	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(dir, ".gate-*")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-	if _, err := f.Write(b); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
+	g.open = true
 }

@@ -3,87 +3,33 @@ package gate
 import (
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sync"
 	"testing"
 )
 
-func TestMissingStateStartsShut(t *testing.T) {
-	g, err := Load(filepath.Join(t.TempDir(), "gate.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestNewIsShut(t *testing.T) {
+	g := New()
 	if g.IsOpen() {
-		t.Fatal("gate with no state file is open")
+		t.Fatal("new gate is open")
 	}
 	if err := g.Admit(Admission{ID: "c1"}); !errors.Is(err, ErrShut) {
-		t.Fatalf("Admit on fresh gate = %v, want ErrShut", err)
+		t.Fatalf("Admit on new gate = %v, want ErrShut", err)
 	}
-}
-
-func TestCorruptStateStartsShut(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "gate.json")
-	if err := os.WriteFile(p, []byte(`{"open":tru`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	g, err := Load(p)
-	if err == nil {
-		t.Fatal("expected an error for corrupt state")
-	}
-	if g.IsOpen() {
-		t.Fatal("gate with corrupt state is open")
-	}
-}
-
-func TestStateSurvivesReload(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "gate.json")
-	g, _ := Load(p)
-	if err := g.Open(); err != nil {
-		t.Fatal(err)
-	}
-	g2, err := Load(p)
-	if err != nil || !g2.IsOpen() {
-		t.Fatalf("reloaded open gate: open=%v err=%v", g2.IsOpen(), err)
-	}
-	if _, err := g2.Shut("owner"); err != nil {
-		t.Fatal(err)
-	}
-	g3, _ := Load(p)
-	if g3.IsOpen() || g3.Reason() != "owner" {
-		t.Fatalf("reloaded shut gate: open=%v reason=%q", g3.IsOpen(), g3.Reason())
-	}
-}
-
-func TestOpenFailsClosedWhenStateUnwritable(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "sub", "gate.json")
-	// A file where the directory should be makes every write fail.
-	if err := os.WriteFile(filepath.Join(dir, "sub"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	g, _ := Load(p)
-	if err := g.Open(); err == nil {
-		t.Fatal("Open succeeded with unwritable state")
-	}
-	if g.IsOpen() {
-		t.Fatal("gate opened although its state could not be written")
+	if err := g.Check(); !errors.Is(err, ErrShut) {
+		t.Fatalf("Check on new gate = %v, want ErrShut", err)
 	}
 }
 
 func TestShutReturnsInflight(t *testing.T) {
-	g, _ := Load(filepath.Join(t.TempDir(), "gate.json"))
-	_ = g.Open()
+	g := New()
+	g.Open()
 	for _, id := range []string{"a", "b", "c"} {
 		if err := g.Admit(Admission{ID: id}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	g.Settled("b")
-	in, err := g.Shut("owner")
-	if err != nil {
-		t.Fatal(err)
-	}
+	in := g.Shut()
 	if len(in) != 2 {
 		t.Fatalf("inflight = %v, want a and c", in)
 	}
@@ -96,8 +42,8 @@ func TestShutReturnsInflight(t *testing.T) {
 // in the set Shut returns, or not happen at all.
 func TestNoAdmissionEscapesShut(t *testing.T) {
 	for round := range 200 {
-		g, _ := Load(filepath.Join(t.TempDir(), "gate.json"))
-		_ = g.Open()
+		g := New()
+		g.Open()
 		var (
 			wg       sync.WaitGroup
 			mu       sync.Mutex
@@ -120,7 +66,7 @@ func TestNoAdmissionEscapesShut(t *testing.T) {
 			}(i)
 		}
 		close(start)
-		in, _ := g.Shut("owner")
+		in := g.Shut()
 		wg.Wait()
 		returned := map[string]bool{}
 		for _, a := range in {
