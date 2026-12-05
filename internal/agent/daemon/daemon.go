@@ -347,6 +347,7 @@ func (d *daemon) ownerReclaim() {
 	if d.m.Phase(false) == state.OwnerHeld && d.stillVerified() {
 		return
 	}
+	log.Printf("owner: job on the gpu outside scav, reclaiming")
 	d.reclaimLocked()
 }
 
