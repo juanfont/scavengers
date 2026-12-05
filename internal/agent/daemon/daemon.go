@@ -42,6 +42,9 @@ const OwnerGroup = "scav"
 // callTimeout bounds each runtime call made outside a reclaim.
 const callTimeout = 2 * time.Second
 
+// afterReclaim, when set, is called after every reclaim. For tests.
+var afterReclaim func()
+
 // Config is everything Run needs. Zero values take the defaults noted.
 type Config struct {
 	StatePath, HookSocket, OwnerSocket, CRISocket, NRISocket string
@@ -352,10 +355,14 @@ func (d *daemon) ownerReclaim() {
 }
 
 // reclaimLocked runs a reclaim with reclaimMu held. The caller has set a
-// hold. A failed verification quarantines the machine.
+// hold. A failed verification quarantines the machine with verify-failed,
+// and a verified one clears that hold.
 func (d *daemon) reclaimLocked() reclaim.Result {
 	d.reclaiming.Store(true)
 	defer d.reclaiming.Store(false)
+	if afterReclaim != nil {
+		defer afterReclaim()
+	}
 	res := reclaim.Run(d.ctx, d.deps)
 	if len(res.Killed) > 0 {
 		log.Printf("reclaim: killed %v", shortAll(res.Killed))
@@ -367,6 +374,13 @@ func (d *daemon) reclaimLocked() reclaim.Result {
 			log.Printf("reclaim: hold verify-failed: %v", err)
 		}
 		return res
+	}
+	if d.held(state.VerifyFailed) {
+		if err := d.m.ClearHold(state.VerifyFailed); err != nil {
+			log.Printf("reclaim: clear verify-failed: %v", err)
+		} else {
+			log.Printf("reclaim: verified, verify-failed cleared")
+		}
 	}
 	d.setVerified(d.m.Snapshot().Holds[state.Owner].Since)
 	log.Printf("reclaim: verified in %s (settle %s, kill %s, verify %s)",

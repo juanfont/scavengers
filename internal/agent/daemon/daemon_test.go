@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -419,3 +420,119 @@ type failingGPU struct{ err error }
 
 func (g failingGPU) Devices() ([]gpu.Device, error)          { return nil, g.err }
 func (g failingGPU) Processes(string) ([]gpu.Process, error) { return nil, g.err }
+
+func TestSuccessfulReclaimClearsVerifyFailed(t *testing.T) {
+	f := newFixture(t)
+	pidDir := filepath.Join(f.cfg.ProcRoot, "4242")
+	must(t, os.MkdirAll(pidDir, 0o755))
+	must(t, os.WriteFile(filepath.Join(pidDir, "cgroup"),
+		[]byte("0::/kubepods.slice/kubepods-pod1.slice/cri-containerd-"+tenantID+".scope\n"), 0o644))
+	f.gpu.Add("GPU-0", gpu.Process{PID: 4242, UsedBytes: 1 << 30, Compute: true})
+	f.rt.add(tenantID)
+	f.start()
+	f.waitPhase(state.Lending)
+
+	if rep := f.do(api.OpReclaim); rep.OK {
+		t.Fatalf("first reclaim = %+v", rep)
+	}
+	st := f.do(api.OpStatus)
+	if st.Phase != string(state.Quarantined) || !slices.Contains(st.Holds, string(state.VerifyFailed)) {
+		t.Fatalf("after failure: %+v", st)
+	}
+
+	f.gpu.Remove(4242)
+	if rep := f.do(api.OpReclaim); !rep.OK {
+		t.Fatalf("second reclaim = %+v", rep)
+	}
+	st = f.do(api.OpStatus)
+	if st.Phase != string(state.OwnerHeld) || slices.Contains(st.Holds, string(state.VerifyFailed)) {
+		t.Fatalf("after success: %+v", st)
+	}
+}
+
+func TestStartupReclaimClearsVerifyFailed(t *testing.T) {
+	f := newFixture(t)
+	f.persist(state.VerifyFailed)
+	f.start()
+	f.waitPhase(state.Lending)
+}
+
+// testClock is a settable clock safe for concurrent use.
+type testClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *testClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *testClock) Add(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+// hostJob puts a process outside any container in procRoot.
+func (f *fixture) hostJob(pid int, start int) {
+	f.t.Helper()
+	dir := filepath.Join(f.cfg.ProcRoot, strconv.Itoa(pid))
+	must(f.t, os.MkdirAll(dir, 0o755))
+	must(f.t, os.WriteFile(filepath.Join(dir, "cgroup"), []byte("0::/user.slice/user-1000.slice/session-1.scope\n"), 0o644))
+	// Field 22 is the start time.
+	stat := strconv.Itoa(pid) + " (train) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 " + strconv.Itoa(start) + " 0 0\n"
+	must(f.t, os.WriteFile(filepath.Join(dir, "stat"), []byte(stat), 0o644))
+	f.gpu.Add("GPU-0", gpu.Process{PID: pid, UsedBytes: 1 << 20, Compute: true})
+}
+
+func TestOwnerLoopSkipsReclaimWhileVerified(t *testing.T) {
+	f := newFixture(t)
+	clock := &testClock{now: time.Unix(1_000_000, 0)}
+	f.cfg.Clock = clock.Now
+	var mu sync.Mutex
+	reclaims := 0
+	afterReclaim = func() { mu.Lock(); reclaims++; mu.Unlock() }
+	t.Cleanup(func() { afterReclaim = nil })
+	count := func() int { mu.Lock(); defer mu.Unlock(); return reclaims }
+	waitCount := func(n int) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for count() < n {
+			if time.Now().After(deadline) {
+				t.Fatalf("reclaims = %d, want %d", count(), n)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	f.start()
+	f.waitPhase(state.Lending)
+
+	f.hostJob(500, 777)
+	waitCount(1)
+	f.waitPhase(state.OwnerHeld)
+	// Many owner polls with the same job: no second reclaim.
+	time.Sleep(10 * f.cfg.OwnerInterval)
+	if n := count(); n != 1 {
+		t.Fatalf("reclaims with the same host job = %d, want 1", n)
+	}
+	// A second host job under the same verified hold: still none.
+	f.hostJob(501, 778)
+	time.Sleep(10 * f.cfg.OwnerInterval)
+	if n := count(); n != 1 {
+		t.Fatalf("reclaims with a new job under a verified hold = %d, want 1", n)
+	}
+
+	// The jobs end, cooldown passes, the machine lends again.
+	f.gpu.Remove(500)
+	f.gpu.Remove(501)
+	f.waitPhase(state.Cooldown)
+	clock.Add(11 * time.Minute)
+	f.waitPhase(state.Lending)
+
+	f.hostJob(502, 779)
+	waitCount(2)
+	f.waitPhase(state.OwnerHeld)
+}
