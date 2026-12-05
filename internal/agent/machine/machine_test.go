@@ -1,0 +1,279 @@
+package machine
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/juanfont/scavengers/internal/agent/gate"
+	"github.com/juanfont/scavengers/internal/agent/state"
+)
+
+type fixture struct {
+	t    *testing.T
+	path string
+	now  time.Time
+	g    *gate.Gate
+	m    *Machine
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	f := &fixture{t: t, path: filepath.Join(t.TempDir(), "state.json"), now: time.Unix(1_000_000, 0)}
+	f.restart()
+	return f
+}
+
+// restart builds a new gate and machine on the same state file.
+func (f *fixture) restart() {
+	f.t.Helper()
+	f.g = gate.New()
+	m, err := New(f.path, f.g, func() time.Time { return f.now })
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.m = m
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *fixture) wantPhase(p state.Phase, open bool) {
+	f.t.Helper()
+	if got := f.m.Phase(false); got != p {
+		f.t.Fatalf("phase = %s, want %s", got, p)
+	}
+	if f.g.IsOpen() != open {
+		f.t.Fatalf("gate open = %v, want %v", f.g.IsOpen(), open)
+	}
+}
+
+func TestStartsShutUntilStart(t *testing.T) {
+	f := newFixture(t)
+	if f.g.IsOpen() {
+		t.Fatal("gate open after New")
+	}
+	f.m.Start()
+	f.wantPhase(state.Lending, true)
+}
+
+func TestCorruptStateQuarantines(t *testing.T) {
+	for _, content := range []string{"{not json", "null"} {
+		f := newFixture(t)
+		must(t, os.WriteFile(f.path, []byte(content), 0o600))
+		f.restart()
+		f.m.Start()
+		if _, ok := f.m.Snapshot().Holds[state.UnknownState]; !ok {
+			t.Fatalf("%q: no UnknownState hold", content)
+		}
+		f.wantPhase(state.Quarantined, false)
+		s, err := state.Load(f.path)
+		must(t, err)
+		if _, ok := s.Holds[state.UnknownState]; !ok {
+			t.Fatalf("%q: hold not persisted", content)
+		}
+	}
+}
+
+func TestHoldPersistsBeforeGateShuts(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	must(t, f.m.SetHold(state.Admin, "maintenance"))
+	s, err := state.Load(f.path)
+	must(t, err)
+	if h, ok := s.Holds[state.Admin]; !ok || h.Note != "maintenance" {
+		t.Fatalf("persisted holds = %+v", s.Holds)
+	}
+	f.wantPhase(state.Quarantined, false)
+}
+
+func TestSaveFailureOnShutStillShuts(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	f := newFixture(t)
+	f.m.Start()
+	dir := filepath.Dir(f.path)
+	must(t, os.Chmod(dir, 0o500))
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	if err := f.m.SetHold(state.Admin, ""); err == nil {
+		t.Fatal("want error")
+	}
+	if f.g.IsOpen() {
+		t.Fatal("gate open after failed shutting save")
+	}
+}
+
+func TestSaveFailureOnOpenKeepsShut(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	f := newFixture(t)
+	must(t, f.m.SetHold(state.Admin, ""))
+	f.m.Start()
+	dir := filepath.Dir(f.path)
+	must(t, os.Chmod(dir, 0o500))
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	if err := f.m.ClearHold(state.Admin); err == nil {
+		t.Fatal("want error")
+	}
+	if f.g.IsOpen() {
+		t.Fatal("gate opened despite failed save")
+	}
+	if _, ok := f.m.Snapshot().Holds[state.Admin]; !ok {
+		t.Fatal("hold dropped in memory despite failed save")
+	}
+}
+
+func TestLastSessionEndsIntoCooldown(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	a, err := f.m.BeginSession()
+	must(t, err)
+	b, err := f.m.BeginSession()
+	must(t, err)
+	if a == b {
+		t.Fatal("session ids not unique")
+	}
+	f.wantPhase(state.OwnerHeld, false)
+	must(t, f.m.EndSession(a))
+	f.wantPhase(state.OwnerHeld, false)
+	must(t, f.m.EndSession(b))
+	f.wantPhase(state.Cooldown, false)
+	if got := f.m.Snapshot().CooldownUntil; !got.Equal(f.now.Add(10 * time.Minute)) {
+		t.Fatalf("CooldownUntil = %v", got)
+	}
+	f.now = f.now.Add(10 * time.Minute)
+	f.m.Tick()
+	f.wantPhase(state.Lending, true)
+}
+
+func TestEndUnknownSession(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	_, err := f.m.BeginSession()
+	must(t, err)
+	if err := f.m.EndSession("nope"); err == nil {
+		t.Fatal("want error")
+	}
+	f.wantPhase(state.OwnerHeld, false)
+}
+
+func TestRestartKeepsOwnerHold(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	_, err := f.m.BeginSession()
+	must(t, err)
+	f.restart()
+	f.m.Start()
+	f.wantPhase(state.OwnerHeld, false)
+	// Sessions are gone, but the hold stays until release.
+	f.m.Tick()
+	f.wantPhase(state.OwnerHeld, false)
+	must(t, f.m.Release())
+	f.wantPhase(state.Cooldown, false)
+}
+
+func TestRestartMidCooldownKeepsDeadline(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	id, err := f.m.BeginSession()
+	must(t, err)
+	must(t, f.m.EndSession(id))
+	want := f.m.Snapshot().CooldownUntil
+	f.now = f.now.Add(4 * time.Minute)
+	f.restart()
+	f.m.Start()
+	if got := f.m.Snapshot().CooldownUntil; !got.Equal(want) {
+		t.Fatalf("CooldownUntil = %v, want %v", got, want)
+	}
+	f.wantPhase(state.Cooldown, false)
+	f.now = want
+	f.m.Tick()
+	f.wantPhase(state.Lending, true)
+}
+
+func TestOtherHoldBlocksCooldownExit(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	id, err := f.m.BeginSession()
+	must(t, err)
+	must(t, f.m.EndSession(id))
+	must(t, f.m.SetHold(state.Admin, ""))
+	f.now = f.now.Add(11 * time.Minute)
+	f.m.Tick()
+	f.wantPhase(state.Quarantined, false)
+}
+
+func TestClearingOneHoldKeepsOthers(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	must(t, f.m.SetHold(state.Admin, ""))
+	must(t, f.m.SetHold(state.Pause, ""))
+	must(t, f.m.ClearHold(state.Admin))
+	f.wantPhase(state.Quarantined, false)
+	must(t, f.m.ClearHold(state.Pause))
+	f.wantPhase(state.Lending, true)
+}
+
+func TestHostJobs(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	must(t, f.m.SetHostJobs([]state.HostJob{{PID: 5, StartTime: 9}}))
+	f.wantPhase(state.OwnerHeld, false)
+	if h := f.m.Snapshot().Holds[state.Owner]; h.Note != "host job" {
+		t.Fatalf("note = %q", h.Note)
+	}
+	must(t, f.m.SetHostJobs(nil))
+	f.wantPhase(state.Cooldown, false)
+}
+
+func TestHostJobsEndKeepsHeldWhileSession(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	_, err := f.m.BeginSession()
+	must(t, err)
+	must(t, f.m.SetHostJobs([]state.HostJob{{PID: 5}}))
+	must(t, f.m.SetHostJobs(nil))
+	f.wantPhase(state.OwnerHeld, false)
+}
+
+func TestEmptyHostJobsDoNotClearPersistedOwnerHold(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	_, err := f.m.BeginSession()
+	must(t, err)
+	f.restart()
+	f.m.Start()
+	must(t, f.m.SetHostJobs(nil))
+	f.wantPhase(state.OwnerHeld, false)
+}
+
+func TestReleaseDropsEverything(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	_, err := f.m.BeginSession()
+	must(t, err)
+	must(t, f.m.SetHostJobs([]state.HostJob{{PID: 5}}))
+	must(t, f.m.Release())
+	s := f.m.Snapshot()
+	if len(s.HostJobs) != 0 || len(s.Holds) != 0 {
+		t.Fatalf("state = %+v", s)
+	}
+	f.wantPhase(state.Cooldown, false)
+}
+
+func TestMutationsBeforeStartDoNotOpen(t *testing.T) {
+	f := newFixture(t)
+	must(t, f.m.SetHold(state.Admin, ""))
+	must(t, f.m.ClearHold(state.Admin))
+	f.m.Tick()
+	if f.g.IsOpen() {
+		t.Fatal("gate opened before Start")
+	}
+}
