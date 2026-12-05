@@ -31,8 +31,9 @@ type Machine struct {
 	sessions map[string]struct{}
 	nextID   int
 	started  bool
-	// carried is true while the Owner hold was loaded from disk. Only
-	// Release or ClearHold(Owner) ends it, not a new session.
+	// carried is true while a session Owner hold was loaded from disk. Only
+	// Release or ClearHold(Owner) ends it, not a new session. A hold loaded
+	// with host jobs is not carried.
 	carried bool
 	// dirty is true after a failed save, until a save succeeds. The gate
 	// stays shut meanwhile.
@@ -50,7 +51,10 @@ func New(path string, g *gate.Gate, clock func() time.Time) (*Machine, error) {
 	switch {
 	case err == nil:
 		m.st = st
-		_, m.carried = st.Holds[state.Owner]
+		// An Owner hold with host jobs is a host-job hold and clears when
+		// they end. Without them it is a session hold, and is carried.
+		_, owner := st.Holds[state.Owner]
+		m.carried = owner && len(st.HostJobs) == 0
 		if m.st.Holds == nil {
 			m.st.Holds = map[state.Reason]state.Hold{}
 		}

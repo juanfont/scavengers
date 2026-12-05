@@ -346,3 +346,14 @@ func TestGateReopensAfterSaveRecovers(t *testing.T) {
 	must(t, f.m.ClearHold(state.Admin))
 	f.wantPhase(state.Lending, true)
 }
+
+func TestRestartHostJobHoldClearsWhenJobsEnd(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	must(t, f.m.SetHostJobs([]state.HostJob{{PID: 5, StartTime: 9}}))
+	f.restart()
+	f.m.Start()
+	f.wantPhase(state.OwnerHeld, false)
+	must(t, f.m.SetHostJobs(nil))
+	f.wantPhase(state.Cooldown, false)
+}
