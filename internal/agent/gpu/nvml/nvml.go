@@ -74,10 +74,32 @@ func (backend) Processes(uuid string) ([]gpu.Process, error) {
 		return nil, nvErr("compute processes", ret)
 	}
 	graphics, ret := d.GetGraphicsRunningProcesses()
+	if err := graphicsErr(ret); err != nil {
+		return nil, err
+	}
 	if ret != nv.SUCCESS {
-		return nil, nvErr("graphics processes", ret)
+		graphics = nil
 	}
 	return merge(compute, graphics), nil
+}
+
+// graphicsErr decides what a graphics query result means. NOT_SUPPORTED is
+// normal on compute-only GPUs and means an empty list; any other failure is
+// an error.
+func graphicsErr(ret nv.Return) error {
+	if ret == nv.SUCCESS || ret == nv.ERROR_NOT_SUPPORTED {
+		return nil
+	}
+	return nvErr("graphics processes", ret)
+}
+
+// usedBytes maps NVML's VALUE_NOT_AVAILABLE sentinel to 0. The pid still
+// counts as present.
+func usedBytes(v uint64) uint64 {
+	if v == ^uint64(0) { // nv.VALUE_NOT_AVAILABLE
+		return 0
+	}
+	return v
 }
 
 // merge joins the two lists. A pid in both appears once with Compute set.
@@ -89,14 +111,14 @@ func merge(compute, graphics []nv.ProcessInfo) []gpu.Process {
 			continue
 		}
 		idx[int(p.Pid)] = len(out)
-		out = append(out, gpu.Process{PID: int(p.Pid), UsedBytes: p.UsedGpuMemory, Compute: true})
+		out = append(out, gpu.Process{PID: int(p.Pid), UsedBytes: usedBytes(p.UsedGpuMemory), Compute: true})
 	}
 	for _, p := range graphics {
 		if _, ok := idx[int(p.Pid)]; ok {
 			continue
 		}
 		idx[int(p.Pid)] = len(out)
-		out = append(out, gpu.Process{PID: int(p.Pid), UsedBytes: p.UsedGpuMemory})
+		out = append(out, gpu.Process{PID: int(p.Pid), UsedBytes: usedBytes(p.UsedGpuMemory)})
 	}
 	return out
 }

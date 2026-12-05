@@ -1,13 +1,13 @@
 package nvml
 
 import (
+	"os"
 	"reflect"
+	"testing"
 
 	nv "github.com/NVIDIA/go-nvml/pkg/nvml"
 
 	"github.com/juanfont/scavengers/internal/agent/gpu"
-	"os"
-	"testing"
 )
 
 func TestOpenWithoutDriver(t *testing.T) {
@@ -42,5 +42,26 @@ func TestMerge(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestUsedBytesSentinel(t *testing.T) {
+	got := merge([]nv.ProcessInfo{{Pid: 7, UsedGpuMemory: ^uint64(0)}}, []nv.ProcessInfo{{Pid: 8, UsedGpuMemory: ^uint64(0)}})
+	if len(got) != 2 || got[0].UsedBytes != 0 || got[1].UsedBytes != 0 || got[0].PID != 7 || got[1].PID != 8 {
+		t.Fatalf("got %+v", got)
+	}
+	if usedBytes(5) != 5 {
+		t.Fatal("real value changed")
+	}
+}
+
+func TestGraphicsErr(t *testing.T) {
+	if graphicsErr(nv.SUCCESS) != nil || graphicsErr(nv.ERROR_NOT_SUPPORTED) != nil {
+		t.Fatal("success and not-supported must not error")
+	}
+	for _, r := range []nv.Return{nv.ERROR_UNKNOWN, nv.ERROR_GPU_IS_LOST, nv.ERROR_NO_PERMISSION} {
+		if graphicsErr(r) == nil {
+			t.Fatalf("%v must error", r)
+		}
 	}
 }
