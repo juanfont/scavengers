@@ -87,3 +87,46 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 
 -- Add your application-specific tables below
+
+-- Machines an owner has registered. A machine outlives its installs.
+CREATE TABLE IF NOT EXISTS machines (
+    id TEXT PRIMARY KEY,
+    owner_email TEXT NOT NULL,
+    class TEXT NOT NULL,
+    created_at DATETIME NOT NULL,
+    retired_at DATETIME
+);
+
+CREATE INDEX IF NOT EXISTS idx_machines_owner ON machines(owner_email);
+
+-- Join tokens, single use and short lived. Only the SHA-256 of a token is kept.
+CREATE TABLE IF NOT EXISTS join_tokens (
+    hash TEXT PRIMARY KEY,
+    machine_id TEXT NOT NULL,
+    expires_at DATETIME NOT NULL,
+    used_at DATETIME,
+    FOREIGN KEY (machine_id) REFERENCES machines(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_join_tokens_machine ON join_tokens(machine_id);
+
+-- One row per install of a machine. state is pending, active or retired. Rows are
+-- never deleted while they hold their pod range, so a range is never reused.
+CREATE TABLE IF NOT EXISTS incarnations (
+    id TEXT PRIMARY KEY,
+    machine_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    node_name TEXT NOT NULL UNIQUE,
+    public_key BLOB NOT NULL,
+    pod_cidr TEXT NOT NULL UNIQUE,
+    hostname TEXT NOT NULL DEFAULT '',
+    bootstrap_token_id TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'active', 'retired')),
+    created_at DATETIME NOT NULL,
+    approved_at DATETIME,
+    tombstoned_at DATETIME,
+    UNIQUE (machine_id, seq),
+    FOREIGN KEY (machine_id) REFERENCES machines(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_incarnations_state ON incarnations(state);

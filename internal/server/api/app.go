@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/gorilla/sessions"
@@ -12,6 +13,7 @@ import (
 	"github.com/juanfont/juango/tasks"
 	juangotypes "github.com/juanfont/juango/types"
 	"github.com/juanfont/scavengers/internal/server/database"
+	"github.com/juanfont/scavengers/internal/server/enrol"
 	"github.com/juanfont/scavengers/internal/server/types"
 	"github.com/michaeljs1990/sqlitestore"
 	"github.com/rs/zerolog"
@@ -31,11 +33,15 @@ type App struct {
 	adminAPIHandlers  *admin.AdminAPIHandlers
 	healthHandler     *admin.HealthHandler
 	taskClient        *tasks.Client
+	enrol             *enrol.Store
+	enrolLimiter      *rateLimiter
 
 	logger zerolog.Logger
 }
 
-func NewApp(ctx context.Context, config *types.Config, database *database.Database, taskClient *tasks.Client, router *mux.Router) (*App, error) {
+// NewApp sets up the API on router. enrolStore must not be nil; it answers
+// enrolments with ErrNotReady until it has a tailnet and k3s.
+func NewApp(ctx context.Context, config *types.Config, database *database.Database, taskClient *tasks.Client, enrolStore *enrol.Store, router *mux.Router) (*App, error) {
 	// Resolve the client address once per request, believing X-Forwarded-For only
 	// from trusted_proxies. Audit records read it through clientip.FromRequest.
 	clientIP, err := clientip.NewClientIP(config.TrustedProxies)
@@ -86,6 +92,8 @@ func NewApp(ctx context.Context, config *types.Config, database *database.Databa
 		sessionStore: sessionStore,
 		router:       router,
 		taskClient:   taskClient,
+		enrol:        enrolStore,
+		enrolLimiter: newRateLimiter(10, time.Minute),
 		logger:       log.Logger,
 	}
 
@@ -182,6 +190,14 @@ func (a *App) registerRoutes() {
 	a.router.HandleFunc("/api/admin/tasks/dummy",
 		a.sessionMiddleware.RequireAuth(
 			a.sessionMiddleware.RequireAdminMode(a.TasksDummyHandler))).Methods("POST")
+
+	// Machines and enrolment. /api/enrol needs no session: the join token is the
+	// credential, and the handler rate limits by client address.
+	a.router.HandleFunc("/api/machines",
+		a.sessionMiddleware.RequireAuth(a.ListMachinesHandler)).Methods("GET")
+	a.router.HandleFunc("/api/machines",
+		a.sessionMiddleware.RequireAuth(a.CreateMachineHandler)).Methods("POST")
+	a.router.HandleFunc("/api/enrol", a.EnrolHandler).Methods("POST")
 
 	// Add your application-specific routes here
 	// Example:

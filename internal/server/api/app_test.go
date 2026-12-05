@@ -12,6 +12,7 @@ import (
 	"github.com/gorilla/mux"
 
 	"github.com/juanfont/scavengers/internal/server/database"
+	"github.com/juanfont/scavengers/internal/server/enrol"
 	"github.com/juanfont/scavengers/internal/server/types"
 )
 
@@ -51,7 +52,7 @@ func TestHealth(t *testing.T) {
 	}
 
 	router := mux.NewRouter()
-	if _, err := NewApp(context.Background(), cfg, db, nil, router); err != nil {
+	if _, err := NewApp(context.Background(), cfg, db, nil, enrol.New(db.DB(), enrol.Config{}), router); err != nil {
 		t.Fatal(err)
 	}
 

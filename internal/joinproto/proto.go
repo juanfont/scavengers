@@ -1,0 +1,54 @@
+// Package joinproto holds the wire types shared by scav join and scav-server, and
+// the signing of requests an agent makes with its incarnation key.
+//
+// # Enrolment
+//
+// scav join posts an EnrolRequest as JSON to POST /api/enrol. The request is not
+// signed: the join token is the credential. The server answers with an
+// EnrolResponse, or with 403 and the body "join token not valid" when the token is
+// unknown, used or expired. The three cases cannot be told apart.
+//
+// # Signed requests
+//
+// Every later request from an agent carries two headers made with the private half
+// of the key it enrolled:
+//
+//	X-Scav-Time:      the time of signing, RFC 3339 in UTC, e.g. 2026-12-05T12:00:00Z
+//	X-Scav-Signature: base64 (standard, padded) of the Ed25519 signature over
+//	                  X-Scav-Time + "\n" + hex(sha256(body))
+//
+// The signed bytes cover neither the method nor the path. The server refuses a
+// signature whose time is more than 60 seconds from its own clock, in either
+// direction. An empty body hashes as sha256 of zero bytes.
+package joinproto
+
+// APIAddress is where every agent reaches the k3s API server.
+const APIAddress = "198.18.0.1:6443"
+
+// EnrolRequest trades a join token for what a machine needs to join.
+type EnrolRequest struct {
+	// Token is the single use join token from the portal, scav_ and base32.
+	Token string `json:"token"`
+	// PublicKey is the raw 32 byte Ed25519 public key of this incarnation.
+	// It travels as standard base64 in JSON.
+	PublicKey []byte `json:"public_key"`
+	// Hostname is the machine's own hostname, shown to admins.
+	Hostname string `json:"hostname"`
+}
+
+// EnrolResponse is everything the machine needs to join.
+type EnrolResponse struct {
+	MachineID string `json:"machine_id"`
+	// NodeName is scav-<machine id>-<incarnation seq>.
+	NodeName string `json:"node_name"`
+	// PodCIDR is the incarnation's /24 within 10.42.0.0/16.
+	PodCIDR string `json:"pod_cidr"`
+	// TailnetKey is a single use, tagged preauth key that expires in 15 minutes.
+	TailnetKey string `json:"tailnet_key"`
+	// ServerTailnetIP is the server node's tailnet address.
+	ServerTailnetIP string `json:"server_tailnet_ip"`
+	// K3sToken is a k3s bootstrap token that expires in 10 minutes.
+	K3sToken string `json:"k3s_token"`
+	// APIAddress is always 198.18.0.1:6443.
+	APIAddress string `json:"api_address"`
+}

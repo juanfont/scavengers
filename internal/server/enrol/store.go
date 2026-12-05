@@ -1,0 +1,339 @@
+// Package enrol keeps machines, their join tokens and their incarnations, and
+// trades a join token for what a machine needs to join.
+package enrol
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base32"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jmoiron/sqlx"
+	"github.com/juanfont/scavengers/internal/joinproto"
+)
+
+const (
+	// TokenPrefix starts every join token.
+	TokenPrefix = "scav_"
+	// TokenTTL is how long a join token stays valid.
+	TokenTTL = 15 * time.Minute
+	// TailnetKeyTTL is how long the tailnet key handed out at enrolment lasts.
+	TailnetKeyTTL = 15 * time.Minute
+	// BootstrapTTL is how long the k3s bootstrap token lasts.
+	BootstrapTTL = 10 * time.Minute
+
+	// NodeTag is tailnet.TagNode. The tailnet package is not imported: it links
+	// Headscale's SQLite driver, which registers the same driver name as juango's
+	// and panics at init when both are in one binary.
+	NodeTag = "tag:scav-node"
+
+	maxHostname = 253
+)
+
+var (
+	// ErrTokenInvalid covers unknown, used and expired tokens alike.
+	ErrTokenInvalid = errors.New("join token not valid")
+	// ErrBadRequest wraps any request the caller got wrong.
+	ErrBadRequest = errors.New("bad request")
+	// ErrNotReady means the tailnet or k3s is not wired in yet.
+	ErrNotReady = errors.New("enrolment not ready")
+	// ErrNotFound means no such machine, or a retired one.
+	ErrNotFound = errors.New("machine not found")
+)
+
+var (
+	classRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	b32     = base32.StdEncoding.WithPadding(base32.NoPadding)
+)
+
+// NodeKeys mints tailnet preauth keys. tailnet.Tailnet implements it.
+type NodeKeys interface {
+	NodeKey(ctx context.Context, reusable bool, tags []string, ttl time.Duration) (string, error)
+}
+
+// BootstrapTokens mints k3s bootstrap tokens and returns the token and its id.
+type BootstrapTokens interface {
+	Create(ctx context.Context, ttl time.Duration, description string) (token, id string, err error)
+}
+
+// Config is what a Store needs beyond its database. Enrol answers ErrNotReady
+// until Keys and Bootstrap are set.
+type Config struct {
+	Keys      NodeKeys
+	Bootstrap BootstrapTokens
+	// ServerTailnetIP is the server node's tailnet address, from ServeAPI.
+	ServerTailnetIP string
+	// Now is the clock, time.Now when nil.
+	Now func() time.Time
+}
+
+// Store keeps machines, join tokens and incarnations.
+type Store struct {
+	db  *sqlx.DB
+	cfg Config
+}
+
+// Machine is a machine an owner registered.
+type Machine struct {
+	ID         string     `db:"id" json:"id"`
+	OwnerEmail string     `db:"owner_email" json:"owner_email"`
+	Class      string     `db:"class" json:"class"`
+	CreatedAt  time.Time  `db:"created_at" json:"created_at"`
+	RetiredAt  *time.Time `db:"retired_at" json:"retired_at,omitempty"`
+}
+
+func New(db *sqlx.DB, cfg Config) *Store {
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	return &Store{db: db, cfg: cfg}
+}
+
+func (s *Store) now() time.Time { return s.cfg.Now().UTC() }
+
+// HashToken is how a join token is stored: hex SHA-256 of the whole token.
+func HashToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+func newToken() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return TokenPrefix + strings.ToLower(b32.EncodeToString(b)), nil
+}
+
+// newMachineID is 8 lowercase base32 characters, 40 random bits.
+func newMachineID() (string, error) {
+	b := make([]byte, 5)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return strings.ToLower(b32.EncodeToString(b)), nil
+}
+
+// CreateMachine registers a machine for owner and returns it with its first join
+// token. The token is returned only here; the store keeps its hash.
+func (s *Store) CreateMachine(ctx context.Context, owner, class string) (Machine, string, error) {
+	if owner == "" {
+		return Machine{}, "", fmt.Errorf("%w: owner required", ErrBadRequest)
+	}
+	if !classRE.MatchString(class) {
+		return Machine{}, "", fmt.Errorf("%w: class must be a lowercase GPU class like rtx4090-24g", ErrBadRequest)
+	}
+	m := Machine{OwnerEmail: owner, Class: class, CreatedAt: s.now()}
+	var token string
+	err := s.withTx(ctx, func(tx *sqlx.Tx) error {
+		for range 5 {
+			id, err := newMachineID()
+			if err != nil {
+				return err
+			}
+			res, err := tx.ExecContext(ctx,
+				"INSERT INTO machines (id, owner_email, class, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+				id, m.OwnerEmail, m.Class, m.CreatedAt)
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return err
+			} else if n == 1 {
+				m.ID = id
+				break
+			}
+		}
+		if m.ID == "" {
+			return errors.New("could not pick a free machine id")
+		}
+		var err error
+		token, err = s.insertToken(ctx, tx, m.ID)
+		return err
+	})
+	if err != nil {
+		return Machine{}, "", err
+	}
+	return m, token, nil
+}
+
+// IssueToken returns a new join token for a machine that is not retired.
+func (s *Store) IssueToken(ctx context.Context, machineID string) (string, error) {
+	var token string
+	err := s.withTx(ctx, func(tx *sqlx.Tx) error {
+		var n int
+		if err := tx.GetContext(ctx, &n,
+			"SELECT COUNT(*) FROM machines WHERE id = ? AND retired_at IS NULL", machineID); err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrNotFound
+		}
+		var err error
+		token, err = s.insertToken(ctx, tx, machineID)
+		return err
+	})
+	return token, err
+}
+
+func (s *Store) insertToken(ctx context.Context, tx *sqlx.Tx, machineID string) (string, error) {
+	token, err := newToken()
+	if err != nil {
+		return "", err
+	}
+	_, err = tx.ExecContext(ctx,
+		"INSERT INTO join_tokens (hash, machine_id, expires_at) VALUES (?, ?, ?)",
+		HashToken(token), machineID, s.now().Add(TokenTTL))
+	if err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+// Machines returns every machine, newest first.
+func (s *Store) Machines(ctx context.Context) ([]Machine, error) {
+	ms := []Machine{}
+	err := s.db.SelectContext(ctx, &ms, "SELECT * FROM machines ORDER BY created_at DESC, id")
+	return ms, err
+}
+
+// MachinesOf returns the machines owner registered, newest first.
+func (s *Store) MachinesOf(ctx context.Context, owner string) ([]Machine, error) {
+	ms := []Machine{}
+	err := s.db.SelectContext(ctx, &ms,
+		"SELECT * FROM machines WHERE owner_email = ? ORDER BY created_at DESC, id", owner)
+	return ms, err
+}
+
+// tokenMachine returns the machine a token belongs to, or ErrTokenInvalid when the
+// token is unknown, used or expired, or its machine is retired.
+func (s *Store) tokenMachine(ctx context.Context, q sqlx.QueryerContext, hash string) (string, error) {
+	var row struct {
+		MachineID string       `db:"machine_id"`
+		ExpiresAt time.Time    `db:"expires_at"`
+		UsedAt    sql.NullTime `db:"used_at"`
+		RetiredAt sql.NullTime `db:"retired_at"`
+	}
+	err := sqlx.GetContext(ctx, q, &row, `
+		SELECT t.machine_id, t.expires_at, t.used_at, m.retired_at
+		FROM join_tokens t JOIN machines m ON m.id = t.machine_id
+		WHERE t.hash = ?`, hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrTokenInvalid
+	}
+	if err != nil {
+		return "", err
+	}
+	if row.UsedAt.Valid || row.RetiredAt.Valid || !s.now().Before(row.ExpiresAt) {
+		return "", ErrTokenInvalid
+	}
+	return row.MachineID, nil
+}
+
+// Enrol trades a join token for what the machine needs to join, and records a
+// pending incarnation.
+//
+// The token is checked first, then the tailnet key and the bootstrap token are
+// minted, then one transaction consumes the token, takes a pod range and inserts
+// the incarnation. The minting stays outside the transaction because the database
+// has a single connection, which a slow k3s call would hold. If minting fails, or
+// the transaction does, the token stays unused; a key already minted is left to
+// expire. Two requests racing with one token both pass the first check, but only
+// one consumes it.
+func (s *Store) Enrol(ctx context.Context, req joinproto.EnrolRequest) (*joinproto.EnrolResponse, error) {
+	if s.cfg.Keys == nil || s.cfg.Bootstrap == nil {
+		return nil, ErrNotReady
+	}
+	if len(req.PublicKey) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("%w: public key must be 32 bytes of Ed25519", ErrBadRequest)
+	}
+	if len(req.Hostname) > maxHostname {
+		return nil, fmt.Errorf("%w: hostname too long", ErrBadRequest)
+	}
+
+	hash := HashToken(req.Token)
+	machineID, err := s.tokenMachine(ctx, s.db, hash)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := freePodRange(ctx, s.db); err != nil {
+		return nil, err
+	}
+
+	key, err := s.cfg.Keys.NodeKey(ctx, false, []string{NodeTag}, TailnetKeyTTL)
+	if err != nil {
+		return nil, fmt.Errorf("minting tailnet key: %w", err)
+	}
+	k3sToken, k3sTokenID, err := s.cfg.Bootstrap.Create(ctx, BootstrapTTL, "scav enrol "+machineID)
+	if err != nil {
+		return nil, fmt.Errorf("minting bootstrap token: %w", err)
+	}
+
+	resp := &joinproto.EnrolResponse{
+		MachineID:       machineID,
+		TailnetKey:      key,
+		ServerTailnetIP: s.cfg.ServerTailnetIP,
+		K3sToken:        k3sToken,
+		APIAddress:      joinproto.APIAddress,
+	}
+	err = s.withTx(ctx, func(tx *sqlx.Tx) error {
+		if _, err := s.tokenMachine(ctx, tx, hash); err != nil {
+			return err
+		}
+		now := s.now()
+		res, err := tx.ExecContext(ctx,
+			"UPDATE join_tokens SET used_at = ? WHERE hash = ? AND used_at IS NULL", now, hash)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return ErrTokenInvalid
+		}
+
+		var seq int
+		if err := tx.GetContext(ctx, &seq,
+			"SELECT COALESCE(MAX(seq), 0) + 1 FROM incarnations WHERE machine_id = ?", machineID); err != nil {
+			return err
+		}
+		cidr, err := freePodRange(ctx, tx)
+		if err != nil {
+			return err
+		}
+		resp.NodeName = fmt.Sprintf("scav-%s-%d", machineID, seq)
+		resp.PodCIDR = cidr
+
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO incarnations
+				(id, machine_id, seq, node_name, public_key, pod_cidr, hostname, bootstrap_token_id, state, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+			uuid.NewString(), machineID, seq, resp.NodeName, req.PublicKey, cidr, req.Hostname, k3sTokenID, now)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+func (s *Store) withTx(ctx context.Context, fn func(*sqlx.Tx) error) error {
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}

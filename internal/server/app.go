@@ -11,6 +11,7 @@ import (
 	"github.com/juanfont/juango/tasks"
 	"github.com/juanfont/scavengers/internal/server/api"
 	"github.com/juanfont/scavengers/internal/server/database"
+	"github.com/juanfont/scavengers/internal/server/enrol"
 	"github.com/juanfont/scavengers/internal/server/types"
 	"github.com/juanfont/scavengers/web"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -102,7 +103,9 @@ func (a *App) Serve() error {
 
 	// Setup API routes
 	ctx := context.Background()
-	if _, err := api.NewApp(ctx, a.config, a.db, a.taskClient, router); err != nil {
+	// Enrolment answers 503 until the tailnet and k3s are wired in.
+	enrolStore := enrol.New(a.db.DB(), enrol.Config{})
+	if _, err := api.NewApp(ctx, a.config, a.db, a.taskClient, enrolStore, router); err != nil {
 		return err
 	}
 

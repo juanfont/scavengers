@@ -1,0 +1,141 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+
+	"github.com/juanfont/juango/auth"
+	"github.com/juanfont/juango/clientip"
+	juangotypes "github.com/juanfont/juango/types"
+	"github.com/juanfont/scavengers/internal/joinproto"
+	"github.com/juanfont/scavengers/internal/server/enrol"
+)
+
+const maxEnrolBody = 16 << 10
+
+type createMachineRequest struct {
+	Class string `json:"class"`
+}
+
+type createMachineResponse struct {
+	Machine enrol.Machine `json:"machine"`
+	// Token is shown once. The server keeps only its hash.
+	Token string `json:"token"`
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
+
+// badRequestText is the part of an ErrBadRequest worth showing the caller.
+func badRequestText(err error) string {
+	msg := strings.TrimPrefix(err.Error(), enrol.ErrBadRequest.Error()+": ")
+	if msg == "" || msg == err.Error() {
+		return "bad request"
+	}
+	return msg
+}
+
+// inAdminMode reports whether the signed in user is an admin with admin mode on,
+// and not impersonating someone.
+func (a *App) inAdminMode(r *http.Request) bool {
+	user := auth.GetUserFromContext(r.Context())
+	if user == nil || !user.IsAdmin {
+		return false
+	}
+	if _, _, impersonating := auth.GetImpersonationContext(r.Context()); impersonating {
+		return false
+	}
+	sess, err := a.sessionStore.Get(r, a.config.Session.CookieName)
+	if err != nil {
+		return false
+	}
+	state, ok := sess.Values["admin_mode"].(juangotypes.AdminModeState)
+	return ok && state.Enabled && !state.IsExpired(a.config.AdminModeTimeout)
+}
+
+// ListMachinesHandler serves GET /api/machines: the user's own machines, or all of
+// them for an admin in admin mode.
+func (a *App) ListMachinesHandler(w http.ResponseWriter, r *http.Request) {
+	user := auth.GetUserFromContext(r.Context())
+	var (
+		ms  []enrol.Machine
+		err error
+	)
+	if a.inAdminMode(r) {
+		ms, err = a.enrol.Machines(r.Context())
+	} else {
+		ms, err = a.enrol.MachinesOf(r.Context(), user.Email)
+	}
+	if err != nil {
+		a.logger.Error().Err(err).Msg("Listing machines")
+		http.Error(w, "could not list machines", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, ms)
+}
+
+// CreateMachineHandler serves POST /api/machines. The signed in user owns the new
+// machine. The response carries its first join token, shown only this once.
+func (a *App) CreateMachineHandler(w http.ResponseWriter, r *http.Request) {
+	user := auth.GetUserFromContext(r.Context())
+	var req createMachineRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxEnrolBody)).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	m, token, err := a.enrol.CreateMachine(r.Context(), user.Email, req.Class)
+	if errors.Is(err, enrol.ErrBadRequest) {
+		http.Error(w, badRequestText(err), http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		a.logger.Error().Err(err).Msg("Creating machine")
+		http.Error(w, "could not create machine", http.StatusInternalServerError)
+		return
+	}
+
+	entry := auth.NewAuditLogWithContext(r.Context(), "machine.create", "machine", m.ID).
+		WithChanges(map[string]interface{}{"class": m.Class, "owner_email": m.OwnerEmail}).
+		WithIPAddress(clientip.FromRequest(r)).
+		WithUserAgent(r.UserAgent())
+	if err := a.db.CreateAuditLog(r.Context(), entry); err != nil {
+		a.logger.Error().Err(err).Msg("Writing audit log")
+	}
+
+	writeJSON(w, http.StatusCreated, createMachineResponse{Machine: m, Token: token})
+}
+
+// EnrolHandler serves POST /api/enrol. It needs no session: the join token is the
+// credential. Each client address gets 10 requests a minute.
+func (a *App) EnrolHandler(w http.ResponseWriter, r *http.Request) {
+	if !a.enrolLimiter.allow(clientip.FromRequest(r)) {
+		http.Error(w, "too many requests", http.StatusTooManyRequests)
+		return
+	}
+	var req joinproto.EnrolRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxEnrolBody)).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	resp, err := a.enrol.Enrol(r.Context(), req)
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, resp)
+	case errors.Is(err, enrol.ErrTokenInvalid):
+		http.Error(w, enrol.ErrTokenInvalid.Error(), http.StatusForbidden)
+	case errors.Is(err, enrol.ErrBadRequest):
+		http.Error(w, badRequestText(err), http.StatusBadRequest)
+	case errors.Is(err, enrol.ErrNotReady), errors.Is(err, enrol.ErrNoPodRange):
+		a.logger.Error().Err(err).Msg("Enrolment refused")
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+	default:
+		a.logger.Error().Err(err).Msg("Enrolment failed")
+		http.Error(w, "enrolment failed", http.StatusInternalServerError)
+	}
+}
