@@ -31,6 +31,12 @@ type Machine struct {
 	sessions map[string]struct{}
 	nextID   int
 	started  bool
+	// carried is true while the Owner hold was loaded from disk. Only
+	// Release or ClearHold(Owner) ends it, not a new session.
+	carried bool
+	// dirty is true after a failed save, until a save succeeds. The gate
+	// stays shut meanwhile.
+	dirty bool
 }
 
 // New loads the state at path. A missing file starts from an empty state. A
@@ -44,6 +50,7 @@ func New(path string, g *gate.Gate, clock func() time.Time) (*Machine, error) {
 	switch {
 	case err == nil:
 		m.st = st
+		_, m.carried = st.Holds[state.Owner]
 		if m.st.Holds == nil {
 			m.st.Holds = map[state.Reason]state.Hold{}
 		}
@@ -73,6 +80,9 @@ func (m *Machine) Start() {
 func (m *Machine) Tick() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.dirty && state.Save(m.path, m.st) == nil {
+		m.dirty = false
+	}
 	m.syncGate()
 }
 
@@ -91,7 +101,13 @@ func (m *Machine) ClearHold(r state.Reason) error {
 	defer m.mu.Unlock()
 	next := m.cloneLocked()
 	delete(next.Holds, r)
-	return m.commit(next)
+	if err := m.commit(next); err != nil {
+		return err
+	}
+	if r == state.Owner {
+		m.carried = false
+	}
+	return nil
 }
 
 // BeginSession registers an owner session and sets the Owner hold.
@@ -120,7 +136,7 @@ func (m *Machine) EndSession(id string) error {
 		return fmt.Errorf("unknown session %q", id)
 	}
 	next := m.cloneLocked()
-	if len(m.sessions) == 1 && len(next.HostJobs) == 0 {
+	if len(m.sessions) == 1 && len(next.HostJobs) == 0 && !m.carried {
 		m.endOwnerLocked(&next)
 	}
 	if err := m.commit(next); err != nil {
@@ -142,6 +158,7 @@ func (m *Machine) Release() error {
 		return err
 	}
 	clear(m.sessions)
+	m.carried = false
 	return nil
 }
 
@@ -160,7 +177,7 @@ func (m *Machine) SetHostJobs(jobs []state.HostJob) error {
 		if _, ok := next.Holds[state.Owner]; !ok {
 			setHold(&next, state.Owner, hostJobNote, m.clock())
 		}
-	case had && len(m.sessions) == 0:
+	case had && len(m.sessions) == 0 && !m.carried:
 		m.endOwnerLocked(&next)
 	}
 	return m.commit(next)
@@ -193,25 +210,37 @@ func (m *Machine) cloneLocked() state.State {
 	}
 }
 
-// commit saves next, then applies it. If the save fails and next must shut
-// the gate, the gate shuts and next is adopted in memory so the machine does
-// not lend on a hold it failed to write. If next would open the gate, the
-// gate shuts, the old state stays and the error is returned.
+// commit saves next, then applies it. If the save fails the gate shuts and
+// stays shut until a later save succeeds. Next is adopted in memory only if
+// it is at least as restrictive as the current state (it keeps every current
+// hold), so a failed save never drops a hold or starts a cooldown that was
+// not persisted. The error is returned.
 func (m *Machine) commit(next state.State) error {
 	if err := state.Save(m.path, next); err != nil {
-		if next.Phase(m.clock(), false) != state.Lending {
+		m.dirty = true
+		if keepsHolds(m.st, next) {
 			m.st = next
 		}
 		m.g.Shut()
 		return fmt.Errorf("save state: %w", err)
 	}
+	m.dirty = false
 	m.st = next
 	m.syncGate()
 	return nil
 }
 
+func keepsHolds(cur, next state.State) bool {
+	for r := range cur.Holds {
+		if _, ok := next.Holds[r]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *Machine) syncGate() {
-	if m.started && m.st.Phase(m.clock(), false) == state.Lending {
+	if m.started && !m.dirty && m.st.Phase(m.clock(), false) == state.Lending {
 		m.g.Open()
 		return
 	}

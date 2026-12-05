@@ -277,3 +277,72 @@ func TestMutationsBeforeStartDoNotOpen(t *testing.T) {
 		t.Fatal("gate opened before Start")
 	}
 }
+
+func TestNewSessionAfterRestartKeepsCarriedHold(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	_, err := f.m.BeginSession()
+	must(t, err)
+	f.restart()
+	f.m.Start()
+	id, err := f.m.BeginSession()
+	must(t, err)
+	must(t, f.m.EndSession(id))
+	f.wantPhase(state.OwnerHeld, false)
+	must(t, f.m.Release())
+	f.wantPhase(state.Cooldown, false)
+}
+
+func (f *fixture) breakDir() {
+	f.t.Helper()
+	if os.Geteuid() == 0 {
+		f.t.Skip("root ignores directory permissions")
+	}
+	dir := filepath.Dir(f.path)
+	must(f.t, os.Chmod(dir, 0o500))
+	f.t.Cleanup(func() { os.Chmod(dir, 0o700) })
+}
+
+func (f *fixture) wantStillHeldAfterCooldown() {
+	f.t.Helper()
+	f.wantPhase(state.OwnerHeld, false)
+	f.now = f.now.Add(11 * time.Minute)
+	f.m.Tick()
+	f.wantPhase(state.OwnerHeld, false)
+}
+
+func TestSaveFailureInEndSessionStaysHeld(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	id, err := f.m.BeginSession()
+	must(t, err)
+	f.breakDir()
+	if err := f.m.EndSession(id); err == nil {
+		t.Fatal("want error")
+	}
+	f.wantStillHeldAfterCooldown()
+}
+
+func TestSaveFailureInReleaseStaysHeld(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	_, err := f.m.BeginSession()
+	must(t, err)
+	f.breakDir()
+	if err := f.m.Release(); err == nil {
+		t.Fatal("want error")
+	}
+	f.wantStillHeldAfterCooldown()
+}
+
+func TestGateReopensAfterSaveRecovers(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	f.breakDir()
+	if err := f.m.SetHold(state.Admin, ""); err == nil {
+		t.Fatal("want error")
+	}
+	must(t, os.Chmod(filepath.Dir(f.path), 0o700))
+	must(t, f.m.ClearHold(state.Admin))
+	f.wantPhase(state.Lending, true)
+}
