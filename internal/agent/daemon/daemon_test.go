@@ -31,6 +31,8 @@ type fakeRT struct {
 	stopHook func(id string)
 	// cached is the last Tenants result, as runtime.CRI keeps it.
 	cached []runtime.Container
+	// listDelay slows every Tenants call down.
+	listDelay time.Duration
 }
 
 // Cached returns the last Tenants result.
@@ -55,6 +57,10 @@ func (f *fakeRT) stopped() []string {
 }
 
 func (f *fakeRT) Tenants(ctx context.Context) ([]runtime.Container, error) {
+	f.mu.Lock()
+	delay := f.listDelay
+	f.mu.Unlock()
+	time.Sleep(delay)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []runtime.Container
@@ -685,4 +691,34 @@ func TestGPUUnreadableAtStartClearsWhenReadable(t *testing.T) {
 	}
 	fg.heal()
 	f.waitPhase(state.Lending)
+}
+
+// An admission is marked settled only after the cache holds it, so once
+// nothing is in flight the fallback knows the tenant.
+func TestSettledOnlyOnceCached(t *testing.T) {
+	f := newFixture(t)
+	f.cfg.Cached = f.rt.Cached
+	f.cfg.ReapInterval = time.Hour
+	f.start()
+	f.waitPhase(state.Lending)
+	hc, err := api.Dial(f.cfg.HookSocket)
+	must(t, err)
+	// Listing is slow, so settling races the refresh.
+	f.rt.mu.Lock()
+	f.rt.listDelay = 100 * time.Millisecond
+	f.rt.mu.Unlock()
+	f.rt.add(tenantID)
+	if rep, err := hc.Do(api.Request{Op: api.OpAdmit, ID: tenantID, Namespace: "team", Pod: "p"}); err != nil || !rep.OK {
+		t.Fatalf("admit = %+v, %v", rep, err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for f.do(api.OpStatus).Inflight != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("admission never settled")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !slices.ContainsFunc(f.rt.Cached(), func(c runtime.Container) bool { return c.ID == tenantID }) {
+		t.Fatal("settled before the tenant was cached")
+	}
 }

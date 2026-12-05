@@ -49,8 +49,11 @@ docker exec scav-it-node /opt/scav/bin/scav status
 ## Known limit
 
 When containerd is down, reclaim kills the cgroups of the agent's last
-tenant list. The agent refreshes that list every second and as soon as an
-admitted start is running, so a container started less than about 200 ms
-before containerd dies is not on it. Verification then sees its process on
+tenant list. The agent refreshes that list every second, and when an
+admitted start is seen running, before it counts as settled. A tenant is
+on the list about 200 ms after it starts, plus the time to list
+containers, plus any refresh already under way (each list is bounded by
+2 s). A container started within that window before containerd dies is
+not on it. Verification then sees its process on
 the card and the reclaim fails closed: the machine is held with
 verify-failed instead of handed over.

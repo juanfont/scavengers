@@ -9,11 +9,15 @@
 // The runtime's tenant cache is what reclaim falls back on when containerd
 // is unreachable: it kills the cached cgroups. The reaper loop refreshes
 // the cache every second whatever the gate state, and the settle loop
-// refreshes it as soon as an admitted start is running, so a tenant is
-// cached within about 200 ms of starting. A container started less than
-// that before containerd dies is unknown to the fallback; verification
-// then sees its process on the card and the reclaim fails closed, holding
-// the machine with verify-failed.
+// refreshes it once an admitted start is seen running, before marking it
+// settled. Refreshes are serialised, so the cache always holds the latest
+// list. A tenant is cached about 200 ms (the settle interval) after it
+// starts, plus one container list, plus waiting out a refresh already
+// under way; each list is bounded by 2 s, so the worst case is a few
+// seconds and the usual one well under a second. A container started
+// within that window before containerd dies is unknown to the fallback;
+// verification then sees its process on the card and the reclaim fails
+// closed, holding the machine with verify-failed.
 package daemon
 
 import (
@@ -129,6 +133,8 @@ type daemon struct {
 	// listFailing is true while refreshing the tenant list fails, so the
 	// error is logged once per transition.
 	listFailing atomic.Bool
+	// refreshMu serialises tenant list refreshes.
+	refreshMu sync.Mutex
 }
 
 // Run runs the agent until ctx is done, or a socket server fails.
@@ -457,31 +463,38 @@ func (d *daemon) stillVerified() bool {
 }
 
 // settle marks in-flight admissions settled once the runtime sees them
-// running or gone. A start seen running refreshes the tenant cache right
-// away, so reclaim's fallback knows its cgroup. A reclaim settles on its
-// own.
+// running or gone. A start seen running refreshes the tenant cache first,
+// so by the time it is settled reclaim's fallback knows its cgroup. A
+// reclaim settles on its own.
 func (d *daemon) settle() {
 	if d.reclaiming.Load() {
 		return
 	}
+	var done []string
 	started := false
 	for _, a := range d.g.Inflight() {
 		ctx, cancel := context.WithTimeout(d.ctx, callTimeout)
 		running, gone, err := d.rt.State(ctx, a.ID)
 		cancel()
 		if err == nil && (running || gone) {
-			d.g.Settled(a.ID)
+			done = append(done, a.ID)
 			started = started || running
 		}
 	}
 	if started {
 		d.refreshTenants()
 	}
+	for _, id := range done {
+		d.g.Settled(id)
+	}
 }
 
-// refreshTenants lists the tenants, which refreshes the runtime's cache. A
+// refreshTenants lists the tenants, which refreshes the runtime's cache.
+// Calls are serialised, so the last list cached is the latest one. A
 // failure is logged when it starts and when it ends, not on every call.
 func (d *daemon) refreshTenants() ([]runtime.Container, error) {
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
 	ctx, cancel := context.WithTimeout(d.ctx, callTimeout)
 	tenants, err := d.rt.Tenants(ctx)
 	cancel()
