@@ -1,0 +1,5 @@
+# containerd drop-in for k3s: every runc container gets the Scav hook.
+# Install it in /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d/
+# and the spec from gen-base-spec.sh at /etc/scav/base-spec.json.
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc]
+  base_runtime_spec = "/etc/scav/base-spec.json"
