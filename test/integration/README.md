@@ -45,3 +45,12 @@ docker exec scav-it-node /opt/scav/bin/scav status
 - `/run/scav/fake-extra` adds processes to the fake GPU, and
   `/run/scav/hook-delay` makes the hook wait after admitting a start.
   Both are test-only.
+
+## Known limit
+
+When containerd is down, reclaim kills the cgroups of the agent's last
+tenant list. The agent refreshes that list every second and as soon as an
+admitted start is running, so a container started less than about 200 ms
+before containerd dies is not on it. Verification then sees its process on
+the card and the reclaim fails closed: the machine is held with
+verify-failed instead of handed over.

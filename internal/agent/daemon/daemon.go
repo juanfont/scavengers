@@ -5,6 +5,15 @@
 // Startup order matters. The gate is shut from the start, and tenants left
 // over from before a restart are killed and verified gone before either
 // socket accepts. The gate opens last, when Machine.Start is called.
+//
+// The runtime's tenant cache is what reclaim falls back on when containerd
+// is unreachable: it kills the cached cgroups. The reaper loop refreshes
+// the cache every second whatever the gate state, and the settle loop
+// refreshes it as soon as an admitted start is running, so a tenant is
+// cached within about 200 ms of starting. A container started less than
+// that before containerd dies is unknown to the fallback; verification
+// then sees its process on the card and the reclaim fails closed, holding
+// the machine with verify-failed.
 package daemon
 
 import (
@@ -115,6 +124,10 @@ type daemon struct {
 	// shut, so the owner loop need not reclaim again. Zero means none.
 	verifiedMu    sync.Mutex
 	verifiedSince time.Time
+
+	// listFailing is true while refreshing the tenant list fails, so the
+	// error is logged once per transition.
+	listFailing atomic.Bool
 }
 
 // Run runs the agent until ctx is done, or a socket server fails.
@@ -405,31 +418,52 @@ func (d *daemon) stillVerified() bool {
 }
 
 // settle marks in-flight admissions settled once the runtime sees them
-// running or gone. A reclaim settles on its own.
+// running or gone. A start seen running refreshes the tenant cache right
+// away, so reclaim's fallback knows its cgroup. A reclaim settles on its
+// own.
 func (d *daemon) settle() {
 	if d.reclaiming.Load() {
 		return
 	}
+	started := false
 	for _, a := range d.g.Inflight() {
 		ctx, cancel := context.WithTimeout(d.ctx, callTimeout)
 		running, gone, err := d.rt.State(ctx, a.ID)
 		cancel()
 		if err == nil && (running || gone) {
 			d.g.Settled(a.ID)
+			started = started || running
 		}
+	}
+	if started {
+		d.refreshTenants()
 	}
 }
 
-// reap stops running tenants while the gate is shut. It is cleanup, not
-// the barrier: an admission still in flight is left to settle.
-func (d *daemon) reap() {
-	if d.g.IsOpen() || d.reclaiming.Load() {
-		return
-	}
+// refreshTenants lists the tenants, which refreshes the runtime's cache. A
+// failure is logged when it starts and when it ends, not on every call.
+func (d *daemon) refreshTenants() ([]runtime.Container, error) {
 	ctx, cancel := context.WithTimeout(d.ctx, callTimeout)
 	tenants, err := d.rt.Tenants(ctx)
 	cancel()
-	if err != nil {
+	switch {
+	case err != nil && !d.listFailing.Swap(true):
+		log.Printf("runtime: cannot list tenants, reclaim falls back on the last list: %v", err)
+	case err == nil && d.listFailing.Swap(false):
+		log.Printf("runtime: listing tenants again")
+	}
+	return tenants, err
+}
+
+// reap refreshes the tenant cache on every tick while no reclaim runs, and
+// stops running tenants while the gate is shut. Stopping is cleanup, not
+// the barrier: an admission still in flight is left to settle.
+func (d *daemon) reap() {
+	if d.reclaiming.Load() {
+		return
+	}
+	tenants, err := d.refreshTenants()
+	if err != nil || d.g.IsOpen() {
 		return
 	}
 	inflight := map[string]bool{}

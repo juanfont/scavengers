@@ -28,6 +28,15 @@ type fakeRT struct {
 	running  map[string]bool
 	stops    []string
 	stopHook func(id string)
+	// cached is the last Tenants result, as runtime.CRI keeps it.
+	cached []runtime.Container
+}
+
+// Cached returns the last Tenants result.
+func (f *fakeRT) Cached() []runtime.Container {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.cached)
 }
 
 func newFakeRT() *fakeRT { return &fakeRT{running: map[string]bool{}} }
@@ -50,9 +59,11 @@ func (f *fakeRT) Tenants(ctx context.Context) ([]runtime.Container, error) {
 	var out []runtime.Container
 	for id, r := range f.running {
 		if r {
-			out = append(out, runtime.Container{ID: id, Namespace: "team", Pod: "p-" + id[:4], Running: true})
+			out = append(out, runtime.Container{ID: id, Namespace: "team", Pod: "p-" + id[:4], Running: true,
+				CgroupPath: "/kubepods/" + id})
 		}
 	}
+	f.cached = slices.Clone(out)
 	return out, nil
 }
 
@@ -535,4 +546,53 @@ func TestOwnerLoopSkipsReclaimWhileVerified(t *testing.T) {
 	f.hostJob(502, 779)
 	waitCount(2)
 	f.waitPhase(state.OwnerHeld)
+}
+
+// waitCached waits until the runtime's cache holds id with its cgroup path
+// and returns how long that took.
+func (f *fixture) waitCached(id string, within time.Duration) time.Duration {
+	f.t.Helper()
+	start := time.Now()
+	for {
+		for _, c := range f.rt.Cached() {
+			if c.ID == id && c.CgroupPath == "/kubepods/"+id {
+				return time.Since(start)
+			}
+		}
+		if time.Since(start) > within {
+			f.t.Fatalf("tenant %s not cached with its cgroup path within %v", id[:12], within)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestCacheFreshWhileLending(t *testing.T) {
+	f := newFixture(t)
+	f.cfg.Cached = f.rt.Cached
+	f.cfg.ReapInterval = 0 // the default, 1 s
+	f.start()
+	f.waitPhase(state.Lending)
+	f.rt.add(tenantID)
+	took := f.waitCached(tenantID, 1500*time.Millisecond)
+	t.Logf("cached %v after the tenant appeared", took)
+	if got := f.rt.stopped(); len(got) > 0 {
+		t.Fatalf("stopped %v with the gate open", got)
+	}
+}
+
+func TestSettleRefreshesCache(t *testing.T) {
+	f := newFixture(t)
+	f.cfg.Cached = f.rt.Cached
+	f.cfg.SettleInterval = 0 // the default, 200 ms
+	f.cfg.ReapInterval = time.Hour
+	f.start()
+	f.waitPhase(state.Lending)
+	hc, err := api.Dial(f.cfg.HookSocket)
+	must(t, err)
+	f.rt.add(tenantID) // created and started by the runtime once admitted
+	if rep, err := hc.Do(api.Request{Op: api.OpAdmit, ID: tenantID, Namespace: "team", Pod: "p"}); err != nil || !rep.OK {
+		t.Fatalf("admit = %+v, %v", rep, err)
+	}
+	took := f.waitCached(tenantID, 600*time.Millisecond)
+	t.Logf("cached %v after the admission", took)
 }
