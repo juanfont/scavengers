@@ -7,9 +7,12 @@ import (
 	"errors"
 	"io"
 	"net"
+	"time"
 
 	"github.com/juanfont/scavengers/internal/agent/gate"
 )
+
+const readTimeout = 10 * time.Second
 
 func unknownOp() Reply { return Reply{Error: "unknown op"} }
 
@@ -52,10 +55,9 @@ func ServeOwner(l net.Listener, h OwnerHandler) error {
 		case OpRelease:
 			writeReply(c, h.Release())
 		case OpReclaim:
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			go func() { drain(br); cancel() }()
-			writeReply(c, h.Reclaim(ctx))
+			// Detached from the connection: a reclaim runs to completion
+			// even if the client goes away. The reply write just fails.
+			writeReply(c, h.Reclaim(context.Background()))
 		case OpExec:
 			serveExec(c, br, h)
 		default:
@@ -65,12 +67,12 @@ func ServeOwner(l net.Listener, h OwnerHandler) error {
 }
 
 func serveExec(c net.Conn, br *bufio.Reader, h OwnerHandler) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	closed := make(chan struct{})
-	go func() { drain(br); cancel(); close(closed) }()
+	go func() { drain(br); close(closed) }()
 
-	session, rep := h.BeginExec(ctx)
+	// BeginExec is not cancelled when the connection closes. If it closed
+	// meanwhile, closed is already shut and EndExec runs right after.
+	session, rep := h.BeginExec(context.Background())
 	if session != "" {
 		defer h.EndExec(session)
 	}
@@ -102,11 +104,28 @@ func serve(l net.Listener, handle func(net.Conn, *bufio.Reader)) error {
 
 func readRequest(c net.Conn, br *bufio.Reader) (Request, bool) {
 	var req Request
-	line, err := br.ReadBytes('\n')
-	if err != nil && len(line) == 0 {
-		return req, false
+	_ = c.SetReadDeadline(time.Now().Add(readTimeout))
+	defer c.SetReadDeadline(time.Time{})
+	var line []byte
+	for {
+		part, err := br.ReadSlice('\n')
+		line = append(line, part...)
+		if len(line) > maxLine {
+			writeReply(c, Reply{Error: "bad request"})
+			return req, false
+		}
+		if err == nil {
+			break
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if len(line) == 0 {
+			return req, false
+		}
+		break
 	}
-	if len(line) > maxLine || json.Unmarshal(line, &req) != nil {
+	if json.Unmarshal(line, &req) != nil {
 		writeReply(c, Reply{Error: "bad request"})
 		return req, false
 	}

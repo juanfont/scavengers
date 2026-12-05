@@ -76,7 +76,7 @@ func (c *Client) Exec(ctx context.Context) (release func(), rep Reply, err error
 	}
 	if !rep.OK {
 		_ = conn.Close()
-		return nil, rep, nil
+		return func() {}, rep, nil
 	}
 	var once sync.Once
 	return func() { once.Do(func() { _ = conn.Close() }) }, rep, nil

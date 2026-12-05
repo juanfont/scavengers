@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 )
 
 type fake struct {
+	hook   func(ctx context.Context)
 	mu     sync.Mutex
 	active map[string]bool
 	next   int
@@ -31,15 +33,25 @@ func (f *fake) phase() string {
 	}
 	return "Lending"
 }
-func (f *fake) Status() Reply                 { return Reply{OK: true, Phase: f.phase()} }
-func (f *fake) Pause() Reply                  { return Reply{OK: true, Phase: "Paused"} }
-func (f *fake) Resume() Reply                 { return Reply{OK: true} }
-func (f *fake) Release() Reply                { return Reply{OK: true} }
-func (f *fake) Reclaim(context.Context) Reply { return Reply{OK: true} }
+func (f *fake) Status() Reply  { return Reply{OK: true, Phase: f.phase()} }
+func (f *fake) Pause() Reply   { return Reply{OK: true, Phase: "Paused"} }
+func (f *fake) Resume() Reply  { return Reply{OK: true} }
+func (f *fake) Release() Reply { return Reply{OK: true} }
+func (f *fake) Reclaim(ctx context.Context) Reply {
+	if f.hook != nil {
+		f.hook(ctx)
+	}
+	return Reply{OK: true}
+}
 func (f *fake) BeginExec(ctx context.Context) (string, Reply) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.next++
+	if f.hook != nil {
+		f.mu.Unlock()
+		f.hook(ctx)
+		f.mu.Lock()
+	}
 	id := string(rune('a' + f.next))
 	f.active[id] = true
 	if f.refuse {
@@ -202,12 +214,84 @@ func TestExecRefusedClosesAndEnds(t *testing.T) {
 	f.refuse = true
 	c := startOwner(t, f)
 	release, rep, err := c.Exec(context.Background())
-	if err != nil || rep.OK || release != nil || rep.Error != "refused" {
+	if err != nil || rep.OK || release == nil || rep.Error != "refused" {
 		t.Fatalf("rep = %+v err = %v", rep, err)
 	}
 	eventually(t, func() bool { return f.endCount() == 1 })
 	time.Sleep(50 * time.Millisecond)
 	if f.endCount() != 1 {
 		t.Fatalf("EndExec called %d times", f.endCount())
+	}
+}
+
+func TestReclaimSurvivesClientDisconnect(t *testing.T) {
+	f := newFake()
+	res := make(chan error, 1)
+	f.hook = func(ctx context.Context) {
+		time.Sleep(200 * time.Millisecond)
+		res <- ctx.Err()
+	}
+	l, p := listen(t)
+	go ServeOwner(l, f)
+	t.Cleanup(func() { l.Close() })
+	conn, err := net.Dial("unix", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Write([]byte(`{"op":"reclaim"}` + "\n"))
+	time.Sleep(20 * time.Millisecond)
+	conn.Close()
+	select {
+	case err := <-res:
+		if err != nil {
+			t.Fatalf("reclaim ctx cancelled: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("reclaim did not finish")
+	}
+}
+
+func TestExecDisconnectDuringBegin(t *testing.T) {
+	f := newFake()
+	res := make(chan error, 1)
+	f.hook = func(ctx context.Context) {
+		time.Sleep(200 * time.Millisecond)
+		res <- ctx.Err()
+	}
+	l, p := listen(t)
+	go ServeOwner(l, f)
+	t.Cleanup(func() { l.Close() })
+	conn, err := net.Dial("unix", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Write([]byte(`{"op":"exec"}` + "\n"))
+	time.Sleep(20 * time.Millisecond)
+	conn.Close()
+	if err := <-res; err != nil {
+		t.Fatalf("BeginExec ctx cancelled: %v", err)
+	}
+	eventually(t, func() bool { return f.endCount() == 1 })
+	time.Sleep(50 * time.Millisecond)
+	if f.endCount() != 1 {
+		t.Fatalf("EndExec called %d times", f.endCount())
+	}
+}
+
+func TestOversizedRequestLine(t *testing.T) {
+	l, p := listen(t)
+	go ServeOwner(l, newFake())
+	t.Cleanup(func() { l.Close() })
+	conn, err := net.Dial("unix", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(3 * time.Second))
+	go conn.Write([]byte(strings.Repeat("x", 200<<10)))
+	buf := make([]byte, 256)
+	n, _ := conn.Read(buf)
+	if n > 0 && !strings.Contains(string(buf[:n]), "bad request") {
+		t.Fatalf("reply = %q", buf[:n])
 	}
 }
