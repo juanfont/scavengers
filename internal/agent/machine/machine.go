@@ -45,9 +45,9 @@ type Machine struct {
 }
 
 // New loads the state at path. A missing file starts from an empty state. A
-// corrupt one is renamed to path.corrupt and sets the UnknownState hold. Either way the result is saved, and
-// the gate stays shut until Start. It errors only if the state cannot be
-// saved.
+// corrupt one is renamed to path.corrupt and sets the UnknownState hold.
+// Either way the result is saved, and the gate stays shut until Start. It
+// errors only if the state cannot be saved.
 func New(path string, g *gate.Gate, clock func() time.Time) (*Machine, error) {
 	m := &Machine{path: path, g: g, clock: clock, sessions: map[string]struct{}{}}
 	g.Shut()
