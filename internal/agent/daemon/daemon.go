@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/juanfont/scavengers/internal/agent/api"
@@ -140,6 +141,13 @@ func Run(ctx context.Context, c Config) error {
 	if c.GPU == nil {
 		return errors.New("no gpu backend")
 	}
+	// One agent per state dir, held for the life of the process, before
+	// any socket or the state is touched.
+	unlock, err := lockStateDir(c.StatePath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	rt, cached := c.Runtime, c.Cached
 	if rt == nil {
 		cri, err := runtime.NewCRI(c.CRISocket, c.ProcRoot, c.Exempt)
@@ -231,8 +239,34 @@ func Run(ctx context.Context, c Config) error {
 	return runErr
 }
 
+// lockStateDir takes an exclusive lock on scav.lock next to the state file.
+// A lock held by another process means another agent is running.
+func lockStateDir(statePath string) (func(), error) {
+	dir := filepath.Dir(statePath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "scav.lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("another scav agent is running (lock %s held)", f.Name())
+		}
+		return nil, fmt.Errorf("lock %s: %w", f.Name(), err)
+	}
+	return func() { f.Close() }, nil
+}
+
+// listenMu serialises the umask change around net.Listen.
+var listenMu sync.Mutex
+
 // listen opens a unix socket at path with mode, replacing a stale socket
-// file. With group set it hands the socket to that group, or warns.
+// file. With group set it hands the socket to that group, or warns. The
+// socket is created under umask 077, so it is never open to others before
+// the chmod.
 func listen(path string, mode os.FileMode, group string) (net.Listener, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
@@ -247,7 +281,11 @@ func listen(path string, mode os.FileMode, group string) (net.Listener, error) {
 	case !errors.Is(err, fs.ErrNotExist):
 		return nil, err
 	}
+	listenMu.Lock()
+	old := syscall.Umask(0o077)
 	l, err := net.Listen("unix", path)
+	syscall.Umask(old)
+	listenMu.Unlock()
 	if err != nil {
 		return nil, err
 	}

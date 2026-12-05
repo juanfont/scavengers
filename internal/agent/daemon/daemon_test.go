@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -376,13 +377,24 @@ func TestHookAdmitsOnlyWhileLending(t *testing.T) {
 }
 
 func TestSocketModes(t *testing.T) {
+	old := syscall.Umask(0o022)
+	defer syscall.Umask(old)
 	f := newFixture(t)
 	f.start()
+	f.assertSocketModes()
+	// The umask set around net.Listen is restored.
+	if got := syscall.Umask(0o022); got != 0o022 {
+		t.Fatalf("umask after start = %#o, want 022", got)
+	}
+}
+
+func (f *fixture) assertSocketModes() {
+	f.t.Helper()
 	for path, want := range map[string]os.FileMode{f.cfg.HookSocket: 0o600, f.cfg.OwnerSocket: 0o660} {
 		fi, err := os.Stat(path)
-		must(t, err)
+		must(f.t, err)
 		if fi.Mode().Perm() != want {
-			t.Fatalf("%s mode %v, want %v", path, fi.Mode().Perm(), want)
+			f.t.Fatalf("%s mode %v, want %v", path, fi.Mode().Perm(), want)
 		}
 	}
 }
@@ -595,4 +607,34 @@ func TestSettleRefreshesCache(t *testing.T) {
 	}
 	took := f.waitCached(tenantID, 600*time.Millisecond)
 	t.Logf("cached %v after the admission", took)
+}
+
+func TestSecondAgentRefused(t *testing.T) {
+	f := newFixture(t)
+	f.start()
+	f.waitPhase(state.Lending)
+	hookBefore, err := os.Stat(f.cfg.HookSocket)
+	must(t, err)
+
+	// Bounded, so a second agent that starts anyway fails the test.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err = Run(ctx, f.cfg)
+	if err == nil || !strings.Contains(err.Error(), "another scav agent is running") {
+		t.Fatalf("second Run = %v", err)
+	}
+	// The first agent keeps its sockets and keeps working.
+	hookAfter, err := os.Stat(f.cfg.HookSocket)
+	must(t, err)
+	if !os.SameFile(hookBefore, hookAfter) {
+		t.Fatal("second agent replaced the hook socket")
+	}
+	if rep := f.do(api.OpPause); !rep.OK {
+		t.Fatalf("pause on the first agent = %+v", rep)
+	}
+	f.waitPhase(state.Quarantined)
+	if !dialable(f.cfg.HookSocket) {
+		t.Fatal("hook socket of the first agent no longer accepts")
+	}
+	f.assertSocketModes()
 }
