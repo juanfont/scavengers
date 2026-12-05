@@ -411,6 +411,23 @@ func KillK3s() error {
 	return err
 }
 
+// KillContainerd kills containerd by pid: the process named exactly
+// containerd, never its shims, which hold the tenants.
+func KillContainerd() error {
+	_, err := NodeSh(`for p in /proc/[0-9]*; do
+  [ "$(cat $p/comm 2>/dev/null)" = containerd ] && kill -9 "${p#/proc/}"
+done; true`)
+	return err
+}
+
+// waitContainerdDown waits until crictl gets no answer.
+func waitContainerdDown(timeout time.Duration) error {
+	return waitFor(timeout, 200*time.Millisecond, func() bool {
+		_, err := NodeExec("crictl", "--timeout", "1s", "ps")
+		return err != nil
+	})
+}
+
 // RestartNode reboots the node: docker restart with no grace, then waits
 // until the node is Ready. The agent is not started.
 func RestartNode() error {

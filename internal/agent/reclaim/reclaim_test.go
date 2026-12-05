@@ -306,6 +306,9 @@ func TestKillHasNoGrace(t *testing.T) {
 	if !slices.Equal(killed, ids) {
 		t.Fatalf("killed = %v", r.Killed)
 	}
+	if len(r.CgroupKilled) != 0 {
+		t.Fatalf("killed by cgroup.kill with the runtime up = %v", r.CgroupKilled)
+	}
 	if r.Phases["kill"] > 500*time.Millisecond {
 		t.Fatalf("kill took %v", r.Phases["kill"])
 	}
@@ -358,6 +361,9 @@ func TestRuntimeDownFallsBackToCgroupKill(t *testing.T) {
 	slices.Sort(k)
 	if !slices.Equal(k, []string{"a", "b"}) {
 		t.Fatalf("killed = %v", r.Killed)
+	}
+	if !slices.Equal(r.CgroupKilled, []string{"a", "b"}) {
+		t.Fatalf("killed by cgroup.kill = %v", r.CgroupKilled)
 	}
 	if len(rt.stopped()) != 0 {
 		t.Fatalf("Stop called with the runtime down: %v", rt.stopped())

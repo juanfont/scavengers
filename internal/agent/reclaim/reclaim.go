@@ -43,11 +43,14 @@ type Deps struct {
 }
 
 // Result is what a reclaim did. Phases has the keys settle, kill, verify and
-// total. Err is set when verification fails or times out.
+// total. Killed lists every container killed, CgroupKilled those killed
+// through the cgroup.kill fallback. Err is set when verification fails or
+// times out.
 type Result struct {
-	Phases map[string]time.Duration
-	Killed []string
-	Err    error
+	Phases       map[string]time.Duration
+	Killed       []string
+	CgroupKilled []string
+	Err          error
 }
 
 // Run reclaims the machine. It assumes the caller has already set a hold, so
@@ -71,7 +74,8 @@ func Run(ctx context.Context, d Deps) Result {
 	phases["verify"] = time.Since(t)
 
 	phases["total"] = time.Since(start)
-	return Result{Phases: phases, Killed: r.killedIDs(), Err: err}
+	killed, byCgroup := r.killedIDs()
+	return Result{Phases: phases, Killed: killed, CgroupKilled: byCgroup, Err: err}
 }
 
 // callTimeout bounds every runtime call, so a hung runtime cannot hold up
@@ -103,10 +107,12 @@ type run struct {
 
 	mu     sync.Mutex
 	killed map[string]bool
+	// byCgroup holds the containers killed through cgroup.kill.
+	byCgroup map[string]bool
 }
 
 func newRun(d Deps) *run {
-	r := &run{d: d, known: map[string]bool{}, paths: map[string]string{}, killed: map[string]bool{}}
+	r := &run{d: d, known: map[string]bool{}, paths: map[string]string{}, killed: map[string]bool{}, byCgroup: map[string]bool{}}
 	if d.Cached != nil {
 		r.remember(d.Cached())
 	}
@@ -139,18 +145,27 @@ func (r *run) classify(ctx context.Context, deadline time.Time) {
 	}
 }
 
-func (r *run) markKilled(id string) {
+func (r *run) markKilled(id string, byCgroup bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.killed[id] = true
+	if byCgroup {
+		r.byCgroup[id] = true
+	}
 }
 
-func (r *run) killedIDs() []string {
+// killedIDs returns every container killed, and those killed through
+// cgroup.kill, each sorted.
+func (r *run) killedIDs() (all, byCgroup []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make([]string, 0, len(r.killed))
-	for id := range r.killed {
-		out = append(out, id)
+	return sortedKeys(r.killed), sortedKeys(r.byCgroup)
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
 	}
 	sort.Strings(out)
 	return out
@@ -219,7 +234,7 @@ func (r *run) killCgroup(id, path string) {
 		return
 	}
 	if err := r.d.Kill(path); err == nil {
-		r.markKilled(id)
+		r.markKilled(id, true)
 	}
 }
 
@@ -230,7 +245,7 @@ func (r *run) stopAll(ctx context.Context, cs []runtime.Container, deadline time
 			cctx, cancel := callCtx(ctx, deadline)
 			defer cancel()
 			if err := r.d.Runtime.Stop(cctx, c.ID); err == nil {
-				r.markKilled(c.ID)
+				r.markKilled(c.ID, false)
 				return
 			}
 			r.killCgroup(c.ID, c.CgroupPath)

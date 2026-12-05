@@ -426,6 +426,9 @@ func (d *daemon) reclaimLocked() reclaim.Result {
 	if len(res.Killed) > 0 {
 		log.Printf("reclaim: killed %v", shortAll(res.Killed))
 	}
+	if len(res.CgroupKilled) > 0 {
+		log.Printf("reclaim: killed by cgroup.kill, the runtime did not stop them: %v", shortAll(res.CgroupKilled))
+	}
 	if res.Err != nil {
 		d.setVerified(time.Time{})
 		if d.ctx.Err() != nil {

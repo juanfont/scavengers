@@ -68,6 +68,22 @@ func noneStartedAfter(t *testing.T, since time.Time, when string) {
 	}
 }
 
+// startsSeen is the positive control for noneStartedAfter: once a pod
+// created after before is running, StartedAfter(before) must list it, or
+// an empty list later proves nothing.
+func startsSeen(t *testing.T, before time.Time) {
+	t.Helper()
+	got := StartedAfter(before)
+	for _, s := range got {
+		if strings.HasPrefix(s, "cannot ") {
+			t.Fatalf("positive control: %s", s)
+		}
+	}
+	if len(got) == 0 {
+		t.Fatal("positive control: StartedAfter lists no start for a pod created after the mark and running, so its empty answers prove nothing")
+	}
+}
+
 func noneRunning(t *testing.T, when string) {
 	t.Helper()
 	cs, err := RunningTenants()
@@ -181,16 +197,19 @@ func TestReclaimWithKubeletStopped(t *testing.T) {
 		}
 	}()
 
+	mark, err := LogMark("t3 runtime down")
+	must(t, err)
 	must(t, KillK3s())
-	// containerd is a child of k3s and goes with it.
-	if err := waitFor(15*time.Second, 200*time.Millisecond, func() bool {
-		_, err := NodeExec("crictl", "--timeout", "1s", "ps")
-		return err != nil
-	}); err != nil {
-		t.Logf("containerd still answers after k3s was killed")
-	} else {
-		t.Logf("k3s and containerd are down")
+	// containerd is a child of k3s and usually goes with it. If it still
+	// answers, kill it by pid, or the fallback is never exercised.
+	if err := waitContainerdDown(15 * time.Second); err != nil {
+		t.Logf("containerd still answers after k3s was killed, killing it")
+		must(t, KillContainerd())
+		if err := waitContainerdDown(15 * time.Second); err != nil {
+			t.Fatal("containerd still answers after it was killed, the test proves nothing")
+		}
 	}
+	t.Logf("k3s and containerd are down")
 	if PIDGone(pid) {
 		t.Fatalf("borrower pid %d died with k3s, the test proves nothing", pid)
 	}
@@ -198,6 +217,10 @@ func TestReclaimWithKubeletStopped(t *testing.T) {
 	reclaim(t)
 	if !PIDGone(pid) {
 		t.Fatalf("borrower pid %d still running after reclaim", pid)
+	}
+	fallback := regexp.MustCompile(`reclaim: killed by cgroup\.kill, the runtime did not stop them: \[[^]]*\b` + c.ID[:12] + `\b`)
+	if log := AgentLogSince(mark); !fallback.MatchString(log) {
+		t.Fatalf("the agent log does not show the borrower %s killed by cgroup.kill:\n%s", c.ID[:12], log)
 	}
 	procs, err := NodeSh(fmt.Sprintf("cat /sys/fs/cgroup%s/cgroup.procs 2>/dev/null; true", cg))
 	must(t, err)
@@ -211,6 +234,12 @@ func TestReclaimWithKubeletStopped(t *testing.T) {
 // never runs at all.
 func TestStartHeldAfterHook(t *testing.T) {
 	begin(t)
+	// The t4 pod never runs, so a control pod checks that StartedAfter
+	// sees starts at all. It is gone before t4 is created.
+	before := time.Now()
+	borrower(t, "t4-control")
+	startsSeen(t, before)
+	must(t, CleanNamespace())
 	must(t, HookDelay(5*time.Second))
 	mark, err := LogMark("t4 pod")
 	must(t, err)
@@ -236,9 +265,11 @@ func TestStartHeldAfterHook(t *testing.T) {
 // machine and a restartPolicy Always pod keeps asking. Nothing starts.
 func TestAgentRestartAndReboot(t *testing.T) {
 	begin(t)
+	before := time.Now()
 	must(t, Pod("t5", "Always", ""))
 	_, err := WaitRunning(1, 2*time.Minute)
 	must(t, err)
+	startsSeen(t, before)
 	reclaim(t)
 	shut := time.Now()
 
@@ -273,6 +304,7 @@ func TestAgentRestartAndReboot(t *testing.T) {
 // restart is refused.
 func TestSidecarRestartDuringHold(t *testing.T) {
 	begin(t)
+	before := time.Now()
 	must(t, Pod("t6", "Always", `  - name: sidecar
     image: busybox:1.37
     imagePullPolicy: IfNotPresent
@@ -286,6 +318,7 @@ func TestSidecarRestartDuringHold(t *testing.T) {
 `))
 	_, err := WaitRunning(3, 2*time.Minute)
 	must(t, err)
+	startsSeen(t, before)
 	reclaim(t)
 	shut := time.Now()
 	for end := shut.Add(20 * time.Second); time.Now().Before(end); time.Sleep(2 * time.Second) {
