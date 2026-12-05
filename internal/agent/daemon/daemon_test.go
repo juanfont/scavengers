@@ -342,13 +342,13 @@ func TestExecSessionHoldsUntilClosed(t *testing.T) {
 
 	c, err := api.Dial(f.cfg.OwnerSocket)
 	must(t, err)
-	release, rep, err := c.Exec(context.Background())
+	s, rep, err := c.Exec(context.Background())
 	must(t, err)
 	if !rep.OK {
 		t.Fatalf("exec = %+v", rep)
 	}
 	f.waitPhase(state.OwnerHeld)
-	release()
+	s.Release()
 	f.waitPhase(state.Cooldown)
 }
 

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"net"
@@ -157,7 +158,7 @@ func TestHookUnknownOp(t *testing.T) {
 func TestExecSessionEndsOnClose(t *testing.T) {
 	f := newFake()
 	c := startOwner(t, f)
-	release, rep, err := c.Exec(context.Background())
+	s, rep, err := c.Exec(context.Background())
 	if err != nil || !rep.OK {
 		t.Fatalf("rep = %+v err = %v", rep, err)
 	}
@@ -167,8 +168,13 @@ func TestExecSessionEndsOnClose(t *testing.T) {
 	if f.endCount() != 0 {
 		t.Fatal("ended early")
 	}
-	release()
-	release()
+	select {
+	case <-s.Done():
+		t.Fatal("Done before release with the agent up")
+	default:
+	}
+	s.Release()
+	s.Release()
 	eventually(t, func() bool { return f.endCount() == 1 })
 	time.Sleep(50 * time.Millisecond)
 	if f.endCount() != 1 {
@@ -190,12 +196,12 @@ func TestTwoExecSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r1()
+	r1.Release()
 	eventually(t, func() bool { return f.endCount() == 1 })
 	if st, _ := c.Do(Request{Op: "status"}); st.Phase != "OwnerHeld" {
 		t.Fatalf("phase after first close = %q", st.Phase)
 	}
-	r2()
+	r2.Release()
 	eventually(t, func() bool { return f.phase() == "Lending" })
 }
 
@@ -213,8 +219,8 @@ func TestExecRefusedClosesAndEnds(t *testing.T) {
 	f := newFake()
 	f.refuse = true
 	c := startOwner(t, f)
-	release, rep, err := c.Exec(context.Background())
-	if err != nil || rep.OK || release == nil || rep.Error != "refused" {
+	s, rep, err := c.Exec(context.Background())
+	if err != nil || rep.OK || s == nil || rep.Error != "refused" {
 		t.Fatalf("rep = %+v err = %v", rep, err)
 	}
 	eventually(t, func() bool { return f.endCount() == 1 })
@@ -294,4 +300,40 @@ func TestOversizedRequestLine(t *testing.T) {
 	if n > 0 && !strings.Contains(string(buf[:n]), "bad request") {
 		t.Fatalf("reply = %q", buf[:n])
 	}
+}
+
+func TestExecSessionDoneWhenAgentGoes(t *testing.T) {
+	l, p := listen(t)
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				if _, err := bufio.NewReader(conn).ReadString('\n'); err != nil {
+					return
+				}
+				conn.Write([]byte(`{"ok":true}` + "\n"))
+				time.Sleep(50 * time.Millisecond)
+			}()
+		}
+	}()
+	c, err := Dial(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, rep, err := c.Exec(context.Background())
+	if err != nil || !rep.OK {
+		t.Fatalf("rep = %+v err = %v", rep, err)
+	}
+	select {
+	case <-s.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("Done never closed after the agent closed the connection")
+	}
+	s.Release()
+	s.Release()
 }

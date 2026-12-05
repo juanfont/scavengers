@@ -104,11 +104,64 @@ func TestExecExitCode(t *testing.T) {
 
 func TestExecRunsCommandWithOutput(t *testing.T) {
 	f := serve(t)
-	code, out, _ := run("exec", "--", "sh", "-c", "echo hi")
+	code, out, errOut := run("exec", "--", "sh", "-c", "echo hi")
 	if code != 0 || out != "hi\n" {
 		t.Fatalf("exit %d, out %q", code, out)
 	}
+	if strings.Contains(errOut, "restarted") {
+		t.Fatalf("restart warning without a restart: %q", errOut)
+	}
 	f.waitEnded(t)
+}
+
+// serveDropping is an owner socket that grants an exec session and then
+// closes the connection, as an agent that restarts does.
+func serveDropping(t *testing.T, after time.Duration) {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "scavcli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	path := filepath.Join(dir, "agent.sock")
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				line, err := bufio.NewReader(c).ReadString('\n')
+				if err != nil || !strings.Contains(line, `"exec"`) {
+					return
+				}
+				c.Write([]byte(`{"ok":true,"phases":{"total":"1ms"}}` + "\n"))
+				time.Sleep(after)
+			}()
+		}
+	}()
+	t.Setenv(EnvOwnerSocket, path)
+}
+
+func TestExecWarnsWhenAgentRestarts(t *testing.T) {
+	serveDropping(t, 100*time.Millisecond)
+	code, out, errOut := run("exec", "--", "sh", "-c", "sleep 0.5; echo done; exit 4")
+	if code != 4 || out != "done\n" {
+		t.Fatalf("exit %d, out %q, err %q", code, out, errOut)
+	}
+	const warn = "the agent restarted during the session, run scav release when you are done\n"
+	if n := strings.Count(errOut, warn); n != 1 {
+		t.Fatalf("warning %d times in %q", n, errOut)
+	}
+	if strings.ContainsAny(errOut, "–—") {
+		t.Fatalf("dash in %q", errOut)
+	}
 }
 
 func TestExecRefused(t *testing.T) {

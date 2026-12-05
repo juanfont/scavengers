@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -54,18 +55,40 @@ func roundTrip(conn net.Conn, br *bufio.Reader, req Request) (Reply, error) {
 	return rep, err
 }
 
+// Session is an open exec session. The machine stays held until Release is
+// called (or the process dies).
+type Session struct {
+	conn net.Conn
+	once sync.Once
+	done chan struct{}
+}
+
+// Release ends the session. It is safe to call more than once.
+func (s *Session) Release() {
+	s.once.Do(func() {
+		if s.conn != nil {
+			_ = s.conn.Close()
+		}
+	})
+}
+
+// Done is closed when the connection to the agent ends, by Release or
+// because the agent went away, as it does when it restarts.
+func (s *Session) Done() <-chan struct{} { return s.done }
+
 // Exec opens an exec session. On a refused reply it closes the connection and
-// returns the reply with a nil error. On success the machine stays held until
-// release is called (or the process dies).
-func (c *Client) Exec(ctx context.Context) (release func(), rep Reply, err error) {
+// returns the reply with a nil error and a session already done.
+func (c *Client) Exec(ctx context.Context) (*Session, Reply, error) {
 	var d net.Dialer
+	var rep Reply
 	conn, err := d.DialContext(ctx, "unix", c.path)
 	if err != nil {
 		return nil, rep, err
 	}
 	// Unblock the round trip if ctx ends while we wait for the reply.
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	rep, err = roundTrip(conn, bufio.NewReader(conn), Request{Op: OpExec})
+	br := bufio.NewReader(conn)
+	rep, err = roundTrip(conn, br, Request{Op: OpExec})
 	if !stop() {
 		// ctx fired first; the connection is already closed.
 		err = ctx.Err()
@@ -74,10 +97,18 @@ func (c *Client) Exec(ctx context.Context) (release func(), rep Reply, err error
 		_ = conn.Close()
 		return nil, rep, err
 	}
+	s := &Session{done: make(chan struct{})}
 	if !rep.OK {
 		_ = conn.Close()
-		return func() {}, rep, nil
+		close(s.done)
+		return s, rep, nil
 	}
-	var once sync.Once
-	return func() { once.Do(func() { _ = conn.Close() }) }, rep, nil
+	s.conn = conn
+	// The agent sends nothing more: a read returns only when the
+	// connection ends.
+	go func() {
+		_, _ = io.Copy(io.Discard, br)
+		close(s.done)
+	}()
+	return s, rep, nil
 }

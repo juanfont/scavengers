@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/juanfont/scavengers/internal/agent/api"
@@ -139,18 +140,23 @@ func replyOK(rep api.Reply, stderr io.Writer) bool {
 // execCmd holds the machine for the life of argv. The session lasts as long
 // as the connection, so if this process dies the agent ends it anyway.
 func execCmd(c *api.Client, argv []string, stdout, stderr io.Writer) int {
-	release, rep, err := c.Exec(context.Background())
+	sess, rep, err := c.Exec(context.Background())
 	if err != nil {
 		fmt.Fprintf(stderr, "scav: exec: %v\n", err)
 		return 1
 	}
-	defer release()
+	defer sess.Release()
 	if !rep.OK {
 		fmt.Fprintf(stderr, "reclaim failed: %s\n", rep.Error)
 		return 1
 	}
 	fmt.Fprintf(stderr, "machine is yours (%s)\n", rep.Phases["total"])
 
+	// A file is handed to the child as is, so it keeps its terminal. Any
+	// other writer is shared with the restart warning, so lock it.
+	if _, ok := stderr.(*os.File); !ok {
+		stderr = &lockedWriter{w: stderr}
+	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, stdout, stderr
 
@@ -165,7 +171,20 @@ func execCmd(c *api.Client, argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "scav: %v\n", err)
 		return 127
 	}
+	// The session lives on the connection. If it ends while CMD runs, the
+	// agent restarted: the owner hold it saved stays until release.
+	exited, watched := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(watched)
+		select {
+		case <-sess.Done():
+			fmt.Fprintln(stderr, "the agent restarted during the session, run scav release when you are done")
+		case <-exited:
+		}
+	}()
 	err = cmd.Wait()
+	close(exited)
+	<-watched
 	var ee *exec.ExitError
 	if err != nil && !errors.As(err, &ee) {
 		fmt.Fprintf(stderr, "scav: %v\n", err)
@@ -180,4 +199,17 @@ func exitCode(ps *os.ProcessState) int {
 		return 128 + int(ws.Signal())
 	}
 	return ps.ExitCode()
+}
+
+// lockedWriter serialises writes from the child's output copier and the
+// restart warning.
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }
