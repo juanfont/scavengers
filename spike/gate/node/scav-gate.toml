@@ -1,0 +1,3 @@
+# containerd drop-in for k3s: every runc container gets the Scav gate hook.
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc]
+  base_runtime_spec = "/etc/scav/base-spec.json"
