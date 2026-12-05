@@ -121,7 +121,16 @@ func runAgent(args []string) int {
 		cfg.GPU = g
 		cfg.DriverCheck = check
 	case "fake-mirror":
-		pids := func() []int { return tenantPIDs(cri, *procRoot) }
+		// The fake GPU has its own CRI client, so its polling never
+		// refreshes the tenant cache the agent's reclaim falls back on.
+		// With NVML nothing does that either.
+		fcri, err := runtime.NewCRI(*criSocket, *procRoot, ex)
+		if err != nil {
+			log.Printf("scav agent: %v", err)
+			return 1
+		}
+		defer fcri.Close()
+		pids := func() []int { return tenantPIDs(fcri, *procRoot) }
 		if *fakeExtra != "" {
 			cfg.GPU = fake.MirrorWithExtra(fakeMirrorUUID, pids, fake.ExtraFile(*fakeExtra))
 		} else {
