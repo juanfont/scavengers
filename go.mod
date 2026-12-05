@@ -3,6 +3,7 @@ module github.com/juanfont/scavengers
 go 1.27.4
 
 require (
+	github.com/NVIDIA/go-nvml v0.13.5-0
 	github.com/containerd/nri v0.12.0
 	google.golang.org/grpc v1.85.0
 	k8s.io/cri-api v0.37.3
