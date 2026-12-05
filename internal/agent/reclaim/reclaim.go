@@ -53,12 +53,7 @@ type Result struct {
 // Run reclaims the machine. It assumes the caller has already set a hold, so
 // the gate is shut.
 func Run(ctx context.Context, d Deps) Result {
-	r := &run{d: d, known: map[string]bool{}, killed: map[string]bool{}}
-	if d.Cached != nil {
-		if cached := d.Cached(); cached != nil {
-			r.learn(cached)
-		}
-	}
+	r := newRun(d)
 
 	phases := map[string]time.Duration{}
 	start := time.Now()
@@ -79,25 +74,59 @@ func Run(ctx context.Context, d Deps) Result {
 	return Result{Phases: phases, Killed: r.killedIDs(), Err: err}
 }
 
+// callTimeout bounds every runtime call, so a hung runtime cannot hold up
+// the reclaim. A variable for tests.
+var callTimeout = 2 * time.Second
+
+// callCtx returns a context for one runtime call: at most callTimeout, and
+// never past deadline when deadline is set.
+func callCtx(ctx context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
+	d := time.Now().Add(callTimeout)
+	if !deadline.IsZero() && deadline.Before(d) {
+		d = deadline
+	}
+	return context.WithDeadline(ctx, d)
+}
+
 type run struct {
 	d Deps
 
 	// known holds every tenant container ID seen in this run, from Cached
-	// or a successful Tenants. A stopped container stays known, since its
-	// processes may linger on the card. determined is false until one of
-	// those gave an answer, and then any container on the card counts.
+	// or a successful Tenants, and paths their cgroup paths. A stopped
+	// container stays known, since its processes may linger on the card.
+	// determined is false until Tenants succeeds in this run: until then
+	// every container process on the card counts as Scav's.
 	known      map[string]bool
+	paths      map[string]string
 	determined bool
 
 	mu     sync.Mutex
 	killed map[string]bool
 }
 
-func (r *run) learn(cs []runtime.Container) {
-	r.determined = true
+func newRun(d Deps) *run {
+	r := &run{d: d, known: map[string]bool{}, paths: map[string]string{}, killed: map[string]bool{}}
+	if d.Cached != nil {
+		r.remember(d.Cached())
+	}
+	return r
+}
+
+// remember records containers as tenants, without vouching that the list is
+// complete.
+func (r *run) remember(cs []runtime.Container) {
 	for _, c := range cs {
 		r.known[c.ID] = true
+		if c.CgroupPath != "" {
+			r.paths[c.ID] = c.CgroupPath
+		}
 	}
+}
+
+// learn records a successful Tenants result.
+func (r *run) learn(cs []runtime.Container) {
+	r.determined = true
+	r.remember(cs)
 }
 
 func (r *run) markKilled(id string) {
@@ -117,12 +146,18 @@ func (r *run) killedIDs() []string {
 	return out
 }
 
+func (r *run) tenants(ctx context.Context, deadline time.Time) ([]runtime.Container, error) {
+	cctx, cancel := callCtx(ctx, deadline)
+	defer cancel()
+	return r.d.Runtime.Tenants(cctx)
+}
+
 // settle polls the in-flight admissions until each is running or gone, or
 // Settle elapses. A timeout is not an error: verification decides.
 func (r *run) settle(ctx context.Context) {
 	deadline := time.Now().Add(r.d.Settle)
 	for {
-		r.settleOnce(ctx)
+		r.settleOnce(ctx, deadline)
 		if len(r.d.Gate.Inflight()) == 0 || !time.Now().Before(deadline) {
 			return
 		}
@@ -132,9 +167,11 @@ func (r *run) settle(ctx context.Context) {
 	}
 }
 
-func (r *run) settleOnce(ctx context.Context) {
+func (r *run) settleOnce(ctx context.Context, deadline time.Time) {
 	for _, a := range r.d.Gate.Inflight() {
-		running, gone, err := r.d.Runtime.State(ctx, a.ID)
+		cctx, cancel := callCtx(ctx, deadline)
+		running, gone, err := r.d.Runtime.State(cctx, a.ID)
+		cancel()
 		if err == nil && (running || gone) {
 			r.d.Gate.Settled(a.ID)
 		}
@@ -142,15 +179,15 @@ func (r *run) settleOnce(ctx context.Context) {
 }
 
 // kill stops every running tenant in parallel. If the runtime cannot list
-// them, it kills the cached cgroups instead.
+// them, or does not answer in time, it kills the cached cgroups instead.
 func (r *run) kill(ctx context.Context) {
-	tenants, err := r.d.Runtime.Tenants(ctx)
+	tenants, err := r.tenants(ctx, time.Time{})
 	if err != nil {
 		r.killCached()
 		return
 	}
 	r.learn(tenants)
-	r.stopAll(ctx, tenants)
+	r.stopAll(ctx, tenants, time.Time{})
 }
 
 func (r *run) killCached() {
@@ -159,33 +196,33 @@ func (r *run) killCached() {
 	}
 	var wg sync.WaitGroup
 	for _, c := range r.d.Cached() {
-		wg.Go(func() { r.killCgroup(c) })
+		wg.Go(func() { r.killCgroup(c.ID, c.CgroupPath) })
 	}
 	wg.Wait()
 }
 
-// killCgroup kills c by its cgroup. A container with no known path is left
-// for verification to judge.
-func (r *run) killCgroup(c runtime.Container) bool {
-	if r.d.Kill == nil || c.CgroupPath == "" {
-		return false
+// killCgroup kills a container by its cgroup. A container with no known
+// path is left for verification to judge.
+func (r *run) killCgroup(id, path string) {
+	if r.d.Kill == nil || path == "" {
+		return
 	}
-	if err := r.d.Kill(c.CgroupPath); err != nil {
-		return false
+	if err := r.d.Kill(path); err == nil {
+		r.markKilled(id)
 	}
-	r.markKilled(c.ID)
-	return true
 }
 
-func (r *run) stopAll(ctx context.Context, cs []runtime.Container) {
+func (r *run) stopAll(ctx context.Context, cs []runtime.Container, deadline time.Time) {
 	var wg sync.WaitGroup
 	for _, c := range cs {
 		wg.Go(func() {
-			if err := r.d.Runtime.Stop(ctx, c.ID); err == nil {
+			cctx, cancel := callCtx(ctx, deadline)
+			defer cancel()
+			if err := r.d.Runtime.Stop(cctx, c.ID); err == nil {
 				r.markKilled(c.ID)
 				return
 			}
-			r.killCgroup(c)
+			r.killCgroup(c.ID, c.CgroupPath)
 		})
 	}
 	wg.Wait()
@@ -197,15 +234,25 @@ func (r *run) stopAll(ctx context.Context, cs []runtime.Container) {
 func (r *run) verify(ctx context.Context) error {
 	deadline := time.Now().Add(r.d.Verify)
 	for {
-		r.settleOnce(ctx)
-		if tenants, err := r.d.Runtime.Tenants(ctx); err == nil {
+		r.settleOnce(ctx, deadline)
+		tenants, terr := r.tenants(ctx, deadline)
+		if terr == nil {
 			r.learn(tenants)
 			if len(tenants) > 0 {
-				r.stopAll(ctx, tenants)
+				r.stopAll(ctx, tenants, deadline)
 			}
 		}
 
-		why := r.dirty()
+		ids, why := r.dirty()
+		if terr != nil && len(ids) > 0 {
+			// The runtime is down and tenant pids are still on the card:
+			// kill their cgroups again.
+			var wg sync.WaitGroup
+			for _, id := range ids {
+				wg.Go(func() { r.killCgroup(id, r.paths[id]) })
+			}
+			wg.Wait()
+		}
 		if why == nil {
 			if n := len(r.d.Gate.Inflight()); n > 0 {
 				why = fmt.Errorf("%d container starts still in flight", n)
@@ -223,17 +270,22 @@ func (r *run) verify(ctx context.Context) error {
 	}
 }
 
-// dirty returns why the card is not clean yet, or nil. A GPU error is never
+// dirty returns why the card is not clean yet, or nil, and the containers
+// whose pids count as Scav's. A GPU error, or no device at all, is never
 // clean.
-func (r *run) dirty() error {
+func (r *run) dirty() (ids []string, why error) {
 	devs, err := r.d.GPU.Devices()
 	if err != nil {
-		return fmt.Errorf("gpu devices: %w", err)
+		return nil, fmt.Errorf("gpu devices: %w", err)
 	}
+	if len(devs) == 0 {
+		return nil, errors.New("gpu reports no devices")
+	}
+	seen := map[string]bool{}
 	for _, dev := range devs {
 		procs, err := r.d.GPU.Processes(dev.UUID)
 		if err != nil {
-			return fmt.Errorf("gpu %s processes: %w", dev.UUID, err)
+			return ids, fmt.Errorf("gpu %s processes: %w", dev.UUID, err)
 		}
 		for _, p := range procs {
 			id, ok, err := r.d.ContainerOf(p.PID)
@@ -241,20 +293,31 @@ func (r *run) dirty() error {
 				if vanished(err) {
 					continue
 				}
-				return fmt.Errorf("pid %d on gpu %s: %w", p.PID, dev.UUID, err)
+				if why == nil {
+					why = fmt.Errorf("pid %d on gpu %s: %w", p.PID, dev.UUID, err)
+				}
+				continue
 			}
 			if !ok {
 				continue // not in a container: the owner's
 			}
-			if !r.determined {
-				return fmt.Errorf("pid %d on gpu %s is in container %s and tenants are unknown", p.PID, dev.UUID, id)
+			if r.determined && !r.known[id] {
+				continue // a container that is not a tenant
 			}
-			if r.known[id] {
-				return fmt.Errorf("pid %d of tenant container %s still on gpu %s", p.PID, id, dev.UUID)
+			if why == nil {
+				if r.determined {
+					why = fmt.Errorf("pid %d of tenant container %s still on gpu %s", p.PID, id, dev.UUID)
+				} else {
+					why = fmt.Errorf("pid %d on gpu %s is in container %s and tenants are unknown", p.PID, dev.UUID, id)
+				}
+			}
+			if !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
 			}
 		}
 	}
-	return nil
+	return ids, why
 }
 
 // vanished reports whether err means the process exited between listing and
