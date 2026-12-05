@@ -1,0 +1,38 @@
+import { Navigate, useSearchParams } from 'react-router-dom'
+import { useAuth } from '../contexts/AuthContext'
+import { Button } from '../components/ui/button'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card'
+import { safeNext } from '../lib/next'
+
+export default function Login() {
+  const { user, isLoading, login } = useAuth()
+  const next = safeNext(useSearchParams()[0].get('next'))
+
+  if (isLoading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center">
+        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div>
+      </div>
+    )
+  }
+
+  if (user) {
+    return <Navigate to={next ?? '/'} replace />
+  }
+
+  return (
+    <div className="flex min-h-screen items-center justify-center bg-background">
+      <Card className="w-full max-w-md">
+        <CardHeader className="text-center">
+          <CardTitle className="text-2xl">ScavServer</CardTitle>
+          <CardDescription>Sign in to continue</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <Button onClick={() => login(next)} className="w-full" size="lg">
+            Sign in with SSO
+          </Button>
+        </CardContent>
+      </Card>
+    </div>
+  )
+}

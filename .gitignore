@@ -1,3 +1,18 @@
 /scav
+/scav-server
 /juangocheck
 /bin/
+
+# Local state and secrets
+*.db
+*.db-shm
+*.db-wal
+config.yml
+config.yaml
+*.env
+.env.*
+
+# Frontend
+web/node_modules/
+web/dist/*
+!web/dist/.gitkeep

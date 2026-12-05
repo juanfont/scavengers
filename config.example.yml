@@ -1,0 +1,52 @@
+# scav-server Configuration
+
+listen_addr: ":8080"
+advertise_url: "http://localhost:8080"
+
+# Admin mode timeout (how long admin mode stays active)
+admin_mode_timeout: 30m
+
+# Proxies allowed to say who the client is, in X-Forwarded-For. The header is
+# ignored from anyone else, so a client cannot choose the address written to
+# the audit log. The default is loopback: a reverse proxy on this host.
+trusted_proxies:
+  - 127.0.0.0/8
+  - ::1/128
+
+# Database configuration
+database:
+  path: "scav-server.db"
+
+# Session configuration
+session:
+  cookie_name: "scav-server_session"
+  cookie_expiry: 24h
+  # Generate with: openssl rand -hex 16
+  authentication_key: "your-32-byte-auth-key-here-xxx"
+  encryption_key: "your-32-byte-encryption-key-xx"
+
+# OIDC configuration
+oidc:
+  issuer: "https://login.microsoftonline.com/{tenant}/v2.0"
+  client_id: "your-client-id"
+  client_secret: "your-client-secret"
+  scopes:
+    - openid
+    - profile
+    - email
+
+# Background tasks (Asynq task queue, requires Redis)
+tasks:
+  enabled: false
+
+# Redis configuration (only used when tasks are enabled)
+redis:
+  addr: "localhost:6379"
+  password: ""
+  db: 0
+
+# Logging configuration
+logging:
+  level: info
+  format: text
+  with_caller: false

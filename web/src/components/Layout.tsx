@@ -1,0 +1,233 @@
+import { useState, useEffect } from 'react'
+import { Outlet, Link, useLocation } from 'react-router-dom'
+import { useAuth } from '../contexts/AuthContext'
+import { useAdmin } from '../contexts/AdminContext'
+import { useBreadcrumb } from '../contexts/BreadcrumbContext'
+import { AdminModeToggle } from './AdminModeToggle'
+import { ImpersonationBanner } from './ImpersonationBanner'
+import { Button } from './ui/button'
+import { Badge } from './ui/badge'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from './ui/dropdown-menu'
+import { Home, LogOut, User, ChevronRight, Users, FileText, Clock, ListTodo } from 'lucide-react'
+
+const navItems = [
+  {
+    title: 'Home',
+    url: '/',
+    icon: Home,
+  },
+  // Add your navigation items here
+]
+
+const adminNavItems = [
+  {
+    title: 'Users',
+    url: '/admin/users',
+    icon: Users,
+  },
+  {
+    title: 'Audit Logs',
+    url: '/admin/audit-logs',
+    icon: FileText,
+  },
+  {
+    title: 'Tasks',
+    url: '/admin/tasks',
+    icon: ListTodo,
+  },
+]
+
+function AdminModeCountdown() {
+  const { adminModeState } = useAdmin()
+  const [remaining, setRemaining] = useState('')
+
+  useEffect(() => {
+    if (!adminModeState?.since) return
+
+    const updateCountdown = () => {
+      const elapsed = Date.now() - new Date(adminModeState.since).getTime()
+      const mins = Math.floor(elapsed / 60000)
+      const hrs = Math.floor(mins / 60)
+      if (hrs > 0) {
+        setRemaining(`${hrs}h ${mins % 60}m`)
+      } else {
+        setRemaining(`${mins}m`)
+      }
+    }
+
+    updateCountdown()
+    const interval = setInterval(updateCountdown, 30000)
+    return () => clearInterval(interval)
+  }, [adminModeState?.since])
+
+  if (!adminModeState) return null
+
+  return (
+    <Badge variant="outline" className="gap-1 text-xs font-normal">
+      <Clock className="h-3 w-3" />
+      {remaining}
+    </Badge>
+  )
+}
+
+export default function Layout() {
+  const { user, logout } = useAuth()
+  const { isAdminMode } = useAdmin()
+  const { items: breadcrumbItems } = useBreadcrumb()
+  const location = useLocation()
+
+  return (
+    <div className="flex h-screen flex-col">
+      <ImpersonationBanner />
+      <div className="flex flex-1 overflow-hidden">
+        {/* Sidebar */}
+        <aside className="w-64 border-r bg-card">
+          <div className="flex h-16 items-center border-b px-6">
+            <span className="text-lg font-semibold">ScavServer</span>
+          </div>
+          <nav className="flex-1 p-4">
+            <ul className="space-y-1">
+              {navItems.map((item) => {
+                const Icon = item.icon
+                const isActive = location.pathname === item.url
+                return (
+                  <li key={item.url}>
+                    <Link
+                      to={item.url}
+                      className={`flex items-center gap-3 rounded-md px-3 py-2 text-sm transition-colors ${
+                        isActive
+                          ? 'bg-accent text-accent-foreground'
+                          : 'hover:bg-accent hover:text-accent-foreground'
+                      }`}
+                    >
+                      <Icon className="h-4 w-4" />
+                      {item.title}
+                    </Link>
+                  </li>
+                )
+              })}
+            </ul>
+
+            {user?.is_admin && (
+              <>
+                <div className="mt-6 mb-2 px-3 text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                  Administration
+                </div>
+                <ul className="space-y-1">
+                  {adminNavItems.map((item) => {
+                    const Icon = item.icon
+                    const isActive = location.pathname === item.url
+                    const disabled = !isAdminMode
+                    return (
+                      <li key={item.url}>
+                        {disabled ? (
+                          <span
+                            className="flex items-center gap-3 rounded-md px-3 py-2 text-sm text-muted-foreground/50 cursor-not-allowed"
+                          >
+                            <Icon className="h-4 w-4" />
+                            {item.title}
+                          </span>
+                        ) : (
+                          <Link
+                            to={item.url}
+                            className={`flex items-center gap-3 rounded-md px-3 py-2 text-sm transition-colors ${
+                              isActive
+                                ? 'bg-accent text-accent-foreground'
+                                : 'hover:bg-accent hover:text-accent-foreground'
+                            }`}
+                          >
+                            <Icon className="h-4 w-4" />
+                            {item.title}
+                          </Link>
+                        )}
+                      </li>
+                    )
+                  })}
+                </ul>
+              </>
+            )}
+          </nav>
+        </aside>
+
+        {/* Main content */}
+        <div className="flex flex-1 flex-col">
+          {/* Header */}
+          <header className="flex h-16 items-center justify-between border-b px-6">
+            {/* Breadcrumb */}
+            <nav className="flex items-center gap-2 text-sm">
+              {breadcrumbItems.map((item, index) => (
+                <span key={index} className="flex items-center gap-2">
+                  {index > 0 && <ChevronRight className="h-4 w-4 text-muted-foreground" />}
+                  {item.href ? (
+                    <Link to={item.href} className="text-muted-foreground hover:text-foreground">
+                      {item.label}
+                    </Link>
+                  ) : (
+                    <span className="font-medium">{item.label}</span>
+                  )}
+                </span>
+              ))}
+            </nav>
+
+            {/* Admin controls + User menu */}
+            <div className="ml-auto flex items-center gap-2">
+              {user?.is_admin && isAdminMode && <AdminModeCountdown />}
+              {user?.is_admin && <AdminModeToggle />}
+
+              {/* User dropdown menu */}
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="ghost" size="icon">
+                    {user?.profile_pic_url ? (
+                      <img
+                        src={user.profile_pic_url}
+                        alt={user.display_name || user.name}
+                        className="h-8 w-8 rounded-full"
+                      />
+                    ) : (
+                      <User className="h-4 w-4" />
+                    )}
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-56">
+                  <DropdownMenuLabel>
+                    <div className="flex flex-col space-y-1">
+                      <p className="text-sm font-medium leading-none">
+                        {user?.display_name || user?.name}
+                      </p>
+                      <p className="text-xs leading-none text-muted-foreground">
+                        {user?.email}
+                      </p>
+                      {user?.is_admin && (
+                        <p className="text-xs leading-none text-orange-600 dark:text-orange-400 mt-1">
+                          Administrator
+                        </p>
+                      )}
+                    </div>
+                  </DropdownMenuLabel>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem onClick={logout} className="text-red-600 dark:text-red-400">
+                    <LogOut className="mr-2 h-4 w-4" />
+                    <span>Sign out</span>
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+          </header>
+
+          {/* Page content */}
+          <main className="flex-1 overflow-auto p-6">
+            <Outlet />
+          </main>
+        </div>
+      </div>
+    </div>
+  )
+}

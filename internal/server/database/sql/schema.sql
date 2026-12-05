@@ -1,0 +1,89 @@
+-- Database schema for scav-server.
+--
+-- This file is the single source of truth for the schema. It is embedded into the
+-- binary and applied on startup by squibble (github.com/tailscale/squibble) as the
+-- `Current` schema.
+--
+-- Greenfield workflow (you are here): squibble brings any empty database up to match
+-- this file exactly -- no migration rules required. Just edit the statements below
+-- and restart. Keep every statement idempotent (CREATE TABLE/INDEX IF NOT EXISTS) so
+-- re-applying is safe.
+--
+-- Evolving a schema that already holds data (later): squibble compares a hash of the
+-- live database against this file and refuses to start on any drift it cannot explain.
+-- At that point you register migration rules that transform the old schema into the
+-- new one. See https://pkg.go.dev/github.com/tailscale/squibble for how to add them.
+-- We are not there yet, so no migrations are defined.
+--
+-- Note: any table created at runtime by a library (e.g. the sqlitestore `sessions`
+-- table) MUST be declared here too, otherwise it shows up as unexplained drift the
+-- moment a second process (the worker, or a restarted server) opens the database.
+
+-- Users table
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    email TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    profile_pic_url TEXT NOT NULL DEFAULT '',
+    provider_identifier TEXT UNIQUE,
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    last_login DATETIME,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    modified_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    deleted_at DATETIME
+);
+
+CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+CREATE INDEX IF NOT EXISTS idx_users_provider_identifier ON users(provider_identifier);
+
+-- Audit log table
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+    actor_user_id TEXT,
+    action TEXT NOT NULL,
+    resource_type TEXT NOT NULL,
+    resource_id TEXT NOT NULL,
+    changes TEXT,
+    ip_address TEXT,
+    user_agent TEXT,
+    FOREIGN KEY (actor_user_id) REFERENCES users(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_log_timestamp ON audit_log(timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_log_actor ON audit_log(actor_user_id);
+CREATE INDEX IF NOT EXISTS idx_audit_log_action ON audit_log(action);
+CREATE INDEX IF NOT EXISTS idx_audit_log_resource ON audit_log(resource_type, resource_id);
+
+-- Notifications table
+CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    type TEXT NOT NULL DEFAULT 'info',
+    title TEXT NOT NULL,
+    message TEXT NOT NULL,
+    link TEXT,
+    read INTEGER NOT NULL DEFAULT 0,
+    read_at DATETIME,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES users(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_notifications_user_id ON notifications(user_id);
+CREATE INDEX IF NOT EXISTS idx_notifications_read ON notifications(user_id, read);
+
+-- Sessions table. Managed here (rather than left to sqlitestore's lazy
+-- CREATE TABLE IF NOT EXISTS) so squibble's schema digest stays stable: otherwise
+-- the table appears at runtime and any second process opening the database (e.g.
+-- the worker, or a restarted server) fails schema validation. The column
+-- definitions must match github.com/michaeljs1990/sqlitestore exactly.
+CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY,
+    session_data LONGBLOB,
+    created_on TIMESTAMP DEFAULT 0,
+    modified_on TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    expires_on TIMESTAMP DEFAULT 0
+);
+
+-- Add your application-specific tables below
