@@ -15,13 +15,14 @@ package tailnet
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
-	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/juanfont/headscale/hscontrol"
@@ -55,10 +56,12 @@ type Config struct {
 
 // Tailnet is a running embedded Headscale.
 type Tailnet struct {
-	app    *hscontrol.Headscale
-	user   types.UserID
-	cancel context.CancelFunc
-	done   chan error
+	app     *hscontrol.Headscale
+	user    types.UserID
+	cancel  context.CancelFunc
+	closing atomic.Bool
+	done    chan struct{} // closed when Serve has returned
+	err     error         // set before done closes
 }
 
 // Start writes the policy, starts Headscale and makes sure the user scav
@@ -77,10 +80,10 @@ func Start(ctx context.Context, c Config) (*Tailnet, error) {
 		return nil, fmt.Errorf("starting headscale: %w", err)
 	}
 
-	t := &Tailnet{app: app, cancel: cancel, done: make(chan error, 1)}
-	go func() { t.done <- app.Serve(runCtx) }()
+	t := &Tailnet{app: app, cancel: cancel, done: make(chan struct{})}
+	go t.serve(runCtx)
 
-	err = t.waitListening(ctx, c.ListenAddr, c.TLSCertFile != "")
+	err = t.waitReady(ctx)
 	if err == nil {
 		err = t.ensureUser()
 	}
@@ -92,12 +95,42 @@ func Start(ctx context.Context, c Config) (*Tailnet, error) {
 	return t, nil
 }
 
-// Close stops Headscale and waits until it has closed its database.
+// serve runs Headscale until it stops, and records why.
+func (t *Tailnet) serve(ctx context.Context) {
+	defer close(t.done)
+	err := t.app.Serve(ctx)
+	switch {
+	case err != nil:
+		t.err = fmt.Errorf("headscale: %w", err)
+	case !t.closing.Load():
+		// Serve returns nil when its context ends: the caller's ctx did.
+		t.err = fmt.Errorf("headscale stopped: %w", context.Cause(ctx))
+	}
+}
+
+// Done is closed once Headscale has stopped, by Close or on its own.
+func (t *Tailnet) Done() <-chan struct{} {
+	return t.done
+}
+
+// Err says why Headscale stopped: nil while it runs and after a clean
+// Close, an error when it failed or its context ended.
+func (t *Tailnet) Err() error {
+	select {
+	case <-t.done:
+		return t.err
+	default:
+		return nil
+	}
+}
+
+// Close stops Headscale and waits until it has closed its database. It
+// returns the error Headscale stopped with, nil after a clean stop.
 func (t *Tailnet) Close() error {
+	t.closing.Store(true)
 	t.cancel()
-	err := <-t.done
-	t.done <- err // a second Close returns at once
-	return err
+	<-t.done
+	return t.err
 }
 
 // NodeKey mints a pre-auth key for the user scav carrying tags. It is
@@ -228,49 +261,33 @@ func headscaleConfig(c Config) (*types.Config, error) {
 	return &cfg, nil
 }
 
-// waitListening waits until Headscale accepts connections on addr, or
-// Serve fails. With TLS on it completes a handshake, so Headscale does not
-// log a failed one; the probe sends nothing, so it skips verification.
-func (t *Tailnet) waitListening(ctx context.Context, addr string, useTLS bool) error {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return fmt.Errorf("tailnet listen address %q: %w", addr, err)
-	}
-	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
-		host = "127.0.0.1"
-	}
-	target := net.JoinHostPort(host, port)
-
+// waitReady waits until Headscale says it is ready, which it does once
+// every listener is bound and every component has started, or until Serve
+// fails, for example on a port already in use.
+func (t *Tailnet) waitReady(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, startTimeout)
 	defer cancel()
 
-	var d interface {
-		DialContext(ctx context.Context, network, addr string) (net.Conn, error)
-	} = &net.Dialer{}
-	if useTLS {
-		d = &tls.Dialer{Config: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // liveness probe only
-	}
-	for {
-		select {
-		case err := <-t.done:
-			t.done <- err
-			if err == nil {
-				err = errors.New("stopped")
-			}
-			return fmt.Errorf("headscale: %w", err)
-		default:
-		}
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/ready", nil)
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
 
-		conn, err := d.DialContext(ctx, "tcp", target)
-		if err == nil {
-			conn.Close()
+	for {
+		rec := httptest.NewRecorder()
+		t.app.ReadyHandler(rec, req)
+		if rec.Code == http.StatusOK {
 			return nil
 		}
 
 		select {
+		case <-t.done:
+			if t.err == nil {
+				return errors.New("headscale stopped while starting")
+			}
+			return t.err
 		case <-ctx.Done():
-			return fmt.Errorf("headscale not listening on %s: %w", target, ctx.Err())
-		case <-time.After(50 * time.Millisecond):
+			return fmt.Errorf("headscale not ready: %w", ctx.Err())
+		case <-tick.C:
 		}
 	}
 }

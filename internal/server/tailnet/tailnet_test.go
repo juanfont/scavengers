@@ -15,16 +15,21 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/juanfont/headscale/hscontrol/config"
+	"github.com/juanfont/headscale/hscontrol/types"
 	"tailscale.com/envknob"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
+	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 )
 
@@ -299,4 +304,149 @@ func selfSigned(t *testing.T, dir string) (certFile, keyFile string, pool *x509.
 	pool = x509.NewCertPool()
 	pool.AddCert(cert)
 	return certFile, keyFile, pool
+}
+
+// TestStartFailsWhenPortTaken: a Headscale that cannot bind its listener
+// fails Start instead of reporting success.
+func TestStartFailsWhenPortTaken(t *testing.T) {
+	c := testConfig(t, t.TempDir())
+	l, err := net.Listen("tcp", c.ListenAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	tn, err := Start(context.Background(), c)
+	if err == nil {
+		tn.Close()
+		t.Fatal("Start succeeded with ListenAddr already taken")
+	}
+	if !errors.Is(err, syscall.EADDRINUSE) {
+		t.Errorf("Start error %v, want address in use", err)
+	}
+}
+
+// TestDoneWhenHeadscaleStops: Headscale stopping after Start is visible
+// through Done and Err.
+func TestDoneWhenHeadscaleStops(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tn, err := Start(ctx, testConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer tn.Close()
+
+	select {
+	case <-tn.Done():
+		t.Fatal("Done closed while Headscale runs")
+	default:
+	}
+	if err := tn.Err(); err != nil {
+		t.Fatalf("Err while running: %v", err)
+	}
+
+	cancel()
+	select {
+	case <-tn.Done():
+	case <-time.After(30 * time.Second):
+		t.Fatal("Done not closed after Headscale stopped")
+	}
+	if tn.Err() == nil {
+		t.Fatal("Err is nil after Headscale stopped on its own")
+	}
+
+	// A clean Close reports no error.
+	tn2 := startTailnet(t, testConfig(t, t.TempDir()))
+	if err := tn2.Close(); err != nil {
+		t.Errorf("clean Close: %v", err)
+	}
+	<-tn2.Done()
+}
+
+// TestCompiledFilterOnly6443 checks the filter Headscale compiles from the
+// policy, with one server node and two agent nodes registered through
+// their keys: agents accept nothing, the server accepts the agents on 6443
+// only.
+func TestCompiledFilterOnly6443(t *testing.T) {
+	tn := startTailnet(t, testConfig(t, t.TempDir()))
+	st := tn.app.GetState()
+
+	register := func(hostname, tag string) hsnode {
+		t.Helper()
+		k, err := tn.NodeKey(context.Background(), false, []string{tag}, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nv, ch, err := st.HandleNodeFromPreAuthKey(tailcfg.RegisterRequest{
+			NodeKey:  key.NewNode().Public(),
+			Auth:     &tailcfg.RegisterResponseAuth{AuthKey: k},
+			Hostinfo: &tailcfg.Hostinfo{Hostname: hostname},
+		}, key.NewMachine().Public())
+		if err != nil {
+			t.Fatalf("register %s: %v", hostname, err)
+		}
+		tn.app.Change(ch)
+		if len(nv.IPs()) == 0 {
+			t.Fatalf("%s has no tailnet IPs", hostname)
+		}
+		return hsnode{id: nv.ID(), ips: nv.IPs()}
+	}
+	server := register("scav-server", TagServer)
+	agents := []hsnode{register("agent-1", TagNode), register("agent-2", TagNode)}
+
+	for _, a := range agents {
+		nv, _ := st.GetNodeByID(a.id)
+		rules, err := st.FilterForNode(nv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rules) != 0 {
+			t.Errorf("agent %v accepts %+v, want nothing", a.ips, rules)
+		}
+	}
+
+	nv, _ := st.GetNodeByID(server.id)
+	rules, err := st.FilterForNode(nv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rules) != 1 {
+		t.Fatalf("server filter has %d rules, want 1: %+v", len(rules), rules)
+	}
+	r := rules[0]
+
+	var wantSrc []string
+	for _, a := range agents {
+		for _, ip := range a.ips {
+			wantSrc = append(wantSrc, ip.String())
+		}
+	}
+	gotSrc := slices.Clone(r.SrcIPs)
+	slices.Sort(gotSrc)
+	slices.Sort(wantSrc)
+	if !slices.Equal(gotSrc, wantSrc) {
+		t.Errorf("server rule sources %v, want the agents %v", r.SrcIPs, wantSrc)
+	}
+
+	serverIPs := map[string]bool{}
+	for _, ip := range server.ips {
+		serverIPs[ip.String()] = true
+	}
+	if len(r.DstPorts) == 0 {
+		t.Fatal("server rule has no destinations")
+	}
+	for _, d := range r.DstPorts {
+		if !serverIPs[d.IP] {
+			t.Errorf("destination %s is not a server IP %v", d.IP, server.ips)
+		}
+		if d.Ports.First != APIPort || d.Ports.Last != APIPort {
+			t.Errorf("destination %s ports %d-%d, want %d only", d.IP, d.Ports.First, d.Ports.Last, APIPort)
+		}
+	}
+}
+
+type hsnode struct {
+	id  types.NodeID
+	ips []netip.Addr
 }
