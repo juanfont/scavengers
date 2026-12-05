@@ -125,6 +125,10 @@ func runAgent(args []string) int {
 		cfg.GPU = g
 		cfg.DriverCheck = check
 	case "fake-mirror":
+		log.Printf("WARNING: fake GPU in use: this agent does not see real GPUs. --gpu=fake-mirror is for tests only")
+		if *fakeExtra != "" {
+			log.Printf("WARNING: fake GPU extra processes from %s, for tests only", *fakeExtra)
+		}
 		// The fake GPU has its own CRI client, so its polling never
 		// refreshes the tenant cache the agent's reclaim falls back on.
 		// With NVML nothing does that either.

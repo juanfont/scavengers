@@ -60,7 +60,8 @@ func Decide(state io.Reader, exempt map[string]bool, admit func(api.Request) (ap
 	if !rep.OK {
 		return fmt.Errorf("scav gate: refusing %s/%s: %s", ns, pod, rep.Error)
 	}
-	if d := testDelay(); d > 0 {
+	if d, path := testDelay(); d > 0 {
+		fmt.Fprintf(os.Stderr, "scav gate: warning: test-only delay file %s in use, waiting %s after admitting %s/%s\n", path, d, ns, pod)
 		time.Sleep(d)
 	}
 	return nil
@@ -75,25 +76,26 @@ const (
 )
 
 // testDelay reads the delay file: milliseconds as an integer, or a Go
-// duration. A missing or unreadable file means no delay.
-func testDelay() time.Duration {
+// duration. A missing or unreadable file means no delay. It returns the
+// path it read too.
+func testDelay() (time.Duration, string) {
 	path := os.Getenv(EnvDelayFile)
 	if path == "" {
 		path = DefaultDelayFile
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return 0
+		return 0, path
 	}
 	s := strings.TrimSpace(string(b))
 	if ms, err := strconv.Atoi(s); err == nil {
-		return time.Duration(ms) * time.Millisecond
+		return time.Duration(ms) * time.Millisecond, path
 	}
 	d, err := time.ParseDuration(s)
 	if err != nil {
-		return 0
+		return 0, path
 	}
-	return d
+	return d, path
 }
 
 // AdmitVia returns an admit function that sends one request to the hook
