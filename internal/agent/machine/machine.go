@@ -31,9 +31,10 @@ type Machine struct {
 	sessions map[string]struct{}
 	nextID   int
 	started  bool
-	// carried is true while a session Owner hold was loaded from disk. Only
-	// Release or ClearHold(Owner) ends it, not a new session. A hold loaded
-	// with host jobs is not carried.
+	// carried is true while a session Owner hold was loaded from disk, or
+	// after HoldOwner. Only Release or ClearHold(Owner) ends it, not a new
+	// session or host jobs ending. A hold loaded with host jobs is not
+	// carried if host jobs set it.
 	carried bool
 	// dirty is true after a failed save, until a save succeeds. The gate
 	// stays shut meanwhile.
@@ -51,10 +52,10 @@ func New(path string, g *gate.Gate, clock func() time.Time) (*Machine, error) {
 	switch {
 	case err == nil:
 		m.st = st
-		// An Owner hold with host jobs is a host-job hold and clears when
-		// they end. Without them it is a session hold, and is carried.
-		_, owner := st.Holds[state.Owner]
-		m.carried = owner && len(st.HostJobs) == 0
+		// An Owner hold that host jobs set is a host-job hold and clears
+		// when they end. Any other Owner hold is carried.
+		h, owner := st.Holds[state.Owner]
+		m.carried = owner && (len(st.HostJobs) == 0 || h.Note != hostJobNote)
 		if m.st.Holds == nil {
 			m.st.Holds = map[state.Reason]state.Hold{}
 		}
@@ -112,6 +113,32 @@ func (m *Machine) ClearHold(r state.Reason) error {
 		m.carried = false
 	}
 	return nil
+}
+
+// HoldOwner sets the Owner hold as an explicit owner command. It behaves
+// like a carried hold: only Release or ClearHold(Owner) clears it, not
+// sessions or host jobs ending, and it is carried across a restart. An
+// existing Owner hold keeps its start time and takes the new note.
+func (m *Machine) HoldOwner(note string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	next := m.cloneLocked()
+	if next.Holds == nil {
+		next.Holds = map[state.Reason]state.Hold{}
+	}
+	h, ok := next.Holds[state.Owner]
+	if !ok {
+		h.Since = m.clock()
+	}
+	h.Note = note
+	next.Holds[state.Owner] = h
+	err := m.commit(next)
+	// A failed save still keeps the hold in memory, so mark it carried
+	// whenever it is there.
+	if _, ok := m.st.Holds[state.Owner]; ok {
+		m.carried = true
+	}
+	return err
 }
 
 // BeginSession registers an owner session and sets the Owner hold.

@@ -357,3 +357,33 @@ func TestRestartHostJobHoldClearsWhenJobsEnd(t *testing.T) {
 	must(t, f.m.SetHostJobs(nil))
 	f.wantPhase(state.Cooldown, false)
 }
+
+func TestHoldOwnerSurvivesSessions(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	must(t, f.m.HoldOwner("reclaim"))
+	f.wantPhase(state.OwnerHeld, false)
+	id, err := f.m.BeginSession()
+	must(t, err)
+	must(t, f.m.EndSession(id))
+	f.wantStillHeldAfterCooldown()
+	must(t, f.m.Release())
+	f.wantPhase(state.Cooldown, false)
+}
+
+func TestHoldOwnerOverHostJobsSurvivesJobsEndingAndRestart(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	must(t, f.m.SetHostJobs([]state.HostJob{{PID: 5, StartTime: 9}}))
+	must(t, f.m.HoldOwner("reclaim"))
+	must(t, f.m.SetHostJobs(nil))
+	f.wantPhase(state.OwnerHeld, false)
+
+	must(t, f.m.SetHostJobs([]state.HostJob{{PID: 6, StartTime: 9}}))
+	f.restart()
+	f.m.Start()
+	must(t, f.m.SetHostJobs(nil))
+	f.wantStillHeldAfterCooldown()
+	must(t, f.m.Release())
+	f.wantPhase(state.Cooldown, false)
+}
