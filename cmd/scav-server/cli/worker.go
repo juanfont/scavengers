@@ -6,8 +6,8 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/juanfont/juango/tasks"
 	"github.com/juanfont/scavengers/internal/server/database"
+	"github.com/juanfont/scavengers/internal/server/tasks"
 	internalTasks "github.com/juanfont/scavengers/internal/server/tasks"
 	"github.com/juanfont/scavengers/internal/server/types"
 	"github.com/rs/zerolog"

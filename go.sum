@@ -269,8 +269,6 @@ github.com/jsimonetti/rtnetlink v1.4.2 h1:Df9w9TZ3npHTyDn0Ev9e1uzmN2odmXd0QX+J5G
 github.com/jsimonetti/rtnetlink v1.4.2/go.mod h1:92s6LJdE+1iOrw+F2/RO7LYI2Qd8pPpFNNUYW06gcoM=
 github.com/juanfont/headscale v0.29.1-0.20261204150413-9597398856d5 h1:9Xmm2frVUfKjHAdy0JVcRJhi1AFue3eIC1+4pHE0JkY=
 github.com/juanfont/headscale v0.29.1-0.20261204150413-9597398856d5/go.mod h1:7esYvVhJevxDevOTRcKvb7BPbE5nBUIVir3peBrqgTk=
-github.com/juanfont/juango v0.5.0 h1:C0uXQotu6UOxEBsB3tXzyDtSRC5T307cdrWtn11+KL4=
-github.com/juanfont/juango v0.5.0/go.mod h1:ZRLfUJLFYBP0S5D3at9tZGMLCX7xbtPwUwswj14Ci7g=
 github.com/kamstrup/intmap v0.5.2 h1:qnwBm1mh4XAnW9W9Ue9tZtTff8pS6+s6iKF6JRIV2Dk=
 github.com/kamstrup/intmap v0.5.2/go.mod h1:gWUVWHKzWj8xpJVFf5GC0O26bWmv3GqdnIX/LMT6Aq4=
 github.com/klauspost/compress v1.20.3 h1:zWNoFqq/lSuYQRim3dUXlXeA0IqwuZGicdG5ZTfY5j4=

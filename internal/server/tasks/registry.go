@@ -1,12 +1,11 @@
 package tasks
 
 import (
-	"github.com/juanfont/juango/tasks"
 	"github.com/juanfont/scavengers/internal/server/database"
 )
 
 // RegisterHandlers registers all task handlers with the server.
-func RegisterHandlers(server *tasks.Server, db *database.Database) {
+func RegisterHandlers(server *Server, db *database.Database) {
 	// Register dummy task for testing
 	server.HandleFunc(TypeDummyTask, HandleDummyTask)
 

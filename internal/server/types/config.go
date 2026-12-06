@@ -44,13 +44,6 @@ type RedisConfig struct {
 	DB       int    `mapstructure:"db"`
 }
 
-type OIDCConfig struct {
-	Issuer       string   `mapstructure:"issuer"`
-	ClientID     string   `mapstructure:"client_id"`
-	ClientSecret string   `mapstructure:"client_secret"`
-	Scopes       []string `mapstructure:"scopes"`
-}
-
 type Config struct {
 	ListenAddr       string        `mapstructure:"listen_addr"`
 	AdvertiseURL     string        `mapstructure:"advertise_url"`

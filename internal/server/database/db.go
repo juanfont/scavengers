@@ -8,9 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jmoiron/sqlx"
-	"github.com/juanfont/juango/database"
-	juangotypes "github.com/juanfont/juango/types"
+	"github.com/juanfont/scavengers/internal/server/types"
 	"github.com/tailscale/squibble"
 )
 
@@ -22,28 +20,20 @@ var dbSchema string
 // add a rule.
 var schemaUpdates = []squibble.UpdateRule{}
 
-type Database struct {
-	*database.Database
-}
-
 func New(path string) (*Database, error) {
-	db, err := database.New(path, dbSchema, schemaUpdates...)
-	if err != nil {
-		return nil, err
-	}
-	return &Database{Database: db}, nil
+	return Open(path, dbSchema, schemaUpdates...)
 }
 
 // CreateOrUpdateUserFromClaim creates or updates a user from OIDC claims.
 // Implements auth.UserStore interface.
-func (d *Database) CreateOrUpdateUserFromClaim(claims *juangotypes.OIDCClaims) (*juangotypes.User, error) {
+func (d *Database) CreateOrUpdateUserFromClaim(claims *types.OIDCClaims) (*types.User, error) {
 	identifier := claims.Identifier()
 
-	var user juangotypes.User
+	var user types.User
 	err := d.DB().Get(&user, "SELECT * FROM users WHERE provider_identifier = ?", identifier)
 	if err != nil {
 		// Create new user
-		user = juangotypes.User{
+		user = types.User{
 			ID: uuid.New(),
 		}
 		user.FromClaim(claims)
@@ -79,8 +69,8 @@ func (d *Database) UpdateLastLogin(ctx context.Context, userID uuid.UUID) error 
 
 // GetUserByID retrieves a user by ID.
 // Implements auth.UserStore interface.
-func (d *Database) GetUserByID(ctx context.Context, userID uuid.UUID) (*juangotypes.User, error) {
-	var user juangotypes.User
+func (d *Database) GetUserByID(ctx context.Context, userID uuid.UUID) (*types.User, error) {
+	var user types.User
 	err := d.DB().GetContext(ctx, &user, "SELECT * FROM users WHERE id = ?", userID.String())
 	if err != nil {
 		return nil, err
@@ -90,17 +80,12 @@ func (d *Database) GetUserByID(ctx context.Context, userID uuid.UUID) (*juangoty
 
 // CreateAuditLog creates an audit log entry.
 // Implements auth.AuditLogger interface.
-func (d *Database) CreateAuditLog(ctx context.Context, log *juangotypes.AuditLog) error {
+func (d *Database) CreateAuditLog(ctx context.Context, log *types.AuditLog) error {
 	_, err := d.DB().NamedExecContext(ctx, `
 		INSERT INTO audit_log (timestamp, actor_user_id, action, resource_type, resource_id, changes, ip_address, user_agent)
 		VALUES (:timestamp, :actor_user_id, :action, :resource_type, :resource_id, :changes, :ip_address, :user_agent)
 	`, log)
 	return err
-}
-
-// WithTx executes a function within a database transaction.
-func (d *Database) WithTx(ctx context.Context, fn func(*sqlx.Tx) error) error {
-	return d.Database.WithTx(ctx, fn)
 }
 
 // PingContext checks the database connection health.
@@ -111,8 +96,8 @@ func (d *Database) PingContext(ctx context.Context) error {
 // --- AdminUserStore implementation ---
 
 // GetAllUsers returns all users, optionally filtered by search string.
-func (d *Database) GetAllUsers(ctx context.Context, search string) ([]juangotypes.User, error) {
-	var users []juangotypes.User
+func (d *Database) GetAllUsers(ctx context.Context, search string) ([]types.User, error) {
+	var users []types.User
 	if search != "" {
 		pattern := "%" + search + "%"
 		err := d.DB().SelectContext(ctx, &users,
@@ -131,8 +116,8 @@ func (d *Database) GetAllUsers(ctx context.Context, search string) ([]juangotype
 }
 
 // GetUserByEmail retrieves a user by email address.
-func (d *Database) GetUserByEmail(ctx context.Context, email string) (*juangotypes.User, error) {
-	var user juangotypes.User
+func (d *Database) GetUserByEmail(ctx context.Context, email string) (*types.User, error) {
+	var user types.User
 	err := d.DB().GetContext(ctx, &user, "SELECT * FROM users WHERE email = ?", email)
 	if err != nil {
 		return nil, err
@@ -141,7 +126,7 @@ func (d *Database) GetUserByEmail(ctx context.Context, email string) (*juangotyp
 }
 
 // UpdateUser updates all mutable fields of a user.
-func (d *Database) UpdateUser(ctx context.Context, user *juangotypes.User) error {
+func (d *Database) UpdateUser(ctx context.Context, user *types.User) error {
 	_, err := d.DB().NamedExecContext(ctx, `
 		UPDATE users SET
 			email = :email, name = :name, display_name = :display_name,
@@ -183,8 +168,8 @@ func (d *Database) CountNewUsers(ctx context.Context, since string) (int, error)
 }
 
 // GetAdminUsers returns all admin users.
-func (d *Database) GetAdminUsers(ctx context.Context) ([]juangotypes.User, error) {
-	var users []juangotypes.User
+func (d *Database) GetAdminUsers(ctx context.Context) ([]types.User, error) {
+	var users []types.User
 	err := d.DB().SelectContext(ctx, &users,
 		"SELECT * FROM users WHERE is_admin = 1 AND deleted_at IS NULL ORDER BY email")
 	if err != nil {
@@ -196,7 +181,7 @@ func (d *Database) GetAdminUsers(ctx context.Context) ([]juangotypes.User, error
 // --- AdminAuditStore implementation ---
 
 // GetAuditLogs returns audit logs matching the given filter.
-func (d *Database) GetAuditLogs(ctx context.Context, filter juangotypes.AuditLogFilter) ([]juangotypes.AuditLog, error) {
+func (d *Database) GetAuditLogs(ctx context.Context, filter types.AuditLogFilter) ([]types.AuditLog, error) {
 	query := "SELECT audit_log.*, COALESCE(users.display_name, users.email, '') as actor_name FROM audit_log LEFT JOIN users ON audit_log.actor_user_id = users.id"
 	var conditions []string
 	var args []interface{}
@@ -244,7 +229,7 @@ func (d *Database) GetAuditLogs(ctx context.Context, filter juangotypes.AuditLog
 		query += fmt.Sprintf(" OFFSET %d", filter.Offset)
 	}
 
-	var logs []juangotypes.AuditLog
+	var logs []types.AuditLog
 	err := d.DB().SelectContext(ctx, &logs, query, args...)
 	if err != nil {
 		return nil, err
@@ -253,7 +238,7 @@ func (d *Database) GetAuditLogs(ctx context.Context, filter juangotypes.AuditLog
 }
 
 // CountAuditLogs returns the count of audit logs matching the given filter.
-func (d *Database) CountAuditLogs(ctx context.Context, filter juangotypes.AuditLogFilter) (int, error) {
+func (d *Database) CountAuditLogs(ctx context.Context, filter types.AuditLogFilter) (int, error) {
 	query := "SELECT COUNT(*) FROM audit_log"
 	var conditions []string
 	var args []interface{}

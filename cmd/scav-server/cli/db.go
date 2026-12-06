@@ -10,8 +10,6 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
-
-	juangotypes "github.com/juanfont/juango/types"
 )
 
 var dbFlags struct {
@@ -99,7 +97,7 @@ func runDBStats(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("counting admins: %w", err)
 	}
 
-	auditCount, err := db.CountAuditLogs(ctx, juangotypes.AuditLogFilter{})
+	auditCount, err := db.CountAuditLogs(ctx, types.AuditLogFilter{})
 	if err != nil {
 		return fmt.Errorf("counting audit logs: %w", err)
 	}

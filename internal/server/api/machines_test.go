@@ -14,12 +14,11 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
-	juangotypes "github.com/juanfont/juango/types"
+	"github.com/juanfont/scavengers/internal/server/types"
 
 	"github.com/juanfont/scavengers/internal/joinproto"
 	"github.com/juanfont/scavengers/internal/server/database"
 	"github.com/juanfont/scavengers/internal/server/enrol"
-	"github.com/juanfont/scavengers/internal/server/types"
 )
 
 type stubKeys struct{}
@@ -85,7 +84,7 @@ func (e *testEnv) signIn(t *testing.T, email string, admin, adminMode bool) *htt
 	sess.Values["logged"] = true
 	sess.Values["user_id"] = id.String()
 	if adminMode {
-		sess.Values["admin_mode"] = juangotypes.AdminModeState{Enabled: true, Since: time.Now()}
+		sess.Values["admin_mode"] = types.AdminModeState{Enabled: true, Since: time.Now()}
 	}
 	if err := sess.Save(req, rec); err != nil {
 		t.Fatal(err)

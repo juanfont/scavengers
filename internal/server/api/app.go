@@ -7,13 +7,12 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/gorilla/sessions"
-	"github.com/juanfont/juango/admin"
-	"github.com/juanfont/juango/auth"
-	"github.com/juanfont/juango/clientip"
-	"github.com/juanfont/juango/tasks"
-	juangotypes "github.com/juanfont/juango/types"
+	"github.com/juanfont/scavengers/internal/server/admin"
+	"github.com/juanfont/scavengers/internal/server/auth"
+	"github.com/juanfont/scavengers/internal/server/clientip"
 	"github.com/juanfont/scavengers/internal/server/database"
 	"github.com/juanfont/scavengers/internal/server/enrol"
+	"github.com/juanfont/scavengers/internal/server/tasks"
 	"github.com/juanfont/scavengers/internal/server/types"
 	"github.com/michaeljs1990/sqlitestore"
 	"github.com/rs/zerolog"
@@ -53,7 +52,7 @@ func NewApp(ctx context.Context, config *types.Config, database *database.Databa
 	// Setup OIDC provider
 	oidcProvider, err := auth.NewOIDCProvider(ctx, auth.OIDCProviderConfig{
 		ServerURL: config.AdvertiseURL,
-		OIDCConfig: juangotypes.OIDCConfig{
+		OIDCConfig: types.OIDCConfig{
 			Issuer:       config.OIDC.Issuer,
 			ClientID:     config.OIDC.ClientID,
 			ClientSecret: config.OIDC.ClientSecret,

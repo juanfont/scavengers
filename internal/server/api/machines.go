@@ -6,11 +6,11 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/juanfont/juango/auth"
-	"github.com/juanfont/juango/clientip"
-	juangotypes "github.com/juanfont/juango/types"
 	"github.com/juanfont/scavengers/internal/joinproto"
+	"github.com/juanfont/scavengers/internal/server/auth"
+	"github.com/juanfont/scavengers/internal/server/clientip"
 	"github.com/juanfont/scavengers/internal/server/enrol"
+	"github.com/juanfont/scavengers/internal/server/types"
 )
 
 const maxEnrolBody = 16 << 10
@@ -55,7 +55,7 @@ func (a *App) inAdminMode(r *http.Request) bool {
 	if err != nil {
 		return false
 	}
-	state, ok := sess.Values["admin_mode"].(juangotypes.AdminModeState)
+	state, ok := sess.Values["admin_mode"].(types.AdminModeState)
 	return ok && state.Enabled && !state.IsExpired(a.config.AdminModeTimeout)
 }
 
