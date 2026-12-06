@@ -77,6 +77,14 @@ func TestTailnetConfigErrors(t *testing.T) {
   tls_cert: c
   tls_key: k
 `, "tailnet.server_url is required"},
+		"server url without scheme": {strings.Replace(baseConfig, `server_url: "https://scav.example.com:8443"`, `server_url: "scav.example.com:8443"`, 1) + `
+  tls_cert: c
+  tls_key: k
+`, "tailnet.server_url must be an http or https URL with a host"},
+		"server url without host": {strings.Replace(baseConfig, `server_url: "https://scav.example.com:8443"`, `server_url: "https://"`, 1) + `
+  tls_cert: c
+  tls_key: k
+`, "tailnet.server_url must be an http or https URL with a host"},
 		"shared port": {strings.Replace(baseConfig, `listen_addr: "0.0.0.0:8443"`, `listen_addr: "127.0.0.1:8080"`, 1) + `
   tls_cert: c
   tls_key: k

@@ -208,3 +208,24 @@ func waitFile(t *testing.T, file, want string) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// TestK3sSupervisorNoStartAfterShutdown checks no child starts once
+// shutdown has begun.
+func TestK3sSupervisorNoStartAfterShutdown(t *testing.T) {
+	bin := script(t, `exit 0`)
+	var made int
+	s := &supervisor{
+		cmd: func(ctx context.Context) *exec.Cmd {
+			made++
+			return exec.Command(bin)
+		},
+		min: time.Second, max: time.Second, resetAfter: time.Minute, grace: time.Second,
+		logf: func(string, ...any) {},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s.run(ctx)
+	if made != 0 {
+		t.Fatalf("made %d commands after shutdown", made)
+	}
+}

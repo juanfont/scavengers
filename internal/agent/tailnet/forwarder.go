@@ -43,8 +43,9 @@ type Forwarder struct {
 }
 
 // Serve forwards connections from l until ctx ends, then closes l and every
-// connection it carries, and returns nil once they are closed. It returns
-// an error if l fails before that.
+// connection it carries, and returns nil once they are closed. A temporary
+// Accept error is retried after 5 ms doubling to 1 s. Any other closes l
+// and returns the error.
 func (f *Forwarder) Serve(ctx context.Context, l net.Listener) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -53,14 +54,33 @@ func (f *Forwarder) Serve(ctx context.Context, l net.Listener) error {
 
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	var delay time.Duration
 	for {
 		c, err := l.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
+			// Out of file descriptors and the like: wait and try again, as
+			// net/http does.
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Temporary() { //nolint:staticcheck // the check net/http makes
+				delay = min(max(2*delay, 5*time.Millisecond), time.Second)
+				f.logf("tailnet: forwarder accept: %v, retrying in %s", err, delay)
+				t := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return nil
+				case <-t.C:
+				}
+				continue
+			}
+			// For good: free the port so it can be listened on again.
+			l.Close()
 			return err
 		}
+		delay = 0
 		wg.Go(func() { f.handle(ctx, c) })
 	}
 }

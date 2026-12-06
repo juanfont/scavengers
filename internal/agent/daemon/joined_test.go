@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -336,5 +337,63 @@ func TestCorruptJoinStateLeavesGateAlone(t *testing.T) {
 	time.Sleep(150 * time.Millisecond)
 	if len(started()) != 0 || len(ipt.Calls()) != 0 {
 		t.Fatalf("joined parts started from a corrupt join.json")
+	}
+}
+
+// TestJoinedDefaults checks the joined paths default to where scav join
+// writes them, and k3s to the same binary join checked.
+func TestJoinedDefaults(t *testing.T) {
+	c := Config{StatePath: "/var/lib/scav/state.json"}.withDefaults()
+	if c.JoinPath != join.StatePath || c.TailnetDir != join.TailnetDir || c.K3sConfig != join.K3sConfigPath || c.K3s != join.DefaultK3s {
+		t.Fatalf("defaults %q %q %q %q", c.JoinPath, c.TailnetDir, c.K3sConfig, c.K3s)
+	}
+}
+
+// brokenOnce fails its first Accept for good.
+type brokenOnce struct {
+	net.Listener
+	once sync.Once
+}
+
+func (l *brokenOnce) Accept() (net.Conn, error) {
+	var broke bool
+	l.once.Do(func() { broke = true })
+	if broke {
+		return nil, errors.New("listener broke")
+	}
+	return l.Listener.Accept()
+}
+
+// TestForwarderListensAgainAfterFailure checks a forwarder whose listener
+// failed for good listens again at the next check.
+func TestForwarderListensAgainAfterFailure(t *testing.T) {
+	nodes(t)
+	var calls atomic.Int32
+	old := listenTCP
+	listenTCP = func(network, addr string) (net.Listener, error) {
+		l, err := net.Listen(network, addr)
+		if err != nil || calls.Add(1) > 1 {
+			return l, err
+		}
+		return &brokenOnce{Listener: l}, nil
+	}
+	t.Cleanup(func() { listenTCP = old })
+	f := newFixture(t)
+	f.joined()
+	f.run()
+	eventually(t, "the forwarder to work again", func() bool {
+		c, err := net.Dial("tcp", f.cfg.ForwardAddr)
+		if err != nil {
+			return false
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(time.Second))
+		c.Write([]byte("ping"))
+		buf := make([]byte, 4)
+		_, err = io.ReadFull(c, buf)
+		return err == nil && string(buf) == "ping"
+	})
+	if calls.Load() < 2 {
+		t.Fatalf("listened %d times, want 2", calls.Load())
 	}
 }

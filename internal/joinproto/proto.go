@@ -68,7 +68,7 @@ type EnrolResponse struct {
 	APIAddress string `json:"api_address"`
 	// ControlURL is Headscale's public URL, the control server the agent's
 	// tailnet node registers with.
-	ControlURL string `json:"controlURL"`
+	ControlURL string `json:"control_url"`
 }
 
 // LeaveRequest names the incarnation that leaves, by node name, by id, or both.

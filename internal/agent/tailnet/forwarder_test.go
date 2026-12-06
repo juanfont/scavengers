@@ -5,7 +5,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -190,5 +192,83 @@ func TestForwarderClosesOnStop(t *testing.T) {
 	}
 	if _, err := c.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatalf("read after stop = %v, want EOF", err)
+	}
+}
+
+// flakyListener fails Accept with errs, in order, before passing calls on.
+type flakyListener struct {
+	net.Listener
+	mu     sync.Mutex
+	errs   []error
+	closed bool
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	if len(l.errs) > 0 {
+		err := l.errs[0]
+		l.errs = l.errs[1:]
+		l.mu.Unlock()
+		return nil, err
+	}
+	l.mu.Unlock()
+	return l.Listener.Accept()
+}
+
+func (l *flakyListener) Close() error {
+	l.mu.Lock()
+	l.closed = true
+	l.mu.Unlock()
+	return l.Listener.Close()
+}
+
+// TestForwarderRetriesTemporaryAccept checks running out of file
+// descriptors does not stop the forwarder.
+func TestForwarderRetriesTemporaryAccept(t *testing.T) {
+	up := echo(t)
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	emfile := &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept", syscall.EMFILE)}
+	l := &flakyListener{Listener: inner, errs: []error{emfile, emfile}}
+	f := &Forwarder{
+		Target: "x:6443",
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, up)
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- f.Serve(ctx, l) }()
+	if err := ping(t, inner.Addr().String()); err != nil {
+		t.Fatalf("after EMFILE: %v", err)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+}
+
+// TestForwarderClosesListenerOnFatalAccept checks a listener that fails for
+// good is closed, so its port is free to listen on again.
+func TestForwarderClosesListenerOnFatalAccept(t *testing.T) {
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := &flakyListener{Listener: inner, errs: []error{errors.New("listener broke")}}
+	f := &Forwarder{Target: "x:6443", Dial: func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("unused")
+	}}
+	if err := f.Serve(context.Background(), l); err == nil {
+		t.Fatal("Serve returned nil on a broken listener")
+	}
+	l.mu.Lock()
+	closed := l.closed
+	l.mu.Unlock()
+	if !closed {
+		t.Fatal("listener left open")
 	}
 }

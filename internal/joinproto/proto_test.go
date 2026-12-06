@@ -3,6 +3,8 @@ package joinproto
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -62,5 +64,15 @@ func TestSignVerify(t *testing.T) {
 	}
 	if err := Verify(ed25519.PublicKey([]byte("short")), h, "POST", "/api/enrol", body, now); err == nil {
 		t.Fatal("malformed key accepted")
+	}
+}
+
+func TestEnrolResponseControlURLTag(t *testing.T) {
+	b, err := json.Marshal(EnrolResponse{ControlURL: "https://hs.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"control_url":"https://hs.example.com"`) {
+		t.Fatalf("encoded %s, want control_url", b)
 	}
 }

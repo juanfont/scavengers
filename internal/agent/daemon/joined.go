@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/juanfont/scavengers/internal/agent/dnat"
@@ -20,6 +21,9 @@ type node interface {
 	Dial(ctx context.Context, network, addr string) (net.Conn, error)
 	Close() error
 }
+
+// listenTCP opens the forwarder's listener. Tests replace it.
+var listenTCP = net.Listen
 
 // startNode starts the tailnet node. Tests replace it.
 var startNode = func(ctx context.Context, c tailnet.Config) node { return tailnet.Start(ctx, c) }
@@ -46,8 +50,9 @@ func loadJoin(path string) (join.State, bool) {
 // joined is what a machine that has joined runs beside the gate: the
 // tailnet node, the forwarder to the API server, the DNAT rule that sends
 // the API server's virtual address to the forwarder, and the k3s agent.
-// None of it touches the gate, holds or reclaim; a failure here is logged
-// and retried, never fatal.
+// None of it touches holds or reclaim; a failure here is logged and
+// retried, never fatal. The gate opens only after the first check, so a
+// slow iptables delays it, by up to about 20 s, and never opens it early.
 type joined struct {
 	cfg  Config
 	node node
@@ -59,7 +64,10 @@ type joined struct {
 	stopFwd context.CancelFunc
 	fwdWG   sync.WaitGroup
 
-	listening, ruleOK, k3sStarted bool
+	// listening is true while the forwarder serves. The forwarder clears it
+	// when its listener fails for good, so the next check listens again.
+	listening          atomic.Bool
+	ruleOK, k3sStarted bool
 	// installed is true once this agent has inserted the rule, so shutdown
 	// removes it.
 	installed bool
@@ -69,7 +77,8 @@ type joined struct {
 }
 
 // startJoined starts the node and makes a first try at the forwarder, the
-// rule and k3s, in that order. run retries what failed and keeps the rule
+// rule and k3s, in that order. Run calls it before Machine.Start, so the
+// gate waits for this first try. run retries what failed and keeps the rule
 // in place.
 func startJoined(ctx context.Context, c Config, st join.State) *joined {
 	log.Printf("joined: as %s, control %s, API server at %s over the tailnet", st.NodeName, st.ControlURL, st.ServerTailnetIP)
@@ -123,19 +132,21 @@ func (j *joined) run(ctx context.Context) {
 // check listens if not yet listening, puts the rule back if it is missing,
 // and starts k3s once both are done.
 func (j *joined) check(ctx context.Context) {
-	if !j.listening {
-		l, err := net.Listen("tcp", j.cfg.ForwardAddr)
+	if !j.listening.Load() {
+		l, err := listenTCP("tcp", j.cfg.ForwardAddr)
 		switch {
 		case err != nil && !j.listenFailing:
 			log.Printf("joined: forwarder cannot listen, retrying every %s: %v", j.cfg.DNATInterval, err)
 			j.listenFailing = true
 		case err == nil:
 			log.Printf("joined: forwarding %s to %s over the tailnet", l.Addr(), j.fwd.Target)
-			j.listening, j.listenFailing = true, false
+			j.listening.Store(true)
+			j.listenFailing = false
 			j.fwdWG.Go(func() {
 				if err := j.fwd.Serve(j.fwdCtx, l); err != nil {
-					log.Printf("joined: forwarder stopped: %v", err)
+					log.Printf("joined: forwarder stopped, listening again at the next check: %v", err)
 				}
+				j.listening.Store(false)
 			})
 		}
 	}
@@ -160,7 +171,7 @@ func (j *joined) check(ctx context.Context) {
 		j.ruleOK, j.ruleFailing = true, false
 	}
 
-	if j.listening && j.ruleOK && !j.k3sStarted {
+	if j.listening.Load() && j.ruleOK && !j.k3sStarted {
 		j.k3sStarted = true
 		log.Printf("joined: starting %s agent --config %s", j.cfg.K3s, j.cfg.K3sConfig)
 		go func() {

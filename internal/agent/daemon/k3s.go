@@ -35,6 +35,9 @@ type supervisor struct {
 func (s *supervisor) run(ctx context.Context) {
 	wait := s.min
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		start := time.Now()
 		err := s.once(ctx)
 		if ctx.Err() != nil {
@@ -57,6 +60,9 @@ func (s *supervisor) run(ctx context.Context) {
 
 // once runs the child until it exits, or until ctx ends and it is stopped.
 func (s *supervisor) once(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// The child gets SIGTERM if the agent dies. That signal follows the
 	// thread that started the child, so the thread stays put until it exits.
 	goruntime.LockOSThread()

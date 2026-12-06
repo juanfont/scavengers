@@ -989,3 +989,38 @@ func TestLeaveRemovesDNAT(t *testing.T) {
 		t.Errorf("no warning about the DNAT rule: %q", warn.String())
 	}
 }
+
+// TestLeaveFinishesWhenTailnetStateStays checks tailnet state that cannot be
+// removed is a warning, and leave still removes what join wrote.
+func TestLeaveFinishesWhenTailnetStateStays(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root removes anything")
+	}
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, warn := options(t, root, srv)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	locked := filepath.Join(root, TailnetDir, "locked")
+	if err := os.MkdirAll(locked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(locked, "f"), "x")
+	if err := os.Chmod(locked, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o700) })
+	warn.Reset()
+	if _, err := Leave(context.Background(), o); err != nil {
+		t.Fatalf("leave: %v", err)
+	}
+	if !strings.Contains(warn.String(), TailnetDir) {
+		t.Errorf("no warning about %s: %q", TailnetDir, warn.String())
+	}
+	for _, p := range []string{StatePath, ManifestPath, K3sConfigPath, IdentityPath} {
+		if _, err := os.Lstat(filepath.Join(root, p)); !os.IsNotExist(err) {
+			t.Errorf("%s still there: %v", p, err)
+		}
+	}
+}

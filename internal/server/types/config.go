@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -240,6 +241,13 @@ func validateTailnet() string {
 	for _, key := range []string{"server_url", "listen_addr", "data_dir", "stun_addr"} {
 		if viper.GetString("tailnet."+key) == "" {
 			errorText += "tailnet." + key + " is required\n"
+		}
+	}
+	// Agents refuse an enrol answer whose control URL is not one, so a join
+	// token would be spent for nothing.
+	if raw := viper.GetString("tailnet.server_url"); raw != "" {
+		if u, err := url.Parse(raw); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errorText += "tailnet.server_url must be an http or https URL with a host\n"
 		}
 	}
 	cert, key := viper.GetString("tailnet.tls_cert"), viper.GetString("tailnet.tls_key")

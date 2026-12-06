@@ -24,6 +24,7 @@ import (
 	"github.com/juanfont/scavengers/internal/agent/gpu"
 	"github.com/juanfont/scavengers/internal/agent/gpu/fake"
 	"github.com/juanfont/scavengers/internal/agent/hook"
+	"github.com/juanfont/scavengers/internal/agent/join"
 	"github.com/juanfont/scavengers/internal/agent/proc"
 	"github.com/juanfont/scavengers/internal/agent/runtime"
 	"github.com/juanfont/scavengers/internal/cli"
@@ -71,7 +72,7 @@ func runAgent(args []string) int {
 	fakeExtra := fs.String("gpu-fake-extra", "", "with fake-mirror, a file of extra GPU processes, one \"pid usedBytes compute\" per line")
 	procRoot := fs.String("proc-root", "/proc", "proc root")
 	cgroupRoot := fs.String("cgroup-root", "/sys/fs/cgroup", "cgroup v2 root")
-	k3s := fs.String("k3s", "k3s", "k3s binary, run as the k3s agent once this machine has joined")
+	k3s := fs.String("k3s", join.DefaultK3s, "k3s binary, run as the k3s agent once this machine has joined")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
