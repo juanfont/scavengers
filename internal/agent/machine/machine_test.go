@@ -535,7 +535,10 @@ func TestExchangedPersistedAtMostOncePerMinute(t *testing.T) {
 	}
 }
 
-func TestHoldIfSilent(t *testing.T) {
+// TestMarkIfSilent checks a long silence sets NeedsReconcile and nothing
+// else: no hold, the same phase, the gate still open. The control plane
+// being down must kill nothing.
+func TestMarkIfSilent(t *testing.T) {
 	f := newFixture(t)
 	f.m.Start()
 	start := f.now
@@ -543,101 +546,130 @@ func TestHoldIfSilent(t *testing.T) {
 
 	// No exchange yet: the start is the reference.
 	f.now = start.Add(4 * time.Minute)
-	set, err := f.m.HoldIfSilent(after, start)
+	set, err := f.m.MarkIfSilent(after, start)
 	must(t, err)
 	if set {
-		t.Fatal("held 4 min after start")
+		t.Fatal("marked 4 min after start")
 	}
 	must(t, f.m.Exchanged(f.now))
 	f.now = f.now.Add(4 * time.Minute)
-	if set, _ := f.m.HoldIfSilent(after, start); set {
-		t.Fatal("held 4 min after an exchange")
+	if set, _ := f.m.MarkIfSilent(after, start); set {
+		t.Fatal("marked 4 min after an exchange")
 	}
 	f.now = f.now.Add(time.Minute)
-	set, err = f.m.HoldIfSilent(after, start)
+	set, err = f.m.MarkIfSilent(after, start)
 	must(t, err)
 	if !set {
-		t.Fatal("not held 5 min after the last exchange")
+		t.Fatal("not marked 5 min after the last exchange")
 	}
 	s, err := state.Load(f.path)
 	must(t, err)
-	if _, ok := s.Holds[state.UnreconciledWork]; !ok {
-		t.Fatal("unreconciled-work not persisted")
+	if !s.NeedsReconcile {
+		t.Fatal("NeedsReconcile not persisted")
 	}
-	f.wantPhase(state.Quarantined, false)
-	// Held already: set again is false.
-	if set, _ := f.m.HoldIfSilent(after, start); set {
-		t.Fatal("set twice")
+	if len(s.Holds) != 0 {
+		t.Fatalf("silence set holds %v", s.Holds)
+	}
+	f.wantPhase(state.Lending, true)
+	if set, _ := f.m.MarkIfSilent(after, start); set {
+		t.Fatal("marked twice")
 	}
 }
 
-func TestReconcileNilLiveKeepsHold(t *testing.T) {
+func (f *fixture) needsReconcile() bool {
+	f.t.Helper()
+	s, err := state.Load(f.path)
+	must(f.t, err)
+	if s.NeedsReconcile != f.m.Snapshot().NeedsReconcile {
+		f.t.Fatal("NeedsReconcile differs between disk and memory")
+	}
+	return s.NeedsReconcile
+}
+
+func (f *fixture) markSilent() {
+	f.t.Helper()
+	f.now = f.now.Add(time.Hour)
+	set, err := f.m.MarkIfSilent(time.Minute, f.now.Add(-time.Hour))
+	must(f.t, err)
+	if !set {
+		f.t.Fatal("not marked")
+	}
+}
+
+func TestReconcileNilLiveKeepsFlag(t *testing.T) {
 	called := false
 	f := newFixture(t)
 	f.withOptions(WithOrphans(func(context.Context, map[string]bool) error {
 		called = true
 		return nil
 	}))
-	must(t, f.m.SetHold(state.UnreconciledWork, "silent"))
 	f.m.Start()
+	f.markSilent()
 	if err := f.m.Reconcile(context.Background(), nil); err == nil {
 		t.Fatal("want error for a nil live list")
 	}
 	if called {
 		t.Fatal("orphans killed without a live list")
 	}
-	if _, ok := f.m.Snapshot().Holds[state.UnreconciledWork]; !ok {
-		t.Fatal("hold cleared without a live list")
+	if !f.needsReconcile() {
+		t.Fatal("flag cleared without a live list")
 	}
-	f.wantPhase(state.Quarantined, false)
+	f.wantPhase(state.Lending, true)
 }
 
-func TestReconcileClearsOnlyUnreconciled(t *testing.T) {
+func TestReconcileClearsFlag(t *testing.T) {
 	var got map[string]bool
-	fail := errors.New("pid 7 still on gpu")
-	var err error
 	f := newFixture(t)
 	f.withOptions(WithOrphans(func(_ context.Context, live map[string]bool) error {
 		got = live
-		return err
+		return nil
 	}))
-	must(t, f.m.SetHold(state.UnreconciledWork, "silent"))
-	must(t, f.m.SetHold(state.Pause, "paused"))
 	f.m.Start()
-
-	// Verification fails: the hold stays.
-	err = fail
-	if e := f.m.Reconcile(context.Background(), map[string]bool{"uid-a": true}); !errors.Is(e, fail) {
-		t.Fatalf("err = %v, want %v", e, fail)
+	// Without the flag nothing runs.
+	must(t, f.m.Reconcile(context.Background(), map[string]bool{}))
+	if got != nil {
+		t.Fatal("reconciled without the flag")
 	}
+	f.markSilent()
+	must(t, f.m.Reconcile(context.Background(), map[string]bool{"uid-a": true}))
 	if !got["uid-a"] {
 		t.Fatalf("orphans got live %v", got)
 	}
-	if _, ok := f.m.Snapshot().Holds[state.UnreconciledWork]; !ok {
-		t.Fatal("hold cleared after failed verification")
+	if f.needsReconcile() {
+		t.Fatal("flag still set")
 	}
+	f.wantPhase(state.Lending, true)
+}
 
-	err = nil
-	must(t, f.m.Reconcile(context.Background(), map[string]bool{}))
-	s, lerr := state.Load(f.path)
-	must(t, lerr)
-	if _, ok := s.Holds[state.UnreconciledWork]; ok {
-		t.Fatal("unreconciled-work still persisted")
+func TestReconcileFailureSetsVerifyFailed(t *testing.T) {
+	fail := errors.New("pid 7 still on gpu")
+	f := newFixture(t)
+	f.withOptions(WithOrphans(func(context.Context, map[string]bool) error { return fail }))
+	f.m.Start()
+	f.markSilent()
+	if err := f.m.Reconcile(context.Background(), map[string]bool{}); !errors.Is(err, fail) {
+		t.Fatalf("err = %v, want %v", err, fail)
 	}
-	if _, ok := s.Holds[state.Pause]; !ok {
-		t.Fatal("reconcile dropped pause")
+	s, err := state.Load(f.path)
+	must(t, err)
+	if h, ok := s.Holds[state.VerifyFailed]; !ok || h.Note == "" {
+		t.Fatalf("verify-failed not persisted: %+v", s.Holds)
+	}
+	if !s.NeedsReconcile {
+		t.Fatal("flag cleared after a failed verify")
 	}
 	f.wantPhase(state.Quarantined, false)
 }
 
-func TestReconcileWithoutOrphansKeepsHold(t *testing.T) {
+func TestReconcileWithoutOrphansKeepsFlag(t *testing.T) {
 	f := newFixture(t)
-	must(t, f.m.SetHold(state.UnreconciledWork, "silent"))
+	f.m.Start()
+	f.markSilent()
 	if err := f.m.Reconcile(context.Background(), map[string]bool{}); err == nil {
 		t.Fatal("want error without a way to kill orphans")
 	}
-	if _, ok := f.m.Snapshot().Holds[state.UnreconciledWork]; !ok {
-		t.Fatal("hold cleared")
+	if !f.needsReconcile() {
+		t.Fatal("flag cleared")
 	}
 }
 

@@ -38,6 +38,9 @@ type Deps struct {
 	Kill        func(cgroupPath string) error
 	GPU         gpu.GPU
 	ContainerOf func(pid int) (string, bool, error)
+	// CgroupOf returns the cgroup path of pid, as seen from the cgroup
+	// root. Only Orphans uses it. It may be nil.
+	CgroupOf func(pid int) (string, error)
 	// OnTenants, if set, is called once per run with the tenants found
 	// after settle, just before they are killed: the runtime's list, or the
 	// cached one when the runtime is unreachable. It must not block.
@@ -394,30 +397,18 @@ func sleep(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// Orphans kills the running tenants that keep refuses and verifies that none
-// of their processes is left on the GPU. The pod UID is filled in from the
-// cgroup path before keep sees a container. Unlike Run it kills nothing
-// else and needs the runtime: without a tenant list it fails, since the
-// pods to keep cannot be told apart. Result.Phases has settle, kill, verify
-// and total.
-func Orphans(ctx context.Context, d Deps, keep func(runtime.Container) bool) Result {
+// Orphans kills every tenant container whose pod UID is not in live, and
+// verifies that no process of such a container is left on the GPU, exited
+// containers included. A container with no pod UID cannot be matched and
+// counts as an orphan. Tenants come from the runtime, which leaves exempt
+// namespaces out. Unlike Run it kills nothing else, and it needs the
+// runtime: without a tenant list it fails, since the pods to keep cannot be
+// told apart. Result.Phases has settle, kill, verify and total.
+func Orphans(ctx context.Context, d Deps, live map[string]bool) Result {
 	r := newRun(d)
+	o := &orphanRun{run: r, live: live, uids: map[string]string{}, logged: map[string]bool{}}
 	phases := map[string]time.Duration{}
 	start := time.Now()
-	orphans := map[string]bool{}
-	pick := func(cs []runtime.Container) []runtime.Container {
-		var out []runtime.Container
-		for _, c := range cs {
-			if c.PodUID == "" {
-				c.PodUID = runtime.PodUIDFromCgroup(c.CgroupPath)
-			}
-			if !keep(c) {
-				orphans[c.ID] = true
-				out = append(out, c)
-			}
-		}
-		return out
-	}
 	done := func(err error) Result {
 		phases["total"] = time.Since(start)
 		killed, byCgroup := r.killedIDs()
@@ -435,38 +426,89 @@ func Orphans(ctx context.Context, d Deps, keep func(runtime.Container) bool) Res
 		return done(fmt.Errorf("list tenants: %w", err))
 	}
 	r.remember(tenants)
-	r.stopAll(ctx, pick(tenants), time.Time{})
+	r.stopAll(ctx, o.pick(tenants), time.Time{})
 	phases["kill"] = time.Since(t)
 
 	t = time.Now()
-	err = r.verifyOrphans(ctx, orphans, pick)
+	err = o.verify(ctx)
 	phases["verify"] = time.Since(t)
 	return done(err)
 }
 
-// verifyOrphans loops until no orphan runs and none of their processes is on
-// the GPU, stopping again any that still runs. It gives up when Verify
-// elapses.
-func (r *run) verifyOrphans(ctx context.Context, orphans map[string]bool, pick func([]runtime.Container) []runtime.Container) error {
-	deadline := time.Now().Add(r.d.Verify)
+type orphanRun struct {
+	*run
+	live map[string]bool
+	// uids holds the pod UID of every running tenant seen, by container.
+	uids map[string]string
+	// logged holds the containers already logged as having no pod UID.
+	logged map[string]bool
+}
+
+// orphan reports whether a container of pod uid is to be killed, logging
+// once a container with no pod UID.
+func (o *orphanRun) orphan(id, uid string) bool {
+	if uid == "" {
+		if !o.logged[id] {
+			o.logged[id] = true
+			log.Printf("reconcile: container %.12s has no pod UID, killing it", id)
+		}
+		return true
+	}
+	return !o.live[uid]
+}
+
+// pick returns the running tenants that are orphans, recording every pod
+// UID, filled in from the cgroup path where the runtime gave none.
+func (o *orphanRun) pick(cs []runtime.Container) []runtime.Container {
+	var out []runtime.Container
+	for _, c := range cs {
+		if c.PodUID == "" {
+			c.PodUID = runtime.PodUIDFromCgroup(c.CgroupPath)
+		}
+		o.uids[c.ID] = c.PodUID
+		if o.orphan(c.ID, c.PodUID) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// verify loops until no orphan runs and no process of an orphan, running
+// or exited, is on the GPU. It stops again any orphan still running, and
+// kills the cgroup of any orphan process on the card. It gives up when
+// Verify elapses.
+func (o *orphanRun) verify(ctx context.Context) error {
+	deadline := time.Now().Add(o.d.Verify)
 	for {
 		var why error
-		tenants, err := r.tenants(ctx, deadline)
+		tenants, err := o.tenants(ctx, deadline)
 		if err != nil {
 			why = fmt.Errorf("list tenants: %w", err)
-		} else if left := pick(tenants); len(left) > 0 {
-			r.remember(left)
-			r.stopAll(ctx, left, deadline)
-			why = fmt.Errorf("container %s still running", left[0].ID)
+		} else if left := o.pick(tenants); len(left) > 0 {
+			o.remember(left)
+			o.stopAll(ctx, left, deadline)
+			why = fmt.Errorf("container %.12s still running", left[0].ID)
 		}
-		if w := r.onCard(orphans); why == nil {
+		cctx, cancel := callCtx(ctx, deadline)
+		ids, err := o.d.Runtime.TenantIDs(cctx)
+		cancel()
+		var w error
+		if err != nil {
+			w = fmt.Errorf("tenants unknown: %w", err)
+		} else {
+			for id := range o.uids {
+				ids[id] = true
+			}
+			w = o.onCard(ids)
+		}
+		if why == nil {
 			why = w
 		}
 		if why == nil {
 			return nil
 		}
 		if !time.Now().Before(deadline) {
-			return fmt.Errorf("orphans not verified after %v: %w", r.d.Verify, why)
+			return fmt.Errorf("orphans not verified after %v: %w", o.d.Verify, why)
 		}
 		if !sleep(ctx, pollInterval) {
 			return fmt.Errorf("orphans not verified: %w", ctx.Err())
@@ -474,31 +516,55 @@ func (r *run) verifyOrphans(ctx context.Context, orphans map[string]bool, pick f
 	}
 }
 
-// onCard returns why a process of one of ids may still be on the GPU, or
-// nil. A GPU error, or no device at all, is never clean.
-func (r *run) onCard(ids map[string]bool) error {
-	devs, err := r.d.GPU.Devices()
+// onCard kills the cgroup of every process on the GPU that belongs to an
+// orphan among tenants, and returns why the card is not clean yet, or nil.
+// A GPU error, or no device at all, is never clean.
+func (o *orphanRun) onCard(tenants map[string]bool) error {
+	devs, err := o.d.GPU.Devices()
 	if err != nil {
 		return fmt.Errorf("gpu devices: %w", err)
 	}
 	if len(devs) == 0 {
 		return errors.New("gpu reports no devices")
 	}
+	var why error
 	for _, dev := range devs {
-		procs, err := r.d.GPU.Processes(dev.UUID)
+		procs, err := o.d.GPU.Processes(dev.UUID)
 		if err != nil {
 			return fmt.Errorf("gpu %s processes: %w", dev.UUID, err)
 		}
 		for _, p := range procs {
-			id, ok, err := r.d.ContainerOf(p.PID)
+			id, ok, err := o.d.ContainerOf(p.PID)
 			switch {
 			case err != nil && vanished(err):
+				continue
 			case err != nil:
-				return fmt.Errorf("pid %d on gpu %s: %w", p.PID, dev.UUID, err)
-			case ok && ids[id]:
-				return fmt.Errorf("pid %d of container %s still on gpu %s", p.PID, id, dev.UUID)
+				if why == nil {
+					why = fmt.Errorf("pid %d on gpu %s: %w", p.PID, dev.UUID, err)
+				}
+				continue
+			case !ok || !tenants[id]:
+				continue // the owner's, or a container that is not a tenant
+			}
+			var path string
+			if o.d.CgroupOf != nil {
+				path, _ = o.d.CgroupOf(p.PID)
+			}
+			uid, known := o.uids[id]
+			if !known || uid == "" {
+				uid = runtime.PodUIDFromCgroup(path)
+			}
+			if !o.orphan(id, uid) {
+				continue
+			}
+			if path == "" {
+				path = o.paths[id]
+			}
+			o.killCgroup(id, path)
+			if why == nil {
+				why = fmt.Errorf("pid %d of container %.12s still on gpu %s, its pod is not bound here", p.PID, id, dev.UUID)
 			}
 		}
 	}
-	return nil
+	return why
 }

@@ -15,7 +15,6 @@ import (
 	"github.com/juanfont/scavengers/internal/agent/join"
 	"github.com/juanfont/scavengers/internal/agent/reclaim"
 	"github.com/juanfont/scavengers/internal/agent/report"
-	"github.com/juanfont/scavengers/internal/agent/runtime"
 	"github.com/juanfont/scavengers/internal/agent/state"
 	"github.com/juanfont/scavengers/internal/agent/tailnet"
 	"github.com/juanfont/scavengers/internal/joinproto"
@@ -251,14 +250,13 @@ func (d *daemon) answers(ch <-chan joinproto.ReportAnswer) {
 }
 
 // onAnswer records the exchange, then applies the admin hold, then
-// reconciles if unreconciled-work is held and the answer lists the live
-// pods.
+// reconciles if NeedsReconcile is set and the answer lists the live pods.
 func (d *daemon) onAnswer(a joinproto.ReportAnswer) {
 	if err := d.m.Exchanged(d.cfg.Clock()); err != nil {
 		log.Printf("report: save the last exchange: %v", err)
 	}
 	d.applyAdmin(a)
-	if a.LivePods == nil || !d.held(state.UnreconciledWork) {
+	if a.LivePods == nil || !d.m.Snapshot().NeedsReconcile {
 		return
 	}
 	live := make(map[string]bool, len(a.LivePods))
@@ -266,10 +264,12 @@ func (d *daemon) onAnswer(a joinproto.ReportAnswer) {
 		live[uid] = true
 	}
 	if err := d.m.Reconcile(d.ctx, live); err != nil {
-		log.Printf("reconcile: %v", err)
+		if d.ctx.Err() == nil {
+			log.Printf("reconcile failed: %v", err)
+		}
 		return
 	}
-	log.Printf("reconcile: done, unreconciled-work cleared")
+	log.Printf("reconcile: done, %d pods bound here", len(live))
 }
 
 // applyAdmin sets or clears the Admin hold as the answer says. Set while
@@ -301,33 +301,23 @@ func (d *daemon) applyAdmin(a joinproto.ReportAnswer) {
 	}
 }
 
-// checkSilence sets unreconciled-work once the server has not answered for
-// UnreconciledAfter.
+// checkSilence sets NeedsReconcile once the server has not answered for
+// UnreconciledAfter. It kills nothing and holds nothing.
 func (d *daemon) checkSilence() {
-	set, err := d.m.HoldIfSilent(d.cfg.UnreconciledAfter, d.start)
+	set, err := d.m.MarkIfSilent(d.cfg.UnreconciledAfter, d.start)
 	if err != nil {
-		log.Printf("report: hold unreconciled-work: %v", err)
+		log.Printf("report: mark needs reconcile: %v", err)
 	}
 	if set {
-		log.Printf("report: no answer from the server for %s, holding with unreconciled-work until it lists the live pods", d.cfg.UnreconciledAfter)
+		log.Printf("report: no answer from the server for %s, will reconcile once it lists the live pods", d.cfg.UnreconciledAfter)
 	}
 }
 
-// killOrphans is the machine's WithOrphans. It kills every tenant whose pod
-// UID is not in live, and one with no pod UID, since it cannot be matched.
-// Exempt namespaces are never touched. It runs beside reclaims and the
-// reaper; all of them only stop containers.
+// killOrphans is the machine's WithOrphans: reclaim.Orphans with the pods
+// bound here. It runs beside reclaims and the reaper, which only stop
+// containers too.
 func (d *daemon) killOrphans(ctx context.Context, live map[string]bool) error {
-	res := reclaim.Orphans(ctx, d.deps, func(c runtime.Container) bool {
-		if d.cfg.Exempt[c.Namespace] {
-			return true
-		}
-		if c.PodUID == "" {
-			log.Printf("reconcile: container %s of %s/%s has no pod UID, killing it", short(c.ID), c.Namespace, c.Pod)
-			return false
-		}
-		return live[c.PodUID]
-	})
+	res := reclaim.Orphans(ctx, d.deps, live)
 	if len(res.Killed) > 0 {
 		log.Printf("reconcile: killed %v, their pods are not bound here", shortAll(res.Killed))
 	}

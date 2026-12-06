@@ -17,6 +17,7 @@ import (
 
 	"github.com/juanfont/scavengers/internal/agent/api"
 	"github.com/juanfont/scavengers/internal/agent/dnat"
+	"github.com/juanfont/scavengers/internal/agent/gpu"
 	"github.com/juanfont/scavengers/internal/agent/join"
 	"github.com/juanfont/scavengers/internal/agent/reclaim"
 	"github.com/juanfont/scavengers/internal/agent/state"
@@ -406,6 +407,14 @@ type answerServer struct {
 	mu  sync.Mutex
 	ans joinproto.ReportAnswer
 	err error
+	// last is the last report posted.
+	last joinproto.Report
+}
+
+func (s *answerServer) lastHolds() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.last.Holds
 }
 
 func (s *answerServer) set(ans joinproto.ReportAnswer, err error) {
@@ -414,9 +423,13 @@ func (s *answerServer) set(ans joinproto.ReportAnswer, err error) {
 	s.ans, s.err = ans, err
 }
 
-func (s *answerServer) post(context.Context, []byte) ([]byte, error) {
+func (s *answerServer) post(_ context.Context, body []byte) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var rep joinproto.Report
+	if err := json.Unmarshal(body, &rep); err == nil {
+		s.last = rep
+	}
 	if s.err != nil {
 		return nil, s.err
 	}
@@ -504,83 +517,144 @@ func TestAdminHoldFromAnswer(t *testing.T) {
 	f.waitPhase(state.Quarantined)
 }
 
-func TestUnreconciledSetWhenSilent(t *testing.T) {
+// silentFixture is a joined machine whose server is down, on a test clock,
+// with the reaper and every other loop running as usual.
+func silentFixture(t *testing.T) (*fixture, *answerServer, *testClock) {
+	t.Helper()
 	srv := &answerServer{}
 	srv.set(joinproto.ReportAnswer{}, errors.New("down"))
 	clock := &testClock{now: time.Unix(1_000_000, 0)}
 	f := joinedWith(t, srv)
 	f.cfg.Clock = clock.Now
 	f.cfg.UnreconciledAfter = 5 * time.Minute
+	return f, srv, clock
+}
+
+// TestSilenceKillsNothing is the control plane down rule: a long silence
+// from the server sets NeedsReconcile and nothing else. No tenant is
+// stopped, the phase stays lending and the gate open.
+func TestSilenceKillsNothing(t *testing.T) {
+	f, srv, clock := silentFixture(t)
+	f.rt.add(tenantID)
+	f.rt.uids[tenantID] = "uid-live"
 	f.run()
-	// No exchange on disk: the start is the reference, so not held yet.
+	// No exchange on disk: the start is the reference.
 	f.waitPhase(state.Lending)
 	clock.Add(4 * time.Minute)
 	time.Sleep(200 * time.Millisecond)
+	if f.loadState().NeedsReconcile {
+		t.Fatal("marked 4 min after start")
+	}
+	clock.Add(time.Hour)
+	eventually(t, "NeedsReconcile on disk", func() bool { return f.loadState().NeedsReconcile })
+	eventually(t, "unreconciled-work in the report", func() bool {
+		return slices.Contains(srv.lastHolds(), string(state.UnreconciledWork))
+	})
+	// Several reaper rounds.
+	time.Sleep(500 * time.Millisecond)
+	if got := f.rt.stopped(); len(got) != 0 {
+		t.Fatalf("stopped %v during silence", got)
+	}
+	f.waitHolds()
 	f.waitPhase(state.Lending)
-	clock.Add(2 * time.Minute)
-	f.waitHolds("unreconciled-work")
-	if _, ok := f.loadState().Holds[state.UnreconciledWork]; !ok {
-		t.Fatal("unreconciled-work not on disk")
+	hc, err := api.Dial(f.cfg.HookSocket)
+	must(t, err)
+	if rep, err := hc.Do(api.Request{Op: api.OpAdmit, ID: "c1", Namespace: "team", Pod: "p"}); err != nil || !rep.OK {
+		t.Fatalf("hook refused during silence: %+v, %v", rep, err)
 	}
 
-	// An answer without the live pods leaves the hold.
+	// An answer without the live pods leaves the flag and kills nothing.
 	srv.set(joinproto.ReportAnswer{}, nil)
 	eventually(t, "an exchange", func() bool {
 		return f.loadState().LastExchange.Equal(clock.Now())
 	})
 	time.Sleep(200 * time.Millisecond)
-	f.waitHolds("unreconciled-work")
-
-	// One with them reconciles and clears it.
-	srv.set(joinproto.ReportAnswer{LivePods: []string{}}, nil)
-	f.waitPhase(state.Lending)
-	if _, ok := f.loadState().Holds[state.UnreconciledWork]; ok {
-		t.Fatal("unreconciled-work still on disk")
+	if !f.loadState().NeedsReconcile {
+		t.Fatal("flag cleared without the live pods")
 	}
+
+	// One with them reconciles, and the live tenant stays.
+	srv.set(joinproto.ReportAnswer{LivePods: []string{"uid-live"}}, nil)
+	eventually(t, "the flag cleared", func() bool { return !f.loadState().NeedsReconcile })
+	eventually(t, "unreconciled-work gone from the report", func() bool {
+		return !slices.Contains(srv.lastHolds(), string(state.UnreconciledWork))
+	})
+	if got := f.rt.stopped(); len(got) != 0 {
+		t.Fatalf("stopped %v, want none", got)
+	}
+	f.waitPhase(state.Lending)
 }
 
-func TestUnreconciledSetAtStartFromDisk(t *testing.T) {
-	srv := &answerServer{}
-	srv.set(joinproto.ReportAnswer{}, errors.New("down"))
-	clock := &testClock{now: time.Unix(1_000_000, 0)}
-	f := joinedWith(t, srv)
-	f.cfg.Clock = clock.Now
-	f.cfg.UnreconciledAfter = 5 * time.Minute
+// TestStaleExchangeAtStartKillsNothing checks a start long after the last
+// exchange on disk marks NeedsReconcile and still lends, without killing
+// the running tenant.
+func TestStaleExchangeAtStartKillsNothing(t *testing.T) {
+	f, _, clock := silentFixture(t)
 	must(t, state.Save(f.cfg.StatePath, state.State{LastExchange: clock.Now().Add(-10 * time.Minute)}))
 	f.rt.add(tenantID)
 	f.run()
-	// Held before the sockets accept, so the first status shows it, and
-	// the startup reclaim has stopped the tenant.
 	rep := f.do(api.OpStatus)
-	if rep.Phase != string(state.Quarantined) || !slices.Equal(rep.Holds, []string{"unreconciled-work"}) {
-		t.Fatalf("status %+v, want quarantined by unreconciled-work", rep)
+	if rep.Phase != string(state.Lending) || len(rep.Holds) != 0 {
+		t.Fatalf("status %+v, want lending with no holds", rep)
 	}
-	if !slices.Contains(f.rt.stopped(), tenantID) {
-		t.Fatal("leftover tenant not stopped at start")
+	if !f.loadState().NeedsReconcile {
+		t.Fatal("NeedsReconcile not set at start")
+	}
+	time.Sleep(500 * time.Millisecond)
+	if got := f.rt.stopped(); len(got) != 0 {
+		t.Fatalf("stopped %v at start", got)
 	}
 }
 
+// TestReconcileKillsOrphans runs with the reaper on: the tenant whose pod
+// is still bound stays, the orphan is stopped, and the machine lends
+// throughout.
 func TestReconcileKillsOrphans(t *testing.T) {
-	srv := &answerServer{}
-	srv.set(joinproto.ReportAnswer{}, errors.New("down"))
-	clock := &testClock{now: time.Unix(1_000_000, 0)}
-	f := joinedWith(t, srv)
-	f.cfg.Clock = clock.Now
-	f.cfg.UnreconciledAfter = 5 * time.Minute
-	// The reaper would stop every tenant while the gate is shut.
-	f.cfg.ReapInterval = time.Hour
+	f, srv, clock := silentFixture(t)
 	f.rt.add(tenantID)
 	f.rt.uids[tenantID] = "uid-live"
 	f.rt.add(otherID)
 	f.rt.uids[otherID] = "uid-gone"
 	f.run()
 	f.waitPhase(state.Lending)
-	clock.Add(6 * time.Minute)
-	f.waitHolds("unreconciled-work")
+	clock.Add(time.Hour)
+	eventually(t, "NeedsReconcile on disk", func() bool { return f.loadState().NeedsReconcile })
 
 	srv.set(joinproto.ReportAnswer{LivePods: []string{"uid-live"}}, nil)
-	f.waitPhase(state.Lending)
+	eventually(t, "the flag cleared", func() bool { return !f.loadState().NeedsReconcile })
 	if got := f.rt.stopped(); !slices.Equal(got, []string{otherID}) {
 		t.Fatalf("stopped %v, want only the orphan", got)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if got := f.rt.stopped(); !slices.Equal(got, []string{otherID}) {
+		t.Fatalf("stopped %v later, want only the orphan", got)
+	}
+	f.waitPhase(state.Lending)
+}
+
+// TestReconcileVerifyFailedQuarantines checks an orphan process that stays
+// on the card sets verify-failed and keeps the flag.
+func TestReconcileVerifyFailedQuarantines(t *testing.T) {
+	f, srv, clock := silentFixture(t)
+	pidDir := filepath.Join(f.cfg.ProcRoot, "4243")
+	must(t, os.MkdirAll(pidDir, 0o755))
+	must(t, os.WriteFile(filepath.Join(pidDir, "cgroup"),
+		[]byte("0::/kubepods.slice/kubepods-pod2.slice/cri-containerd-"+otherID+".scope\n"), 0o644))
+	f.gpu.Add("GPU-0", gpu.Process{PID: 4243, UsedBytes: 1 << 30, Compute: true})
+	f.rt.add(otherID)
+	f.rt.uids[otherID] = "uid-gone"
+	f.run()
+	f.waitPhase(state.Lending)
+	clock.Add(time.Hour)
+	eventually(t, "NeedsReconcile on disk", func() bool { return f.loadState().NeedsReconcile })
+
+	srv.set(joinproto.ReportAnswer{LivePods: []string{}}, nil)
+	f.waitPhase(state.Quarantined)
+	st := f.loadState()
+	if _, ok := st.Holds[state.VerifyFailed]; !ok {
+		t.Fatalf("holds %v, want verify-failed", st.Holds)
+	}
+	if !st.NeedsReconcile {
+		t.Fatal("flag cleared after a failed verify")
 	}
 }

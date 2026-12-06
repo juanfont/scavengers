@@ -303,56 +303,61 @@ func (m *Machine) Exchanged(t time.Time) error {
 	return m.commit(next)
 }
 
-// HoldIfSilent sets the UnreconciledWork hold when no report has been
-// answered for after, counted from LastExchange, or from start when there
-// has been none. Kubernetes may have replaced the pods by then. It reports
-// whether it set the hold.
-func (m *Machine) HoldIfSilent(after time.Duration, start time.Time) (bool, error) {
+// MarkIfSilent sets NeedsReconcile when no report has been answered for
+// after, counted from LastExchange, or from start when there has been none.
+// Kubernetes may have replaced the pods by then. It sets no hold and kills
+// nothing: a control plane that is down never stops running work. It
+// reports whether it set the flag.
+func (m *Machine) MarkIfSilent(after time.Duration, start time.Time) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.st.Holds[state.UnreconciledWork]; ok {
+	if m.st.NeedsReconcile {
 		return false, nil
 	}
-	ref, what := m.st.LastExchange, "last answer from the server"
+	ref := m.st.LastExchange
 	if ref.IsZero() {
-		ref, what = start, "agent start, no answer from the server yet"
+		ref = start
 	}
 	if m.clock().Sub(ref) < after {
 		return false, nil
 	}
 	next := m.cloneLocked()
-	setHold(&next, state.UnreconciledWork, fmt.Sprintf("%s at %s", what, ref.UTC().Format(time.RFC3339)), m.clock())
+	next.NeedsReconcile = true
 	return true, m.commit(next)
 }
 
 // Reconcile kills every tenant container whose pod UID is not in live,
-// verifies as a reclaim does, and then clears UnreconciledWork and nothing
-// else. With no such hold it does nothing. A nil live, no WithOrphans, or a
-// failed verification leaves the hold and returns why.
+// verifies they left the GPU, and then clears NeedsReconcile. Without the
+// flag it does nothing. A nil live, or no WithOrphans, leaves the flag and
+// kills nothing. A failed verification sets the VerifyFailed hold, which
+// quarantines the machine, and leaves the flag.
 func (m *Machine) Reconcile(ctx context.Context, live map[string]bool) error {
 	m.mu.Lock()
-	h, ok := m.st.Holds[state.UnreconciledWork]
+	needed := m.st.NeedsReconcile
 	orphans := m.orphans
 	m.mu.Unlock()
 	switch {
-	case !ok:
+	case !needed:
 		return nil
 	case live == nil:
-		return errors.New("no live pod list, unreconciled-work stays")
+		return errors.New("no live pod list, still needs reconcile")
 	case orphans == nil:
-		return errors.New("cannot kill orphans, unreconciled-work stays")
+		return errors.New("cannot kill orphans, still needs reconcile")
 	}
 	if err := orphans(ctx, live); err != nil {
-		return fmt.Errorf("unreconciled-work stays: %w", err)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		next := m.cloneLocked()
+		setHold(&next, state.VerifyFailed, "reconcile: "+err.Error(), m.clock())
+		if serr := m.commit(next); serr != nil {
+			return fmt.Errorf("%w, and %w", err, serr)
+		}
+		return err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	// A hold set again meanwhile is a new one, left for the next answer.
-	if cur, ok := m.st.Holds[state.UnreconciledWork]; !ok || !cur.Since.Equal(h.Since) {
-		return nil
-	}
 	next := m.cloneLocked()
-	delete(next.Holds, state.UnreconciledWork)
+	next.NeedsReconcile = false
 	return m.commit(next)
 }
 
@@ -377,10 +382,11 @@ func (m *Machine) endOwnerLocked(next *state.State) {
 
 func (m *Machine) cloneLocked() state.State {
 	return state.State{
-		Holds:         maps.Clone(m.st.Holds),
-		CooldownUntil: m.st.CooldownUntil,
-		HostJobs:      slices.Clone(m.st.HostJobs),
-		LastExchange:  m.st.LastExchange,
+		Holds:          maps.Clone(m.st.Holds),
+		CooldownUntil:  m.st.CooldownUntil,
+		HostJobs:       slices.Clone(m.st.HostJobs),
+		LastExchange:   m.st.LastExchange,
+		NeedsReconcile: m.st.NeedsReconcile,
 	}
 }
 

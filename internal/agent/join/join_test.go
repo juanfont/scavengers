@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/juanfont/scavengers/internal/agent/dnat"
+	"github.com/juanfont/scavengers/internal/agent/state"
 	"github.com/juanfont/scavengers/internal/agent/statelock"
 	"github.com/juanfont/scavengers/internal/joinproto"
 )
@@ -1155,5 +1156,41 @@ func TestLeaveKeepsAgentState(t *testing.T) {
 	os.Remove(filepath.Join(root, AgentStatePath))
 	if AgentStateKept(o) {
 		t.Fatal("AgentStateKept with no state file = true")
+	}
+}
+
+func TestLeaveClearsServerState(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, _ := options(t, root, srv)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, AgentStatePath)
+	since := time.Unix(1_000_000, 0)
+	if err := state.Save(path, state.State{
+		Holds: map[state.Reason]state.Hold{
+			state.Admin: {Since: since, Note: "maintenance"},
+			state.Owner: {Since: since, Note: "reclaim"},
+			state.Pause: {Since: since},
+		},
+		NeedsReconcile: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Leave(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	st, err := state.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.Holds[state.Admin]; ok || st.NeedsReconcile {
+		t.Fatalf("server state kept: %+v", st)
+	}
+	for _, r := range []state.Reason{state.Owner, state.Pause} {
+		if _, ok := st.Holds[r]; !ok {
+			t.Fatalf("%s hold dropped: %+v", r, st.Holds)
+		}
 	}
 }

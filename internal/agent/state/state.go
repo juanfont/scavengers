@@ -47,6 +47,11 @@ type State struct {
 	// LastExchange is the last report the server answered. Zero if none
 	// has since the state was made.
 	LastExchange time.Time
+	// NeedsReconcile is set when the server has not answered for long
+	// enough that Kubernetes may have replaced the pods here. It is not a
+	// hold: nothing is killed and the phase does not change until an
+	// answer lists the live pods.
+	NeedsReconcile bool
 }
 
 // Phase is the machine phase derived from State.

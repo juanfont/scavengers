@@ -17,6 +17,7 @@ import (
 
 	"github.com/juanfont/scavengers/internal/agent/report"
 	"github.com/juanfont/scavengers/internal/agent/runtime"
+	"github.com/juanfont/scavengers/internal/agent/state"
 	"github.com/juanfont/scavengers/internal/joinproto"
 )
 
@@ -64,10 +65,17 @@ func (d *daemon) snapshot(nodeName string) joinproto.Report {
 	if devs, err := d.cfg.GPU.Devices(); err == nil {
 		gpus = len(devs)
 	}
+	st := d.m.Snapshot()
+	holds := holdNames(st)
+	if st.NeedsReconcile {
+		// Not a hold, so the server can see it.
+		holds = append(holds, string(state.UnreconciledWork))
+		slices.Sort(holds)
+	}
 	return joinproto.Report{
 		NodeName: nodeName,
 		Phase:    string(d.m.Phase(d.reclaiming.Load())),
-		Holds:    holdNames(d.m.Snapshot()),
+		Holds:    holds,
 		GPUs:     gpus,
 		Version:  buildVersion(),
 	}

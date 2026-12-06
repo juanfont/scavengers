@@ -239,6 +239,7 @@ func Run(ctx context.Context, c Config) error {
 		Kill:        func(path string) error { return runtime.KillCgroup(c.CgroupRoot, path) },
 		GPU:         c.GPU,
 		ContainerOf: d.containerOf,
+		CgroupOf:    func(pid int) (string, error) { return proc.CgroupPath(c.ProcRoot, pid) },
 		OnTenants:   d.onTenants,
 		Settle:      c.SettleTimeout,
 		Verify:      c.VerifyTimeout,
@@ -247,7 +248,7 @@ func Run(ctx context.Context, c Config) error {
 	log.Printf("state loaded: %s, holds %v", m.Phase(false), holdNames(st))
 
 	// A joined machine silent for too long before this start may have had
-	// its pods replaced: hold it before the leftover tenants are killed.
+	// its pods replaced: mark it to reconcile. That kills nothing.
 	jst, isJoined := loadJoin(c.JoinPath)
 	if isJoined {
 		d.checkSilence()

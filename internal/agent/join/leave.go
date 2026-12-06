@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/juanfont/scavengers/internal/agent/dnat"
+	"github.com/juanfont/scavengers/internal/agent/state"
 	"github.com/juanfont/scavengers/internal/joinproto"
 )
 
@@ -70,6 +71,7 @@ func Leave(ctx context.Context, o Options) (kept []string, err error) {
 		return nil, err
 	}
 
+	clearServerState(o)
 	tellServer(ctx, o)
 	removeAgentState(ctx, o)
 
@@ -91,6 +93,7 @@ func recoverState(ctx context.Context, o Options) error {
 	if err := killBorrowed(o); err != nil {
 		return err
 	}
+	clearServerState(o)
 	tellServer(ctx, o)
 	removeAgentState(ctx, o)
 	for _, p := range []string{StatePath, IdentityPath} {
@@ -100,6 +103,28 @@ func recoverState(ctx context.Context, o Options) error {
 	}
 	fmt.Fprintf(o.Stderr, "%s was missing, so only %s and %s were removed. Anything else join wrote is still there\n", ManifestPath, StatePath, IdentityPath)
 	return nil
+}
+
+// clearServerState drops what the server put in the agent's state file: the
+// Admin hold and NeedsReconcile. Nothing would clear them once the machine
+// no longer talks to the server. Every other hold stays. A missing or
+// corrupt file is left alone, since the agent holds the machine on a
+// corrupt one. Failing to save is a warning, and keeps both.
+func clearServerState(o Options) {
+	path := o.path(AgentStatePath)
+	st, err := state.Load(path)
+	if err != nil {
+		return
+	}
+	_, admin := st.Holds[state.Admin]
+	if !admin && !st.NeedsReconcile {
+		return
+	}
+	delete(st.Holds, state.Admin)
+	st.NeedsReconcile = false
+	if err := state.Save(path, st); err != nil {
+		fmt.Fprintf(o.Stderr, "could not clear the server's admin hold and reconcile flag in %s: %v\n", AgentStatePath, err)
+	}
 }
 
 // removeAgentState removes what the agent leaves behind when it stops: its
