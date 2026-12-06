@@ -18,6 +18,7 @@ import (
 	"github.com/juanfont/scavengers/internal/agent/gpu"
 	"github.com/juanfont/scavengers/internal/agent/gpu/fake"
 	"github.com/juanfont/scavengers/internal/agent/join"
+	"github.com/juanfont/scavengers/internal/agent/reclaim"
 	"github.com/juanfont/scavengers/internal/agent/runtime"
 	"github.com/juanfont/scavengers/internal/agent/state"
 	"github.com/juanfont/scavengers/internal/agent/statelock"
@@ -535,7 +536,7 @@ func TestOwnerLoopSkipsReclaimWhileVerified(t *testing.T) {
 	f.cfg.Clock = clock.Now
 	var mu sync.Mutex
 	reclaims := 0
-	afterReclaim = func() { mu.Lock(); reclaims++; mu.Unlock() }
+	afterReclaim = func(reclaim.Result) { mu.Lock(); reclaims++; mu.Unlock() }
 	t.Cleanup(func() { afterReclaim = nil })
 	count := func() int { mu.Lock(); defer mu.Unlock(); return reclaims }
 	waitCount := func(n int) {

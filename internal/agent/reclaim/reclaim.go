@@ -37,6 +37,10 @@ type Deps struct {
 	Kill        func(cgroupPath string) error
 	GPU         gpu.GPU
 	ContainerOf func(pid int) (string, bool, error)
+	// OnTenants, if set, is called once per run with the tenants found
+	// after settle, just before they are killed: the runtime's list, or the
+	// cached one when the runtime is unreachable. It must not block.
+	OnTenants func([]runtime.Container)
 	// Settle bounds the wait for in-flight starts, Verify the wait for a
 	// clean card.
 	Settle, Verify time.Duration
@@ -208,20 +212,39 @@ func (r *run) settleOnce(ctx context.Context, deadline time.Time) {
 func (r *run) kill(ctx context.Context) {
 	tenants, err := r.tenants(ctx, time.Time{})
 	if err != nil {
-		r.killCached()
+		var cached []runtime.Container
+		if r.d.Cached != nil {
+			cached = r.d.Cached()
+		}
+		r.tell(cached)
+		r.killCached(cached)
 		return
 	}
+	r.tell(tenants)
 	r.remember(tenants)
 	r.classify(ctx, time.Time{})
 	r.stopAll(ctx, tenants, time.Time{})
 }
 
-func (r *run) killCached() {
-	if r.d.Cached == nil {
+// tell hands the tenants about to be killed to OnTenants, with the pod UID
+// taken from the cgroup path where the runtime gave none.
+func (r *run) tell(cs []runtime.Container) {
+	if r.d.OnTenants == nil {
 		return
 	}
+	out := make([]runtime.Container, len(cs))
+	for i, c := range cs {
+		if c.PodUID == "" {
+			c.PodUID = runtime.PodUIDFromCgroup(c.CgroupPath)
+		}
+		out[i] = c
+	}
+	r.d.OnTenants(out)
+}
+
+func (r *run) killCached(cached []runtime.Container) {
 	var wg sync.WaitGroup
-	for _, c := range r.d.Cached() {
+	for _, c := range cached {
 		wg.Go(func() { r.killCgroup(c.ID, c.CgroupPath) })
 	}
 	wg.Wait()

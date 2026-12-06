@@ -13,7 +13,9 @@ import (
 
 	"github.com/juanfont/scavengers/internal/agent/dnat"
 	"github.com/juanfont/scavengers/internal/agent/join"
+	"github.com/juanfont/scavengers/internal/agent/report"
 	"github.com/juanfont/scavengers/internal/agent/tailnet"
+	"github.com/juanfont/scavengers/internal/joinproto"
 )
 
 // node is the tailnet node as the agent uses it.
@@ -72,6 +74,10 @@ type joined struct {
 	// removes it.
 	installed bool
 	k3sDone   chan struct{}
+	// rep reports to the server. It is nil when the incarnation key cannot
+	// be read; the rest still runs.
+	rep     *report.Reporter
+	repDone chan struct{}
 	// listenFailing and ruleFailing log a failure once until it clears.
 	listenFailing, ruleFailing bool
 }
@@ -80,7 +86,7 @@ type joined struct {
 // rule and k3s, in that order. Run calls it before Machine.Start, so the
 // gate waits for this first try. run retries what failed and keeps the rule
 // in place.
-func startJoined(ctx context.Context, c Config, st join.State) *joined {
+func startJoined(ctx context.Context, c Config, st join.State, snapshot func(nodeName string) joinproto.Report) *joined {
 	log.Printf("joined: as %s, control %s, API server at %s over the tailnet", st.NodeName, st.ControlURL, st.ServerTailnetIP)
 	n := startNode(context.Background(), tailnet.Config{
 		Dir:        c.TailnetDir,
@@ -106,6 +112,16 @@ func startJoined(ctx context.Context, c Config, st join.State) *joined {
 			logf:       log.Printf,
 		},
 		k3sDone: make(chan struct{}),
+		repDone: make(chan struct{}),
+	}
+	if key, err := join.LoadIdentity(c.IdentityPath); err != nil {
+		log.Printf("joined: incarnation key: %v, not reporting to the server", err)
+	} else {
+		j.rep = report.New(report.Config{
+			Interval: c.ReportInterval,
+			Snapshot: func() joinproto.Report { return snapshot(st.NodeName) },
+			Post:     reportPost(n, st.ServerTailnetIP, key),
+		})
 	}
 	j.fwdCtx, j.stopFwd = context.WithCancel(context.Background())
 	j.check(ctx)
@@ -114,8 +130,16 @@ func startJoined(ctx context.Context, c Config, st join.State) *joined {
 
 // run keeps the rule in place and retries what failed until ctx ends, then
 // stops k3s, the forwarder, the rule if this agent put it in, and the node,
-// in that order.
+// in that order. The reporter runs beside it and stops before the node.
 func (j *joined) run(ctx context.Context) {
+	if j.rep != nil {
+		go func() {
+			defer close(j.repDone)
+			j.rep.Run(ctx)
+		}()
+	} else {
+		close(j.repDone)
+	}
 	t := time.NewTicker(j.cfg.DNATInterval)
 	defer t.Stop()
 	for {
@@ -185,6 +209,7 @@ func (j *joined) stop() {
 	if j.k3sStarted {
 		<-j.k3sDone
 	}
+	<-j.repDone
 	j.stopFwd()
 	j.fwdWG.Wait()
 	if j.installed {

@@ -77,6 +77,7 @@ func runAgent(args []string) int {
 	procRoot := fs.String("proc-root", "/proc", "proc root")
 	cgroupRoot := fs.String("cgroup-root", "/sys/fs/cgroup", "cgroup v2 root")
 	k3s := fs.String("k3s", join.DefaultK3s, "k3s binary, run as the k3s agent once this machine has joined")
+	reportInterval := fs.Duration("report-interval", 5*time.Second, "time between reports to the server, once this machine has joined")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -103,17 +104,18 @@ func runAgent(args []string) int {
 	defer cri.Close()
 
 	cfg := daemon.Config{
-		StatePath:   *statePath,
-		HookSocket:  *hookSocket,
-		OwnerSocket: *ownerSocket,
-		CRISocket:   *criSocket,
-		NRISocket:   *nriSocket,
-		ProcRoot:    *procRoot,
-		CgroupRoot:  *cgroupRoot,
-		Exempt:      ex,
-		Runtime:     cri,
-		Cached:      cri.Cached,
-		K3s:         *k3s,
+		StatePath:      *statePath,
+		HookSocket:     *hookSocket,
+		OwnerSocket:    *ownerSocket,
+		CRISocket:      *criSocket,
+		NRISocket:      *nriSocket,
+		ProcRoot:       *procRoot,
+		CgroupRoot:     *cgroupRoot,
+		Exempt:         ex,
+		Runtime:        cri,
+		Cached:         cri.Cached,
+		K3s:            *k3s,
+		ReportInterval: *reportInterval,
 	}
 	switch *gpuKind {
 	case "nvml":

@@ -254,3 +254,56 @@ func TestKillCgroupMissingIsNil(t *testing.T) {
 		t.Fatalf("missing cgroup should be nil, got %v", err)
 	}
 }
+
+func TestPodUIDFromCgroup(t *testing.T) {
+	const uid = "0b3c8e2a-5f1d-4c6b-9a7e-2d4f6a8b0c1e"
+	for _, tc := range []struct {
+		name, path, want string
+	}{
+		{"systemd besteffort", "/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-pod0b3c8e2a_5f1d_4c6b_9a7e_2d4f6a8b0c1e.slice/cri-containerd-" + idB + ".scope", uid},
+		{"systemd burstable", "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod0b3c8e2a_5f1d_4c6b_9a7e_2d4f6a8b0c1e.slice/cri-containerd-" + idB + ".scope", uid},
+		{"systemd guaranteed", "/kubepods.slice/kubepods-pod0b3c8e2a_5f1d_4c6b_9a7e_2d4f6a8b0c1e.slice/cri-containerd-" + idB + ".scope", uid},
+		{"cgroupfs besteffort", "/kubepods/besteffort/pod0b3c8e2a-5f1d-4c6b-9a7e-2d4f6a8b0c1e/" + idB, uid},
+		{"cgroupfs guaranteed", "/kubepods/pod0b3c8e2a-5f1d-4c6b-9a7e-2d4f6a8b0c1e/" + idB, uid},
+		{"no pod", "/kubepods.slice/x.scope", ""},
+		{"empty", "", ""},
+		{"user slice", "/user.slice/user-1000.slice/session-2.scope", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := PodUIDFromCgroup(tc.path); got != tc.want {
+				t.Fatalf("PodUIDFromCgroup(%q) = %q, want %q", tc.path, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTenantsPodUID(t *testing.T) {
+	f := newFake()
+	f.containers[idB].Labels[labelPodUID] = "uid-b"
+	c, _ := newCRI(t, f)
+	got, err := c.Tenants(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].PodUID != "uid-b" {
+		t.Fatalf("tenants = %+v", got)
+	}
+}
+
+func TestTenantsPodUIDFromCgroupWithoutLabel(t *testing.T) {
+	f := newFake()
+	sock, _ := startFake(t, f)
+	root := procRootFor(t, "/kubepods/burstable/pod11111111-2222-3333-4444-555555555555/"+idB)
+	c, err := NewCRI(sock, root, map[string]bool{"kube-system": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	got, err := c.Tenants(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].PodUID != "11111111-2222-3333-4444-555555555555" {
+		t.Fatalf("tenants = %+v", got)
+	}
+}

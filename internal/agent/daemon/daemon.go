@@ -51,6 +51,7 @@ import (
 	"github.com/juanfont/scavengers/internal/agent/owner"
 	"github.com/juanfont/scavengers/internal/agent/proc"
 	"github.com/juanfont/scavengers/internal/agent/reclaim"
+	"github.com/juanfont/scavengers/internal/agent/report"
 	"github.com/juanfont/scavengers/internal/agent/runtime"
 	"github.com/juanfont/scavengers/internal/agent/state"
 	"github.com/juanfont/scavengers/internal/agent/statelock"
@@ -62,8 +63,9 @@ const OwnerGroup = "scav"
 // callTimeout bounds each runtime call made outside a reclaim.
 const callTimeout = 2 * time.Second
 
-// afterReclaim, when set, is called after every reclaim. For tests.
-var afterReclaim func()
+// afterReclaim, when set, is called with the result of every reclaim. For
+// tests.
+var afterReclaim func(reclaim.Result)
 
 // Config is everything Run needs. Zero values take the defaults noted.
 type Config struct {
@@ -98,6 +100,11 @@ type Config struct {
 	JoinPath, TailnetDir, K3s, K3sConfig, ForwardAddr string
 	Iptables                                          dnat.Iptables
 	DNATInterval                                      time.Duration
+	// IdentityPath is the incarnation key that signs reports, default
+	// identity next to StatePath. ReportInterval is the time between
+	// reports, default 5 s.
+	IdentityPath   string
+	ReportInterval time.Duration
 }
 
 func (c Config) withDefaults() Config {
@@ -126,6 +133,7 @@ func (c Config) withDefaults() Config {
 		c.Clock = time.Now
 	}
 	def(&c.DNATInterval, 30*time.Second)
+	def(&c.ReportInterval, 5*time.Second)
 	dir := filepath.Dir(c.StatePath)
 	str := func(v *string, d string) {
 		if *v == "" {
@@ -134,6 +142,7 @@ func (c Config) withDefaults() Config {
 	}
 	str(&c.JoinPath, filepath.Join(dir, "join.json"))
 	str(&c.TailnetDir, filepath.Join(dir, "tailnet"))
+	str(&c.IdentityPath, filepath.Join(dir, "identity"))
 	str(&c.K3sConfig, filepath.Join(dir, "k3s-agent.yaml"))
 	str(&c.K3s, join.DefaultK3s)
 	str(&c.ForwardAddr, dnat.ForwardAddr)
@@ -165,6 +174,10 @@ type daemon struct {
 	listFailing atomic.Bool
 	// refreshMu serialises tenant list refreshes.
 	refreshMu sync.Mutex
+
+	// reporter is set once a joined machine starts reporting. Until then a
+	// reclaim reports nothing.
+	reporter atomic.Pointer[report.Reporter]
 }
 
 // Run runs the agent until ctx is done, or a socket server fails.
@@ -210,6 +223,7 @@ func Run(ctx context.Context, c Config) error {
 		Kill:        func(path string) error { return runtime.KillCgroup(c.CgroupRoot, path) },
 		GPU:         c.GPU,
 		ContainerOf: d.containerOf,
+		OnTenants:   d.onTenants,
 		Settle:      c.SettleTimeout,
 		Verify:      c.VerifyTimeout,
 	}
@@ -259,10 +273,14 @@ func Run(ctx context.Context, c Config) error {
 	// rule, then the k3s agent. The gate waits for the first DNAT check,
 	// up to about 20 s if iptables hangs, which only keeps it shut longer.
 	// Nothing else here holds it up, and k3s may start before the gate
-	// opens: the hook refuses tenants until then. Run stops it all before it
-	// returns.
+	// opens: the hook refuses tenants until then. The reporter starts with
+	// them; a reclaim before this point reports nothing. Run stops it all
+	// before it returns.
 	if st, ok := loadJoin(c.JoinPath); ok {
-		j := startJoined(ctx, c, st)
+		j := startJoined(ctx, c, st, d.snapshot)
+		if j.rep != nil {
+			d.reporter.Store(j.rep)
+		}
 		wg.Go(func() { j.run(ctx) })
 	}
 
@@ -457,10 +475,10 @@ func (d *daemon) ownerReclaim() {
 func (d *daemon) reclaimLocked() reclaim.Result {
 	d.reclaiming.Store(true)
 	defer d.reclaiming.Store(false)
-	if afterReclaim != nil {
-		defer afterReclaim()
-	}
 	res := reclaim.Run(d.ctx, d.deps)
+	if afterReclaim != nil {
+		defer afterReclaim(res)
+	}
 	if len(res.Killed) > 0 {
 		log.Printf("reclaim: killed %v", shortAll(res.Killed))
 	}

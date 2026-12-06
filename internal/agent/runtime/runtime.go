@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/juanfont/scavengers/internal/agent/proc"
@@ -20,12 +21,16 @@ const (
 	labelNamespace = "io.kubernetes.pod.namespace"
 	labelPod       = "io.kubernetes.pod.name"
 	labelName      = "io.kubernetes.container.name"
+	labelPodUID    = "io.kubernetes.pod.uid"
 )
 
 // Container is a tenant container as the CRI reports it.
 type Container struct {
 	ID, Namespace, Pod, Name string
-	Running                  bool
+	// PodUID is the pod's UID, from the CRI label or else the cgroup path.
+	// Empty if neither has it.
+	PodUID  string
+	Running bool
 	// CgroupPath is the cgroup v2 path of the container, as seen from the
 	// cgroup root. Empty if it could not be found.
 	CgroupPath string
@@ -96,13 +101,19 @@ func (c *CRI) Tenants(ctx context.Context) ([]Container, error) {
 			continue
 		}
 		live[ct.GetId()] = true
+		path := c.cgroupPath(ctx, ct.GetId())
+		uid := ct.GetLabels()[labelPodUID]
+		if uid == "" {
+			uid = PodUIDFromCgroup(path)
+		}
 		out = append(out, Container{
 			ID:         ct.GetId(),
 			Namespace:  ns,
 			Pod:        ct.GetLabels()[labelPod],
 			Name:       ct.GetLabels()[labelName],
+			PodUID:     uid,
 			Running:    true,
-			CgroupPath: c.cgroupPath(ctx, ct.GetId()),
+			CgroupPath: path,
 		})
 	}
 
@@ -141,6 +152,35 @@ func (c *CRI) tenantNamespace(ct *runtimeapi.Container) (string, bool) {
 		return "", false
 	}
 	return ns, true
+}
+
+// PodUIDFromCgroup finds the pod UID in a kubelet cgroup path, or returns
+// "". The systemd driver names the pod's slice kubepods-<qos>-pod<uid>.slice
+// with dashes in the UID turned into underscores, and cgroupfs names its
+// directory pod<uid>.
+func PodUIDFromCgroup(path string) string {
+	parts := strings.Split(path, "/")
+	for i := len(parts) - 1; i >= 0; i-- {
+		seg := strings.TrimSuffix(parts[i], ".slice")
+		var uid string
+		switch {
+		case strings.HasPrefix(seg, "pod"):
+			uid = seg[len("pod"):]
+		case strings.HasPrefix(seg, "kubepods-"):
+			_, after, ok := strings.Cut(seg, "-pod")
+			if !ok {
+				continue
+			}
+			uid = after
+		default:
+			continue
+		}
+		uid = strings.ReplaceAll(uid, "_", "-")
+		if uid != "" && strings.Trim(uid, "0123456789abcdefABCDEF-") == "" {
+			return uid
+		}
+	}
+	return ""
 }
 
 // Cached returns the last successful Tenants result, or nil before one.

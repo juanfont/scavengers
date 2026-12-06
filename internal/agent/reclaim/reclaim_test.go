@@ -812,3 +812,72 @@ func TestExitedTenantStillOnCardIsScavs(t *testing.T) {
 		t.Fatalf("after the pid left: %v", r.Err)
 	}
 }
+
+func TestOnTenantsBeforeKill(t *testing.T) {
+	card := fake.New(gpu.Device{UUID: dev})
+	rt := newFakeRT(card)
+	rt.add("a", time.Now(), 0)
+	rt.add("b", time.Now(), 0)
+	var mu sync.Mutex
+	var seen []runtime.Container
+	calls, stopsAtCall := 0, -1
+	d := deps(shutGate(t), rt, card, &pids{})
+	d.OnTenants = func(cs []runtime.Container) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		seen = slices.Clone(cs)
+		stopsAtCall = len(rt.stopped())
+	}
+	r := Run(context.Background(), d)
+	if r.Err != nil {
+		t.Fatalf("err = %v", r.Err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("OnTenants called %d times", calls)
+	}
+	if stopsAtCall != 0 {
+		t.Fatalf("%d stops before OnTenants", stopsAtCall)
+	}
+	var ids []string
+	for _, c := range seen {
+		ids = append(ids, c.ID)
+	}
+	slices.Sort(ids)
+	if !slices.Equal(ids, []string{"a", "b"}) {
+		t.Fatalf("OnTenants saw %v", ids)
+	}
+}
+
+func TestOnTenantsBeforeCgroupKill(t *testing.T) {
+	card := fake.New(gpu.Device{UUID: dev})
+	rt := newFakeRT(card)
+	rt.setTenantsErr(errors.New("containerd: connection refused"))
+	var mu sync.Mutex
+	var seen []runtime.Container
+	kills := 0
+	killsAtCall := -1
+	d := deps(shutGate(t), rt, card, &pids{})
+	d.Cached = func() []runtime.Container {
+		return []runtime.Container{{ID: "a", Namespace: "team", Pod: "p-a", Running: true,
+			CgroupPath: "/kubepods/besteffort/pod11111111-2222-3333-4444-555555555555/a"}}
+	}
+	d.Kill = func(string) error { mu.Lock(); defer mu.Unlock(); kills++; return nil }
+	d.OnTenants = func(cs []runtime.Container) {
+		mu.Lock()
+		defer mu.Unlock()
+		seen = slices.Clone(cs)
+		killsAtCall = kills
+	}
+	Run(context.Background(), d)
+	mu.Lock()
+	defer mu.Unlock()
+	if killsAtCall != 0 {
+		t.Fatalf("%d cgroup kills before OnTenants", killsAtCall)
+	}
+	if len(seen) != 1 || seen[0].ID != "a" || seen[0].PodUID != "11111111-2222-3333-4444-555555555555" {
+		t.Fatalf("OnTenants saw %+v", seen)
+	}
+}
