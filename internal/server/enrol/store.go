@@ -106,6 +106,10 @@ type Machine struct {
 	// it has none. Only Machines and MachinesOf fill them.
 	State    string `db:"state" json:"state"`
 	NodeName string `db:"node_name" json:"node_name"`
+	// AdminHold is set while an admin holds the machine, with AdminNote as
+	// the reason. The hold applies to whichever install is active.
+	AdminHold bool   `db:"admin_hold" json:"admin_hold"`
+	AdminNote string `db:"admin_note" json:"admin_note"`
 }
 
 func New(db *sqlx.DB, cfg Config) *Store {
@@ -214,6 +218,56 @@ func (s *Store) SetTeam(ctx context.Context, machineID, team string) error {
 	return nil
 }
 
+// SetAdminHold holds a machine that is not retired with note as the reason, or
+// releases it when on is false. A machine with no active install keeps the hold
+// for when one becomes active. ErrNotFound means no such machine, or a retired
+// one.
+func (s *Store) SetAdminHold(ctx context.Context, machineID, note string, on bool) error {
+	var value any
+	if on {
+		value = note
+	}
+	res, err := s.db.ExecContext(ctx,
+		"UPDATE machines SET admin_hold_note = ? WHERE id = ? AND retired_at IS NULL", value, machineID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+const settingGlobalHold = "global_hold"
+
+// GlobalHold reports whether every team queue is held. With no setting stored
+// it is off. A read that fails is an error, never off.
+func (s *Store) GlobalHold(ctx context.Context) (bool, error) {
+	var value string
+	err := s.db.GetContext(ctx, &value, "SELECT value FROM settings WHERE key = ?", settingGlobalHold)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return value == "1", nil
+}
+
+// SetGlobalHold holds or releases every team queue.
+func (s *Store) SetGlobalHold(ctx context.Context, on bool) error {
+	value := "0"
+	if on {
+		value = "1"
+	}
+	_, err := s.db.ExecContext(ctx,
+		"INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+		settingGlobalHold, value)
+	return err
+}
+
 // NormalEmail is how an owner's email is stored: trimmed and lower case. Sign in
 // keeps the email the identity provider gives, so owners are matched without
 // regard to case.
@@ -267,7 +321,8 @@ func (s *Store) insertToken(ctx context.Context, tx *sqlx.Tx, machineID string) 
 // incarnation.
 const machineSelect = `
 	SELECT m.id, m.owner_email, m.class, m.team, m.created_at, m.retired_at,
-		COALESCE(i.state, '') AS state, COALESCE(i.node_name, '') AS node_name
+		COALESCE(i.state, '') AS state, COALESCE(i.node_name, '') AS node_name,
+		m.admin_hold_note IS NOT NULL AS admin_hold, COALESCE(m.admin_hold_note, '') AS admin_note
 	FROM machines m LEFT JOIN incarnations i ON i.machine_id = m.id
 		AND i.seq = (SELECT MAX(seq) FROM incarnations WHERE machine_id = m.id)`
 

@@ -34,9 +34,13 @@ type MachineView struct {
 	Approved         bool
 	// Retired is set once the machine is retired.
 	Retired bool
+	// AdminHold is set while an admin holds the machine.
+	AdminHold bool
 
-	// Phase and ReportAt come from the last report. ReportAt is zero without one.
+	// Phase, Holds and ReportAt come from the last report. ReportAt is zero
+	// without one.
 	Phase    string
+	Holds    []string
 	ReportAt time.Time
 
 	NodeFound bool
@@ -61,6 +65,10 @@ func Lending(m MachineView, now time.Time) (bool, string) {
 		return false, "team not configured"
 	case !m.ClassKnown:
 		return false, "class not configured"
+	case m.AdminHold:
+		// The agent takes the machine back on its next answer. Quota does not
+		// wait for that.
+		return false, "admin hold"
 	case m.ReportAt.IsZero() || now.Sub(m.ReportAt) > ReportFresh:
 		return false, "no fresh report"
 	case m.Phase == "":

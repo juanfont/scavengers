@@ -95,7 +95,9 @@ CREATE TABLE IF NOT EXISTS machines (
     class TEXT NOT NULL,
     created_at DATETIME NOT NULL,
     retired_at DATETIME,
-    team TEXT NOT NULL DEFAULT ''
+    team TEXT NOT NULL DEFAULT '',
+    -- An admin hold keeps the machine from lending. NULL means no hold.
+    admin_hold_note TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_machines_owner ON machines(owner_email);
@@ -148,4 +150,11 @@ CREATE TABLE IF NOT EXISTS retire_steps (
     done_at DATETIME NOT NULL,
     PRIMARY KEY (incarnation_id, step),
     FOREIGN KEY (incarnation_id) REFERENCES incarnations(id)
+);
+
+-- Server wide settings, one row each. global_hold is 1 while every team
+-- queue is held.
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );

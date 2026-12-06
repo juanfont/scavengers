@@ -858,3 +858,70 @@ func TestIncarnationJSONHasNoPublicKey(t *testing.T) {
 		}
 	}
 }
+
+// An admin hold is kept on the machine, with or without a note, until it is
+// released.
+func TestSetAdminHold(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	m, _ := h.machine(t)
+	if got, _ := h.store.Machine(ctx, m.ID); got.AdminHold || got.AdminNote != "" {
+		t.Fatalf("new machine held: %+v", got)
+	}
+	if err := h.store.SetAdminHold(ctx, m.ID, "disk swap", true); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := h.store.Machine(ctx, m.ID); !got.AdminHold || got.AdminNote != "disk swap" {
+		t.Fatalf("after hold: %+v", got)
+	}
+	ms, err := h.store.Machines(ctx)
+	if err != nil || len(ms) != 1 || !ms[0].AdminHold {
+		t.Fatalf("Machines = %+v, %v", ms, err)
+	}
+	if err := h.store.SetAdminHold(ctx, m.ID, "ignored", false); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := h.store.Machine(ctx, m.ID); got.AdminHold || got.AdminNote != "" {
+		t.Fatalf("after release: %+v", got)
+	}
+	if err := h.store.SetAdminHold(ctx, m.ID, "", true); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := h.store.Machine(ctx, m.ID); !got.AdminHold {
+		t.Fatalf("hold without a note: %+v", got)
+	}
+	if err := h.store.SetAdminHold(ctx, "nosuchid", "x", true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown machine: %v", err)
+	}
+}
+
+func TestGlobalHold(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	if on, err := h.store.GlobalHold(ctx); err != nil || on {
+		t.Fatalf("GlobalHold = %v, %v, want off", on, err)
+	}
+	if err := h.store.SetGlobalHold(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if on, err := h.store.GlobalHold(ctx); err != nil || !on {
+		t.Fatalf("GlobalHold = %v, %v, want on", on, err)
+	}
+	if err := h.store.SetGlobalHold(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if on, err := h.store.GlobalHold(ctx); err != nil || on {
+		t.Fatalf("GlobalHold = %v, %v, want off", on, err)
+	}
+}
+
+// A global hold that cannot be read is an error, never off.
+func TestGlobalHoldReadError(t *testing.T) {
+	h := newHarness(t)
+	if err := h.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.GlobalHold(context.Background()); err == nil {
+		t.Fatal("GlobalHold on a closed database gave no error")
+	}
+}

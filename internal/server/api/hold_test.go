@@ -1,0 +1,128 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/juanfont/scavengers/internal/server/controller"
+)
+
+type listedJSON struct {
+	ID            string     `json:"id"`
+	AdminHold     bool       `json:"admin_hold"`
+	AdminNote     string     `json:"admin_note"`
+	Phase         string     `json:"phase"`
+	Holds         []string   `json:"holds"`
+	LastReport    *time.Time `json:"last_report"`
+	Lending       bool       `json:"lending"`
+	LendingReason string     `json:"lending_reason"`
+}
+
+func (e *testEnv) listMachines(t *testing.T, cookie *http.Cookie) map[string]listedJSON {
+	t.Helper()
+	rec := e.do(t, http.MethodGet, "/api/machines", nil, cookie, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/machines = %d %q", rec.Code, rec.Body.String())
+	}
+	var ms []listedJSON
+	if err := json.Unmarshal(rec.Body.Bytes(), &ms); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]listedJSON{}
+	for _, m := range ms {
+		out[m.ID] = m
+	}
+	return out
+}
+
+// The list carries each machine's state from the controller's last pass, and
+// says why a machine the controller has no view of does not lend.
+func TestMachinesState(t *testing.T) {
+	e := newTestEnv(t)
+	owner := e.signIn(t, "owner@example.com", false, false)
+	_, _, pending := e.enrolled(t, owner)
+	_, _, active := e.enrolled(t, owner)
+	if _, err := e.app.enrol.Approve(t.Context(), active); err != nil {
+		t.Fatal(err)
+	}
+	lending := e.createMachine(t, owner, "rtx4090-24g").Machine.ID
+	held := e.createMachine(t, owner, "rtx4090-24g").Machine.ID
+	unjoined := e.createMachine(t, owner, "rtx4090-24g").Machine.ID
+
+	// Before the controller's first pass every machine is warming up.
+	ms := e.listMachines(t, owner)
+	if got := ms[active]; got.Lending || got.LendingReason != "warming up" || got.Holds == nil {
+		t.Fatalf("before the first pass %+v", got)
+	}
+
+	at := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	e.app.SetViews(func() map[string]controller.View {
+		return map[string]controller.View{
+			lending: {Phase: "lending", Holds: []string{}, LastReport: at, Lending: true},
+			held:    {Phase: "owner-held", Holds: []string{"owner"}, LastReport: at, Reason: "owner-held"},
+		}
+	})
+	ms = e.listMachines(t, owner)
+	if got := ms[lending]; !got.Lending || got.LendingReason != "" || got.Phase != "lending" || got.LastReport == nil || !got.LastReport.Equal(at) {
+		t.Fatalf("lending machine %+v", got)
+	}
+	if got := ms[held]; got.Lending || got.LendingReason != "owner-held" || len(got.Holds) != 1 || got.Holds[0] != "owner" {
+		t.Fatalf("held machine %+v", got)
+	}
+	if got := ms[unjoined]; got.Lending || got.LendingReason != "not joined" || got.LastReport != nil || got.Holds == nil {
+		t.Fatalf("unjoined machine %+v", got)
+	}
+	if got := ms[pending]; got.LendingReason != "not approved" {
+		t.Fatalf("pending machine %+v", got)
+	}
+	if got := ms[active]; got.LendingReason != "no node" {
+		t.Fatalf("active machine with no bound node %+v", got)
+	}
+}
+
+func TestHoldEndpoints(t *testing.T) {
+	e := newTestEnv(t)
+	owner := e.signIn(t, "owner@example.com", false, false)
+	adminOff := e.signIn(t, "admin@example.com", true, false)
+	adminOn := e.signIn(t, "admin2@example.com", true, true)
+	id := e.createMachine(t, owner, "rtx4090-24g").Machine.ID
+	hold := "/api/machines/" + id + "/hold"
+	release := "/api/machines/" + id + "/release"
+	note := map[string]string{"note": "disk swap"}
+
+	if rec := e.do(t, http.MethodPost, hold, note, nil, ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("signed out hold = %d", rec.Code)
+	}
+	for name, cookie := range map[string]*http.Cookie{"owner": owner, "admin outside admin mode": adminOff} {
+		if rec := e.do(t, http.MethodPost, hold, note, cookie, ""); rec.Code != http.StatusForbidden {
+			t.Fatalf("%s hold = %d", name, rec.Code)
+		}
+	}
+	if got := e.listMachines(t, owner)[id]; got.AdminHold {
+		t.Fatal("refused hold held the machine")
+	}
+	if rec := e.do(t, http.MethodPost, "/api/machines/nosuchid/hold", note, adminOn, ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown machine hold = %d", rec.Code)
+	}
+
+	if rec := e.do(t, http.MethodPost, hold, note, adminOn, ""); rec.Code != http.StatusOK {
+		t.Fatalf("hold = %d %q", rec.Code, rec.Body.String())
+	}
+	got := e.listMachines(t, owner)[id]
+	if !got.AdminHold || got.AdminNote != "disk swap" {
+		t.Fatalf("after hold %+v", got)
+	}
+	if rec := e.do(t, http.MethodPost, release, nil, adminOn, ""); rec.Code != http.StatusOK {
+		t.Fatalf("release = %d %q", rec.Code, rec.Body.String())
+	}
+	if got := e.listMachines(t, owner)[id]; got.AdminHold {
+		t.Fatalf("after release %+v", got)
+	}
+
+	var n int
+	if err := e.db.DB().Get(&n, "SELECT COUNT(*) FROM audit_log WHERE resource_id = ? AND action IN ('machine.hold', 'machine.release')", id); err != nil || n != 2 {
+		t.Fatalf("%d hold audit entries, %v, want 2", n, err)
+	}
+}

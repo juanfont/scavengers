@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -103,6 +104,73 @@ type Controller struct {
 	missing   map[string]bool
 	lastHash  [sha256.Size]byte
 	lastApply time.Time
+
+	viewsMu sync.Mutex
+	// shown is the last pass's View of each machine, nil before the first.
+	shown map[string]View
+}
+
+// View is what the portal shows of one machine, as of the controller's last
+// pass.
+type View struct {
+	Node      string
+	Phase     string
+	Holds     []string
+	AdminHold bool
+	// LastReport is zero when the machine has not reported since the server
+	// started.
+	LastReport time.Time
+	Lending    bool
+	// Reason says why the machine does not lend, empty while it does.
+	Reason string
+
+	active bool
+}
+
+// Views returns the last pass's View of each machine with a bound node, by
+// machine ID. It is nil before the first pass. During the warm-up no machine
+// lends and the reason is "warming up". The map is the caller's.
+func (c *Controller) Views() map[string]View {
+	c.viewsMu.Lock()
+	defer c.viewsMu.Unlock()
+	if c.shown == nil {
+		return nil
+	}
+	out := make(map[string]View, len(c.shown))
+	for k, v := range c.shown {
+		v.Holds = slices.Clone(v.Holds)
+		out[k] = v
+	}
+	return out
+}
+
+// publish keeps the views for Views. A machine with more than one bound node
+// shows the one of its active install.
+func (c *Controller) publish(views []MachineView, now time.Time, warming bool) {
+	shown := make(map[string]View, len(views))
+	for _, mv := range views {
+		lends, reason := Lending(mv, now)
+		if warming {
+			lends, reason = false, "warming up"
+		}
+		v := View{
+			Node:       mv.Node,
+			Phase:      mv.Phase,
+			Holds:      slices.Clone(mv.Holds),
+			AdminHold:  mv.AdminHold,
+			LastReport: mv.ReportAt,
+			Lending:    lends,
+			Reason:     reason,
+			active:     mv.IncarnationState == enrol.StateActive,
+		}
+		if prev, ok := shown[mv.MachineID]; ok && prev.active && !v.active {
+			continue
+		}
+		shown[mv.MachineID] = v
+	}
+	c.viewsMu.Lock()
+	c.shown = shown
+	c.viewsMu.Unlock()
 }
 
 func (c *Controller) now() time.Time {
@@ -181,16 +249,18 @@ func (c *Controller) Run(ctx context.Context) error {
 	}
 }
 
-// reconcile makes one pass. During the warm-up it changes nothing. A store
-// error changes nothing, so a failed read never drops quota.
+// reconcile makes one pass. During the warm-up it changes nothing but the
+// views. A store error changes nothing, so a failed read never drops quota.
 func (c *Controller) reconcile(ctx context.Context) error {
 	now := c.now()
-	if now.Before(c.Reports.Started().Add(warmup)) {
-		return nil
-	}
+	warming := now.Before(c.Reports.Started().Add(warmup))
 	views, err := c.views(ctx)
 	if err != nil {
 		return err
+	}
+	c.publish(views, now, warming)
+	if warming {
+		return nil
 	}
 
 	var errs []error
@@ -268,12 +338,13 @@ func (c *Controller) views(ctx context.Context) ([]MachineView, error) {
 			IncarnationState: inc.State,
 			Approved:         inc.ApprovedAt != nil,
 			Retired:          inc.MachineRetired || m.RetiredAt != nil,
+			AdminHold:        m.AdminHold,
 			NodeFound:        true,
 			NodeReady:        ready(node),
 			Allocatable:      node.Status.Allocatable,
 		}
 		if seen, ok := c.Reports.Get(inc.ID); ok {
-			v.Phase, v.ReportAt, v.GPUs = seen.Report.Phase, seen.At, seen.Report.GPUs
+			v.Phase, v.Holds, v.ReportAt, v.GPUs = seen.Report.Phase, seen.Report.Holds, seen.At, seen.Report.GPUs
 		}
 		lease, err := c.leases.Leases(leaseNamespace).Get(node.Name)
 		switch {

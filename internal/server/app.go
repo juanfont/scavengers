@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
-	"github.com/juanfont/scavengers/internal/joinproto"
 	"github.com/juanfont/scavengers/internal/server/agentapi"
 	"github.com/juanfont/scavengers/internal/server/api"
 	"github.com/juanfont/scavengers/internal/server/controller"
@@ -190,12 +189,11 @@ func (a *App) Run(ctx context.Context) (err error) {
 		Reports: a.status,
 		Teams:   a.config.Teams,
 		Classes: a.config.Classes,
+		// The global hold lives in the database, so it outlasts a restart.
+		HoldFunc: store.GlobalHold,
 	}
-	// Until the controller answers reports, a report gets an answer that knows nothing
-	// but a reclaim marks its pods.
-	agentAPI := agentapi.Handler(store, a.status, func(context.Context, agentapi.Seen) joinproto.ReportAnswer {
-		return joinproto.ReportAnswer{}
-	}, controller.OnReclaim(a.deps.Kube))
+	agentAPI := agentapi.Handler(store, a.status, controller.Answers(store, a.deps.Kube),
+		controller.OnReclaim(a.deps.Kube))
 
 	router := mux.NewRouter()
 	apiApp, err := a.routes(ctx, router, store)
@@ -203,6 +201,7 @@ func (a *App) Run(ctx context.Context) (err error) {
 		return err
 	}
 	apiApp.OnApprove(binder.Kick)
+	apiApp.SetViews(ctrl.Views)
 
 	ln, err := net.Listen("tcp", a.config.ListenAddr)
 	if err != nil {

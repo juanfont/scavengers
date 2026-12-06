@@ -52,6 +52,7 @@ func TestLending(t *testing.T) {
 		{"no team", func(v *MachineView) { v.Team = ""; v.TeamKnown = false }, false, "no team"},
 		{"team not configured", func(v *MachineView) { v.TeamKnown = false }, false, "team not configured"},
 		{"class not configured", func(v *MachineView) { v.ClassKnown = false }, false, "class not configured"},
+		{"admin hold", func(v *MachineView) { v.AdminHold = true }, false, "admin hold"},
 		{"no report", func(v *MachineView) { v.ReportAt = time.Time{} }, false, "no fresh report"},
 		{"stale report", func(v *MachineView) { v.ReportAt = t0.Add(-16 * time.Second) }, false, "no fresh report"},
 		{"owner-held", func(v *MachineView) { v.Phase = "owner-held" }, false, "owner-held"},

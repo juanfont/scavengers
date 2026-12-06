@@ -164,6 +164,26 @@ scav-server machine retire <machine id> -c config.yml
 
 Run the agent under systemd with `KillMode=process`. Otherwise restarting `scav` kills k3s's containers.
 
+## Holding
+
+An admin holds a machine with Hold on the Machines page, or:
+
+```
+scav-server machine hold <machine id> --note "disk swap" -c config.yml
+scav-server machine release <machine id> -c config.yml
+```
+
+A held machine lends nothing. Its agent takes it back on its next report, and the owner sees the note. The hold stays across installs until it is released.
+
+To stop every new admission at once, with running pods left alone:
+
+```
+scav-server hold --all -c config.yml
+scav-server release --all -c config.yml
+```
+
+The global hold is kept in the database, so it outlasts a server restart.
+
 ## Building
 
 ```

@@ -28,4 +28,6 @@ func init() {
 	rootCmd.AddCommand(dbCmd)
 	rootCmd.AddCommand(enrolmentCmd)
 	rootCmd.AddCommand(machineCmd)
+	rootCmd.AddCommand(holdCmd)
+	rootCmd.AddCommand(releaseCmd)
 }

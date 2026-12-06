@@ -13,6 +13,7 @@ import (
 	"github.com/juanfont/scavengers/internal/joinproto"
 	"github.com/juanfont/scavengers/internal/server/auth"
 	"github.com/juanfont/scavengers/internal/server/clientip"
+	"github.com/juanfont/scavengers/internal/server/controller"
 	"github.com/juanfont/scavengers/internal/server/enrol"
 	"github.com/juanfont/scavengers/internal/server/types"
 )
@@ -90,7 +91,120 @@ func (a *App) ListMachinesHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not list machines", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, ms)
+	var views map[string]controller.View
+	if a.views != nil {
+		views = a.views()
+	}
+	out := make([]listedMachine, 0, len(ms))
+	for _, m := range ms {
+		out = append(out, withState(m, views))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// listedMachine is a machine with its state from the controller's last pass.
+type listedMachine struct {
+	enrol.Machine
+	// Phase is the agent's last reported phase, empty without a report.
+	Phase string   `json:"phase"`
+	Holds []string `json:"holds"`
+	// LastReport is null when the machine has not reported since the server
+	// started.
+	LastReport *time.Time `json:"last_report"`
+	Lending    bool       `json:"lending"`
+	// LendingReason says why the machine does not lend, empty while it does.
+	LendingReason string `json:"lending_reason"`
+}
+
+// withState adds the controller's view of m. views is nil before the
+// controller's first pass. A machine it has no view of has no bound node.
+func withState(m enrol.Machine, views map[string]controller.View) listedMachine {
+	out := listedMachine{Machine: m, Holds: []string{}}
+	v, ok := views[m.ID]
+	switch {
+	case ok:
+		out.Phase, out.Lending, out.LendingReason = v.Phase, v.Lending, v.Reason
+		if v.Holds != nil {
+			out.Holds = v.Holds
+		}
+		if !v.LastReport.IsZero() {
+			at := v.LastReport
+			out.LastReport = &at
+		}
+	case m.RetiredAt != nil || m.State == enrol.StateRetired:
+		out.LendingReason = "retired"
+	case m.State == "":
+		out.LendingReason = "not joined"
+	case m.State == enrol.StatePending:
+		out.LendingReason = "not approved"
+	case views == nil:
+		out.LendingReason = "warming up"
+	default:
+		out.LendingReason = "no node"
+	}
+	return out
+}
+
+// SetViews sets where the machine list reads each machine's state. Call it
+// before the portal serves.
+func (a *App) SetViews(fn func() map[string]controller.View) { a.views = fn }
+
+type holdRequest struct {
+	Note string `json:"note"`
+}
+
+// HoldMachineHandler serves POST /api/machines/{id}/hold for an admin in admin
+// mode. The machine lends nothing until released, and its agent takes it back
+// on its next report.
+func (a *App) HoldMachineHandler(w http.ResponseWriter, r *http.Request) {
+	var req holdRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxEnrolBody)).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	a.setAdminHold(w, r, req.Note, true)
+}
+
+// ReleaseMachineHandler serves POST /api/machines/{id}/release for an admin in
+// admin mode.
+func (a *App) ReleaseMachineHandler(w http.ResponseWriter, r *http.Request) {
+	a.setAdminHold(w, r, "", false)
+}
+
+func (a *App) setAdminHold(w http.ResponseWriter, r *http.Request, note string, on bool) {
+	if !a.inAdminMode(r) {
+		http.Error(w, "admin mode required", http.StatusForbidden)
+		return
+	}
+	machineID := mux.Vars(r)["id"]
+	err := a.enrol.SetAdminHold(r.Context(), machineID, note, on)
+	if errors.Is(err, enrol.ErrNotFound) {
+		http.Error(w, "no such machine", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		a.logger.Error().Err(err).Str("machine", machineID).Msg("Setting admin hold")
+		http.Error(w, "could not change the hold", http.StatusInternalServerError)
+		return
+	}
+	action, changes := "machine.release", map[string]interface{}{}
+	if on {
+		action, changes["note"] = "machine.hold", note
+	}
+	entry := auth.NewAuditLogWithContext(r.Context(), action, "machine", machineID).
+		WithChanges(changes).
+		WithIPAddress(clientip.FromRequest(r)).
+		WithUserAgent(r.UserAgent())
+	if err := a.db.CreateAuditLog(r.Context(), entry); err != nil {
+		a.logger.Error().Err(err).Msg("Writing audit log")
+	}
+	m, err := a.enrol.Machine(r.Context(), machineID)
+	if err != nil {
+		a.logger.Error().Err(err).Str("machine", machineID).Msg("Looking up machine")
+		http.Error(w, "hold changed, but the machine could not be read", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, m)
 }
 
 // userInTeam reports whether user may put a machine in team. It says yes to

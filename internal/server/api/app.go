@@ -11,6 +11,7 @@ import (
 	"github.com/juanfont/scavengers/internal/server/admin"
 	"github.com/juanfont/scavengers/internal/server/auth"
 	"github.com/juanfont/scavengers/internal/server/clientip"
+	"github.com/juanfont/scavengers/internal/server/controller"
 	"github.com/juanfont/scavengers/internal/server/database"
 	"github.com/juanfont/scavengers/internal/server/enrol"
 	"github.com/juanfont/scavengers/internal/server/tasks"
@@ -37,6 +38,8 @@ type App struct {
 	enrolLimiter      *rateLimiter
 	leaveLimiter      *rateLimiter
 	onApprove         func()
+	// views returns the controller's last view of each machine.
+	views func() map[string]controller.View
 
 	logger zerolog.Logger
 }
@@ -229,6 +232,10 @@ func (a *App) registerRoutes() {
 		a.sessionMiddleware.RequireAuth(a.MachineTokenHandler)).Methods("POST")
 	a.router.HandleFunc("/api/machines/{id}/retire",
 		a.sessionMiddleware.RequireAuth(a.RetireMachineHandler)).Methods("POST")
+	a.router.HandleFunc("/api/machines/{id}/hold",
+		a.sessionMiddleware.RequireAuth(a.HoldMachineHandler)).Methods("POST")
+	a.router.HandleFunc("/api/machines/{id}/release",
+		a.sessionMiddleware.RequireAuth(a.ReleaseMachineHandler)).Methods("POST")
 	a.router.HandleFunc("/api/enrol", a.EnrolHandler).Methods("POST")
 	// /api/leave needs no session either: it must be signed by the key of the
 	// incarnation it names, and it is rate limited like /api/enrol.

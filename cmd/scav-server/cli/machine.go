@@ -64,12 +64,18 @@ func init() {
 	machineAddCmd.Flags().StringVar(&machineFlags.team, "team", "", "Team from the config, none by default")
 	machineAddCmd.MarkFlagRequired("owner")
 	machineAddCmd.MarkFlagRequired("class")
-	machineCmd.AddCommand(machineAddCmd, machineTeamCmd, machineTokenCmd, machineRetireCmd)
+	machineCmd.AddCommand(machineAddCmd, machineTeamCmd, machineTokenCmd, machineRetireCmd, machineHoldCmd, machineReleaseCmd)
 }
 
 // openMachineDB reads the config and opens the database.
 func openMachineDB() (*database.Database, *types.Config, error) {
-	if err := types.ReadViperConfig(machineFlags.configPath, machineFlags.configPath != ""); err != nil {
+	return openDBAt(machineFlags.configPath)
+}
+
+// openDBAt reads the config at path, or the default one when path is empty,
+// and opens the database.
+func openDBAt(path string) (*database.Database, *types.Config, error) {
+	if err := types.ReadViperConfig(path, path != ""); err != nil {
 		return nil, nil, err
 	}
 	config, err := types.GetConfig()

@@ -28,8 +28,10 @@ type Incarnations interface {
 	IncarnationByNode(ctx context.Context, name string) (enrol.Incarnation, error)
 }
 
-// AnswerFunc returns the answer to an incarnation's report.
-type AnswerFunc func(ctx context.Context, seen Seen) joinproto.ReportAnswer
+// AnswerFunc returns the answer to an incarnation's report. It returns an
+// error when it cannot tell the admin hold, and the report then gets 500, so
+// the agent keeps its hold as it is.
+type AnswerFunc func(ctx context.Context, seen Seen) (joinproto.ReportAnswer, error)
 
 // Handler serves POST joinproto.ReportPath. The report's node name picks the
 // incarnation, and the request must be signed with that incarnation's key. The
@@ -118,7 +120,12 @@ func (h *handler) report(w http.ResponseWriter, r *http.Request) {
 
 	var ans joinproto.ReportAnswer
 	if h.answers != nil {
-		ans = h.answers(r.Context(), current)
+		ans, err = h.answers(r.Context(), current)
+		if err != nil {
+			log.Error().Err(err).Str("node", rep.NodeName).Msg("Answering a report")
+			http.Error(w, "could not answer the report", http.StatusInternalServerError)
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")

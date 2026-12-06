@@ -24,6 +24,18 @@ var schemaUpdates = []squibble.UpdateRule{
 		Target: "9bba9822b79623ba62ef0e45e1f8e2829079b1a0c6935b6407c2426b854f2f36",
 		Apply:  squibble.Exec(`ALTER TABLE machines ADD COLUMN team TEXT NOT NULL DEFAULT ''`),
 	},
+	{
+		// Admin holds per machine and server wide settings. Nothing is held.
+		Source: "9bba9822b79623ba62ef0e45e1f8e2829079b1a0c6935b6407c2426b854f2f36",
+		Target: "f3795829b623326ca9587701abef08e48b55f91a977038be1069476c4f6ffb59",
+		Apply: squibble.Exec(
+			`ALTER TABLE machines ADD COLUMN admin_hold_note TEXT`,
+			`CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+)`,
+		),
+	},
 }
 
 func New(path string) (*Database, error) {

@@ -59,9 +59,9 @@ func newEnv(nodes ...node) *env {
 	for _, n := range nodes {
 		e.store[n.inc.NodeName] = n.inc
 	}
-	answers := func(_ context.Context, s Seen) joinproto.ReportAnswer {
+	answers := func(_ context.Context, s Seen) (joinproto.ReportAnswer, error) {
 		e.answered = append(e.answered, s)
-		return joinproto.ReportAnswer{AdminHold: true, AdminNote: "note " + s.Incarnation.NodeName, LivePods: []string{"uid-1"}}
+		return joinproto.ReportAnswer{AdminHold: true, AdminNote: "note " + s.Incarnation.NodeName, LivePods: []string{"uid-1"}}, nil
 	}
 	e.handler = Handler(e.store, e.status, answers, func(s Seen) { e.reclaimed = append(e.reclaimed, s) })
 	return e
@@ -317,9 +317,9 @@ func TestReclaimCallback(t *testing.T) {
 	e := newEnv(n)
 	var order []string
 	e.handler = Handler(e.store, e.status,
-		func(context.Context, Seen) joinproto.ReportAnswer {
+		func(context.Context, Seen) (joinproto.ReportAnswer, error) {
 			order = append(order, "answer")
-			return joinproto.ReportAnswer{}
+			return joinproto.ReportAnswer{}, nil
 		},
 		func(s Seen) {
 			order = append(order, "reclaim")
@@ -360,6 +360,26 @@ func TestNilCallbacks(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), `"live_pods":null`) {
 		t.Errorf("answer %q, want live_pods null", rec.Body)
+	}
+}
+
+// An answer that cannot be built gets 500 and no answer body, so the agent
+// keeps its admin hold as it is. The report itself is stored.
+func TestAnswerError(t *testing.T) {
+	n := newNode(t, "scav-a-1", enrol.StateActive)
+	e := newEnv(n)
+	e.handler = Handler(e.store, e.status, func(context.Context, Seen) (joinproto.ReportAnswer, error) {
+		return joinproto.ReportAnswer{}, errors.New("database is down")
+	}, nil)
+	rec := e.send(t, n, report(n.inc.NodeName, 1))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("code %d, want 500", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "admin_hold") {
+		t.Errorf("body %q carries an answer", rec.Body)
+	}
+	if len(e.status.All()) != 1 {
+		t.Error("report not stored")
 	}
 }
 

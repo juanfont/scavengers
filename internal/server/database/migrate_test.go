@@ -34,3 +34,36 @@ func TestMigrateMachineTeam(t *testing.T) {
 		t.Fatalf("team = %q, %v", team, err)
 	}
 }
+
+// A database made before admin holds opens with the current schema. Its
+// machines are not held and the global hold is off.
+func TestMigrateAdminHold(t *testing.T) {
+	old, err := os.ReadFile("testdata/schema_before_hold.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := Open(path, string(old))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB().Exec(`INSERT INTO machines (id, owner_email, class, created_at, team)
+		VALUES ('m1', 'a@example.com', 'rtx4090-24g', CURRENT_TIMESTAMP, 'team-a')`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	db, err = New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var held int
+	if err := db.DB().Get(&held, "SELECT admin_hold_note IS NOT NULL FROM machines WHERE id = 'm1'"); err != nil || held != 0 {
+		t.Fatalf("held = %d, %v", held, err)
+	}
+	var n int
+	if err := db.DB().Get(&n, "SELECT COUNT(*) FROM settings"); err != nil || n != 0 {
+		t.Fatalf("settings rows = %d, %v", n, err)
+	}
+}
