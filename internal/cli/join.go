@@ -13,8 +13,14 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/juanfont/scavengers/internal/agent/gpu"
 	"github.com/juanfont/scavengers/internal/agent/join"
 )
+
+// OpenGPU opens the GPU backend leave checks the card with. The binary sets
+// it to NVML. Nil, or an error, means leave checks only the pods' cgroups,
+// and says so.
+var OpenGPU func() (gpu.GPU, func(), error)
 
 // stdin is where join reads the token. Tests replace it.
 var stdin io.Reader = os.Stdin
@@ -79,6 +85,14 @@ func leaveCmd(args []string, stdout, stderr io.Writer) int {
 	if p := os.Getenv(EnvOwnerSocket); p != "" {
 		o.OwnerSocket = p
 	}
+	if OpenGPU == nil {
+		o.NoGPU = "no GPU backend"
+	} else if g, closeGPU, err := OpenGPU(); err != nil {
+		o.NoGPU = err.Error()
+	} else {
+		defer closeGPU()
+		o.GPU = g
+	}
 	joinOptions(&o)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -91,17 +105,14 @@ func leaveCmd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "leave failed: %v\n", err)
 		return 1
 	}
-	agentState := join.AgentStateKept(o)
-	switch {
-	case len(kept) > 0 && agentState:
+	if join.AgentStateKept(o) {
 		fmt.Fprintf(stdout, "kept %s, the agent's own state. Remove it if you won't run scav again\n", join.AgentStatePath)
-		fmt.Fprintln(stdout, "left, except what is listed above")
-	case len(kept) > 0:
-		fmt.Fprintln(stdout, "left, except what is listed above")
-	case agentState:
-		fmt.Fprintf(stdout, "left. Kept %s, the agent's own state. Remove it if you won't run scav again.\n", join.AgentStatePath)
-	default:
-		fmt.Fprintln(stdout, "left, the machine is back to how it was")
+	}
+	fmt.Fprintln(stdout, "kept /var/lib/rancher/k3s, the cni0 bridge and k3s's iptables chains. Remove them by hand if you won't run k3s again")
+	if len(kept) > 0 {
+		fmt.Fprintln(stdout, "left, removed what join wrote except what is listed above")
+	} else {
+		fmt.Fprintln(stdout, "left, removed what join wrote")
 	}
 	return 0
 }

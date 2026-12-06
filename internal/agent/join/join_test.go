@@ -665,8 +665,9 @@ func TestLeaveServerDown(t *testing.T) {
 	if _, err := Leave(context.Background(), o); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(warn.String(), "portal") {
-		t.Errorf("no warning to retire from the portal: %q", warn.String())
+	if want := "could not tell the server: "; !strings.Contains(warn.String(), want) ||
+		!strings.Contains(warn.String(), "An admin can retire machine m1 with Retire on the portal's Machines page, or with scav-server machine retire m1\n") {
+		t.Errorf("no warning to retire the machine: %q", warn.String())
 	}
 	diffSnapshots(t, before, snapshot(t, root))
 }
@@ -909,7 +910,7 @@ func TestLeaveAfterHalfJoinWarns(t *testing.T) {
 	if _, err := Leave(context.Background(), o); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(warn.String(), "may or may not") || !strings.Contains(warn.String(), "if one shows up") {
+	if !strings.Contains(warn.String(), "may or may not") || !strings.Contains(warn.String(), "scav-server machine retire") {
 		t.Errorf("warning = %q", warn.String())
 	}
 }

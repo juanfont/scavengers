@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/juanfont/scavengers/internal/agent/dnat"
 	"github.com/juanfont/scavengers/internal/agent/join"
@@ -81,7 +82,7 @@ func TestJoinAndLeave(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, out, errOut = run("leave")
-	if code != 0 || out != "left, the machine is back to how it was\n" {
+	if code != 0 || out != k3sKept+"left, removed what join wrote\n" {
 		t.Fatalf("leave exit %d, out %q, err %q", code, out, errOut)
 	}
 	if strings.ContainsAny(out+errOut, "–—") {
@@ -114,8 +115,40 @@ func TestLeaveKeptFile(t *testing.T) {
 	}
 	code, out, errOut := run("leave")
 	if code != 0 || !strings.Contains(out, "kept "+join.CNIConfPath+", it changed after join\n") ||
-		!strings.HasSuffix(out, "left, except what is listed above\n") {
+		!strings.HasSuffix(out, k3sKept+"left, removed what join wrote except what is listed above\n") {
 		t.Fatalf("exit %d, out %q, err %q", code, out, errOut)
+	}
+}
+
+// k3sKept is what leave says stays from k3s.
+const k3sKept = "kept /var/lib/rancher/k3s, the cni0 bridge and k3s's iptables chains. Remove them by hand if you won't run k3s again\n"
+
+// A borrowed container leave cannot kill fails it, and leave says nothing
+// was removed.
+func TestLeaveBorrowedRunning(t *testing.T) {
+	root, srv, _ := joinMachine(t)
+	withStdin(t, "scav_TOKEN\n")
+	if code, _, errOut := run("join", "--server", srv.URL); code != 0 {
+		t.Fatalf("join: %s", errOut)
+	}
+	inner := joinOptions
+	joinOptions = func(o *join.Options) {
+		o.KillWait = 100 * time.Millisecond
+		inner(o)
+	}
+	cg := filepath.Join(root, "sys/fs/cgroup/kubepods")
+	if err := os.MkdirAll(cg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cg, "cgroup.events"), []byte("populated 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := run("leave")
+	if code != 1 || out != "" || !strings.HasPrefix(errOut, "leave failed: borrowed containers still running, ") {
+		t.Fatalf("exit %d, out %q, err %q", code, out, errOut)
+	}
+	if _, err := os.Stat(filepath.Join(root, join.StatePath)); err != nil {
+		t.Fatalf("join.json removed: %v", err)
 	}
 }
 
@@ -167,7 +200,8 @@ func TestLeaveKeptAgentState(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, out, errOut := run("leave")
-	want := "left. Kept /var/lib/scav/state.json, the agent's own state. Remove it if you won't run scav again.\n"
+	want := "kept /var/lib/scav/state.json, the agent's own state. Remove it if you won't run scav again\n" +
+		k3sKept + "left, removed what join wrote\n"
 	if code != 0 || out != want {
 		t.Fatalf("exit %d, out %q, err %q", code, out, errOut)
 	}

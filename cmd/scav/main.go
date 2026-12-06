@@ -45,6 +45,10 @@ func main() {
 			os.Exit(runHook())
 		}
 	}
+	cli.OpenGPU = func() (gpu.GPU, func(), error) {
+		g, _, closeFn, err := openNVML("/proc")
+		return g, closeFn, err
+	}
 	os.Exit(cli.Main(os.Args[1:], os.Stdout, os.Stderr))
 }
 

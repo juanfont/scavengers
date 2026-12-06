@@ -49,6 +49,7 @@ import (
 
 	"github.com/juanfont/scavengers/deploy/k3s"
 	"github.com/juanfont/scavengers/internal/agent/dnat"
+	"github.com/juanfont/scavengers/internal/agent/gpu"
 	"github.com/juanfont/scavengers/internal/agent/statelock"
 	"github.com/juanfont/scavengers/internal/joinproto"
 )
@@ -122,6 +123,16 @@ type Options struct {
 	Stderr io.Writer
 	// Iptables removes the agent's DNAT rule on leave. Default dnat.Exec.
 	Iptables dnat.Iptables
+	// CgroupRoot and ProcRoot are machine paths. Default /sys/fs/cgroup and
+	// /proc. Leave kills the pods' cgroups under CgroupRoot.
+	CgroupRoot, ProcRoot string
+	// GPU is what leave checks for borrowed processes left on the card. Nil
+	// means there is no GPU backend, and NoGPU says why.
+	GPU   gpu.GPU
+	NoGPU string
+	// KillWait bounds how long leave waits for the pods' cgroups to empty.
+	// Default 10 s.
+	KillWait time.Duration
 }
 
 func (o Options) withDefaults() Options {
@@ -142,6 +153,15 @@ func (o Options) withDefaults() Options {
 	}
 	if o.Iptables == nil {
 		o.Iptables = dnat.Exec{}
+	}
+	if o.CgroupRoot == "" {
+		o.CgroupRoot = "/sys/fs/cgroup"
+	}
+	if o.ProcRoot == "" {
+		o.ProcRoot = "/proc"
+	}
+	if o.KillWait == 0 {
+		o.KillWait = 10 * time.Second
 	}
 	return o
 }

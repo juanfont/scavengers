@@ -21,13 +21,17 @@ import (
 // ErrNotJoined means there is nothing for leave to do.
 var ErrNotJoined = errors.New("this machine has not joined")
 
-// Leave tells the server this install is leaving, then removes what
-// install.json lists, newest first, and join.json and the key last. It also
-// removes the agent's DNAT rule and tailnet state. A file that
+// Leave first kills every process in the pods' cgroups and checks they are
+// gone, through the GPU backend too when there is one. If it cannot show that,
+// it returns ErrBorrowedRunning and changes nothing else. Then it tells the
+// server this install is leaving, and removes what install.json lists, newest
+// first, and join.json and the key last. It also removes the agent's DNAT rule
+// and tailnet state. A file that
 // changed since join wrote it is left in place and returned; join.json, the key
 // and the lock file are scav's own and go whatever they hold. It refuses while
 // the agent, or another join or leave, runs. When the server cannot be told it
-// warns and goes on: an admin can retire the install from the portal.
+// warns and goes on: an admin can retire the machine on the portal's Machines
+// page or with scav-server machine retire.
 func Leave(ctx context.Context, o Options) (kept []string, err error) {
 	o = o.withDefaults()
 	if err := checkStateDir(o); errors.Is(err, os.ErrNotExist) {
@@ -62,6 +66,9 @@ func Leave(ctx context.Context, o Options) (kept []string, err error) {
 	if agentRunning(o.path(o.OwnerSocket)) {
 		return nil, errors.New("the scav agent is running, stop it first")
 	}
+	if err := killBorrowed(o); err != nil {
+		return nil, err
+	}
 
 	tellServer(ctx, o)
 	removeAgentState(ctx, o)
@@ -80,6 +87,9 @@ func Leave(ctx context.Context, o Options) (kept []string, err error) {
 func recoverState(ctx context.Context, o Options) error {
 	if agentRunning(o.path(o.OwnerSocket)) {
 		return errors.New("the scav agent is running, stop it first")
+	}
+	if err := killBorrowed(o); err != nil {
+		return err
 	}
 	tellServer(ctx, o)
 	removeAgentState(ctx, o)
@@ -118,16 +128,24 @@ func agentRunning(path string) bool {
 func tellServer(ctx context.Context, o Options) {
 	st, err := Load(o.path(StatePath))
 	if errors.Is(err, os.ErrNotExist) {
-		fmt.Fprintln(o.Stderr, "the last join did not finish, and the server may or may not have seen it. Retire the pending install of this machine from the portal if one shows up")
+		fmt.Fprintln(o.Stderr, "the last join did not finish, and the server may or may not have seen it. If the machine shows a pending install, an admin can retire it with Retire on the portal's Machines page, or with scav-server machine retire <machine id>")
 		return
 	}
 	if err != nil {
-		fmt.Fprintf(o.Stderr, "could not tell the server: %v. Retire this machine from the portal\n", err)
+		fmt.Fprintf(o.Stderr, "could not tell the server: %v. An admin can retire this machine with Retire on the portal's Machines page, or with scav-server machine retire <machine id>\n", err)
 		return
 	}
 	if err := sendLeave(ctx, o, st); err != nil {
-		fmt.Fprintf(o.Stderr, "could not tell the server: %v. Retire %s from the portal\n", err, st.NodeName)
+		fmt.Fprintf(o.Stderr, "could not tell the server: %v. %s\n", err, retireHint(st.MachineID))
 	}
+}
+
+// retireHint says how an admin retires machine id.
+func retireHint(id string) string {
+	if id == "" {
+		id = "<machine id>"
+	}
+	return fmt.Sprintf("An admin can retire machine %s with Retire on the portal's Machines page, or with scav-server machine retire %s", id, id)
 }
 
 func sendLeave(ctx context.Context, o Options, st State) error {
