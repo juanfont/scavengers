@@ -17,8 +17,10 @@ import (
 	"github.com/juanfont/scavengers/internal/agent/api"
 	"github.com/juanfont/scavengers/internal/agent/gpu"
 	"github.com/juanfont/scavengers/internal/agent/gpu/fake"
+	"github.com/juanfont/scavengers/internal/agent/join"
 	"github.com/juanfont/scavengers/internal/agent/runtime"
 	"github.com/juanfont/scavengers/internal/agent/state"
+	"github.com/juanfont/scavengers/internal/agent/statelock"
 )
 
 const tenantID = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -626,6 +628,23 @@ func TestSettleRefreshesCache(t *testing.T) {
 	t.Logf("cached %v after the admission", took)
 }
 
+// A scav join or leave holds the same lock. The agent says so in the same
+// words join and leave use.
+func TestAgentRefusedWhileJoinRuns(t *testing.T) {
+	f := newFixture(t)
+	dir := filepath.Dir(f.cfg.StatePath)
+	must(t, os.MkdirAll(dir, 0o700))
+	l, err := statelock.Acquire(dir)
+	must(t, err)
+	defer l.Release()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err = Run(ctx, f.cfg)
+	if !errors.Is(err, join.ErrLocked) || !strings.Contains(err.Error(), "the scav agent or another join or leave is running") {
+		t.Fatalf("Run while the lock is held = %v", err)
+	}
+}
+
 func TestSecondAgentRefused(t *testing.T) {
 	f := newFixture(t)
 	f.start()
@@ -637,7 +656,7 @@ func TestSecondAgentRefused(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	err = Run(ctx, f.cfg)
-	if err == nil || !strings.Contains(err.Error(), "another scav agent is running") {
+	if !errors.Is(err, join.ErrLocked) {
 		t.Fatalf("second Run = %v", err)
 	}
 	// The first agent keeps its sockets and keeps working.

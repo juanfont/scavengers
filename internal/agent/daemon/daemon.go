@@ -288,7 +288,7 @@ func Run(ctx context.Context, c Config) error {
 
 // lockStateDir takes an exclusive lock on scav.lock next to the state file.
 // A lock held by another process means another agent, or a scav join or
-// leave, is running.
+// leave, is running, and returns join.ErrLocked.
 func lockStateDir(statePath string) (func(), error) {
 	dir := filepath.Dir(statePath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -296,7 +296,7 @@ func lockStateDir(statePath string) (func(), error) {
 	}
 	l, err := statelock.Acquire(dir)
 	if errors.Is(err, statelock.ErrHeld) {
-		return nil, fmt.Errorf("another scav agent is running (%v)", err)
+		return nil, join.ErrLocked
 	}
 	if err != nil {
 		return nil, err

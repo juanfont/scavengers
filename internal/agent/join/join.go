@@ -725,15 +725,16 @@ func k3sConfig(r joinproto.EnrolResponse) []byte {
 		"node-taint: [" + q(joinproto.PendingTaint+"=true:NoSchedule") + "]\n")
 }
 
-// errLocked is the answer when the state dir lock is held.
-var errLocked = errors.New("the scav agent or another join or leave is running")
+// ErrLocked is the answer when the state dir lock is held. The agent gives it
+// too.
+var ErrLocked = errors.New("the scav agent or another join or leave is running")
 
 // acquire takes the lock the agent holds, so join and leave never run beside
 // it or each other.
 func acquire(o Options) (*statelock.Lock, error) {
 	l, err := statelock.Acquire(o.path(StateDir))
 	if errors.Is(err, statelock.ErrHeld) {
-		return nil, errLocked
+		return nil, ErrLocked
 	}
 	return l, err
 }
