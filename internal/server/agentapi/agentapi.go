@@ -40,13 +40,14 @@ type AnswerFunc func(ctx context.Context, seen Seen) (joinproto.ReportAnswer, er
 // nothing. A body over 64 KiB gets 413.
 //
 // An accepted report is stored in status with the time it arrived. When it
-// lists reclaimed pods, onReclaim runs before the answer is written. A report
+// lists reclaimed pods, onReclaim runs before the answer is written, under
+// the request's context. A report
 // older than the stored one is dropped: it is not stored, onReclaim does not
 // run, and it is answered 200 with the answer for the stored report, so the
 // agent still learns the current admin hold.
 //
 // answers may be nil, which answers with nothing known. onReclaim may be nil.
-func Handler(store Incarnations, status *Status, answers AnswerFunc, onReclaim func(Seen)) http.Handler {
+func Handler(store Incarnations, status *Status, answers AnswerFunc, onReclaim func(context.Context, Seen)) http.Handler {
 	h := &handler{store: store, status: status, answers: answers, onReclaim: onReclaim}
 	mux := http.NewServeMux()
 	mux.HandleFunc(joinproto.ReportPath, h.report)
@@ -57,7 +58,7 @@ type handler struct {
 	store     Incarnations
 	status    *Status
 	answers   AnswerFunc
-	onReclaim func(Seen)
+	onReclaim func(context.Context, Seen)
 }
 
 func (h *handler) report(w http.ResponseWriter, r *http.Request) {
@@ -115,7 +116,7 @@ func (h *handler) report(w http.ResponseWriter, r *http.Request) {
 	}
 	current, stored := h.status.put(Seen{Report: rep, At: now, Incarnation: inc}, signedAt)
 	if stored && len(rep.Reclaimed) > 0 && h.onReclaim != nil {
-		h.onReclaim(current)
+		h.onReclaim(r.Context(), current)
 	}
 
 	var ans joinproto.ReportAnswer

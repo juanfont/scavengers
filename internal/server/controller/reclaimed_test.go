@@ -13,6 +13,8 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/juanfont/scavengers/internal/joinproto"
+	"github.com/juanfont/scavengers/internal/server/agentapi"
+	"github.com/juanfont/scavengers/internal/server/enrol"
 )
 
 func reclaimPod(name, uid, node string, conds ...corev1.PodCondition) *corev1.Pod {
@@ -143,5 +145,32 @@ func TestMarkReclaimedDeadline(t *testing.T) {
 	_, err := MarkReclaimed(ctx, c, "n1", []joinproto.PodRef{{Namespace: "team-a", Name: "ok", UID: "u1"}})
 	if err == nil {
 		t.Fatal("want an error")
+	}
+}
+
+// A request that ends stops the marking.
+func TestOnReclaimStopsWithRequest(t *testing.T) {
+	c := fake.NewSimpleClientset(reclaimPod("p", "u1", "n1"))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	OnReclaim(c)(ctx, agentapi.Seen{
+		Report:      joinproto.Report{Reclaimed: []joinproto.PodRef{{Namespace: "team-a", Name: "p", UID: "u1"}}},
+		At:          time.Now(),
+		Incarnation: enrol.Incarnation{NodeName: "n1"},
+	})
+	if hasReclaimed(t, c, "p") {
+		t.Fatal("marked a pod after the request ended")
+	}
+}
+
+func TestOnReclaimMarks(t *testing.T) {
+	c := fake.NewSimpleClientset(reclaimPod("p", "u1", "n1"))
+	OnReclaim(c)(context.Background(), agentapi.Seen{
+		Report:      joinproto.Report{Reclaimed: []joinproto.PodRef{{Namespace: "team-a", Name: "p", UID: "u1"}}},
+		At:          time.Now(),
+		Incarnation: enrol.Incarnation{NodeName: "n1"},
+	})
+	if !hasReclaimed(t, c, "p") {
+		t.Fatal("pod not marked")
 	}
 }

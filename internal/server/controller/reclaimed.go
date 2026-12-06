@@ -34,13 +34,14 @@ const (
 )
 
 // OnReclaim returns the callback the agent API runs before it answers a report that
-// names reclaimed pods. It marks them, within one second.
-func OnReclaim(client kubernetes.Interface) func(agentapi.Seen) {
-	return func(seen agentapi.Seen) {
+// names reclaimed pods. It marks them within one second, and stops when ctx,
+// the request's context, ends.
+func OnReclaim(client kubernetes.Interface) func(context.Context, agentapi.Seen) {
+	return func(ctx context.Context, seen agentapi.Seen) {
 		if len(seen.Report.Reclaimed) == 0 {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), reclaimWindow)
+		ctx, cancel := context.WithTimeout(ctx, reclaimWindow)
 		defer cancel()
 		if _, err := markReclaimed(ctx, client, seen.Incarnation.NodeName, seen.Report.Reclaimed, seen.At); err != nil {
 			log.Warn().Err(err).Str("node", seen.Incarnation.NodeName).Msg("marking reclaimed pods failed")

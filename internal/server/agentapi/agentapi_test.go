@@ -63,7 +63,7 @@ func newEnv(nodes ...node) *env {
 		e.answered = append(e.answered, s)
 		return joinproto.ReportAnswer{AdminHold: true, AdminNote: "note " + s.Incarnation.NodeName, LivePods: []string{"uid-1"}}, nil
 	}
-	e.handler = Handler(e.store, e.status, answers, func(s Seen) { e.reclaimed = append(e.reclaimed, s) })
+	e.handler = Handler(e.store, e.status, answers, func(_ context.Context, s Seen) { e.reclaimed = append(e.reclaimed, s) })
 	return e
 }
 
@@ -325,7 +325,7 @@ func TestReclaimCallback(t *testing.T) {
 			order = append(order, "answer")
 			return joinproto.ReportAnswer{}, nil
 		},
-		func(s Seen) {
+		func(_ context.Context, s Seen) {
 			order = append(order, "reclaim")
 			e.reclaimed = append(e.reclaimed, s)
 		})
@@ -654,5 +654,31 @@ func TestReportOldBootReplayDropped(t *testing.T) {
 	}
 	if s, _ := e.status.Get(n.inc.ID); s.Report.BootID != "boot-2" || s.Report.Seq != 1 {
 		t.Fatalf("stored %s seq %d after a replay of boot-1, want boot-2 seq 1", s.Report.BootID, s.Report.Seq)
+	}
+}
+
+type ctxKey struct{}
+
+// onReclaim runs under the request's context, so a request that ends stops it.
+func TestReclaimGetsRequestContext(t *testing.T) {
+	n := newNode(t, "scav-a-1", enrol.StateActive)
+	e := newEnv(n)
+	var got any
+	e.handler = Handler(e.store, e.status, nil, func(ctx context.Context, _ Seen) { got = ctx.Value(ctxKey{}) })
+	r := report(n.inc.NodeName, 1)
+	r.Reclaimed = []joinproto.PodRef{{Namespace: "team-a", Name: "job-x", UID: "uid-x"}}
+	b := body(t, r)
+	req := httptest.NewRequest(http.MethodPost, joinproto.ReportPath, bytes.NewReader(b))
+	req = req.WithContext(context.WithValue(req.Context(), ctxKey{}, "request"))
+	for k, v := range joinproto.Sign(n.priv, http.MethodPost, joinproto.ReportPath, b, time.Now()) {
+		req.Header[k] = v
+	}
+	rec := httptest.NewRecorder()
+	e.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code %d", rec.Code)
+	}
+	if got != "request" {
+		t.Fatalf("onReclaim context value %v, want the request's", got)
 	}
 }
