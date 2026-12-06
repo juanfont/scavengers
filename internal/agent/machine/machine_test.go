@@ -465,7 +465,7 @@ func TestSetAdmin(t *testing.T) {
 	// Already on: nothing changes, not even the note.
 	f.now = f.now.Add(time.Minute)
 	must(t, f.m.SetAdmin(true, "other"))
-	if got := f.m.Snapshot().Holds[state.Admin]; got != h {
+	if got := f.m.Snapshot().Holds[state.Admin]; got.Note != h.Note || !got.Since.Equal(h.Since) {
 		t.Fatalf("admin hold changed to %+v, want %+v", got, h)
 	}
 
