@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/juanfont/scavengers/internal/agent/statelock"
 	"github.com/juanfont/scavengers/internal/joinproto"
 )
 
@@ -405,6 +406,7 @@ func TestLeaveRemovesOnlyManifest(t *testing.T) {
 	// Things that were here before join, in the directories join writes to.
 	writeFile(t, filepath.Join(root, "etc/cni/net.d/99-other.conflist"), "{}")
 	writeFile(t, filepath.Join(root, "var/lib/scav/state.json"), `{"owner":true}`)
+	writeFile(t, filepath.Join(root, "var/lib/scav/scav.lock"), "")
 	writeFile(t, filepath.Join(root, "etc/hosts"), "127.0.0.1 localhost\n")
 	srv := newEnrolServer(t)
 	o, _ := options(t, root, srv)
@@ -686,5 +688,202 @@ func TestStateRoundTrip(t *testing.T) {
 	}
 	if _, err := Load(path); err == nil {
 		t.Fatal("null state loaded")
+	}
+}
+
+func TestLeaveRemovesChangedState(t *testing.T) {
+	root := newRoot(t)
+	before := snapshot(t, root)
+	srv := newEnrolServer(t)
+	o, _ := options(t, root, srv)
+	st, err := Join(context.Background(), o, token("scav_TOKEN1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The agent may rewrite join.json, and the key may change too.
+	st.IncarnationID = "rewritten"
+	if err := st.Save(filepath.Join(root, StatePath)); err != nil {
+		t.Fatal(err)
+	}
+	other := bytes.Repeat([]byte{7}, ed25519.SeedSize)
+	if err := os.WriteFile(filepath.Join(root, IdentityPath), other, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kept, err := Leave(context.Background(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(kept) != 0 {
+		t.Errorf("kept = %v", kept)
+	}
+	diffSnapshots(t, before, snapshot(t, root))
+	srv2 := newEnrolServer(t)
+	o.ServerURL, o.Client = srv2.URL, srv2.Client()
+	if _, err := Join(context.Background(), o, token("scav_TOKEN2")); err != nil {
+		t.Fatalf("join after leave: %v", err)
+	}
+}
+
+func TestLeaveRecoversStateWithoutManifest(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, warn := options(t, root, srv)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root, ManifestPath)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Leave(context.Background(), o); err != nil {
+		t.Fatalf("leave without install.json: %v", err)
+	}
+	if len(srv.leaves) != 1 {
+		t.Errorf("server not told: %+v", srv.leaves)
+	}
+	for _, p := range []string{StatePath, IdentityPath} {
+		if _, err := os.Lstat(filepath.Join(root, p)); !os.IsNotExist(err) {
+			t.Errorf("%s still there: %v", p, err)
+		}
+	}
+	if !strings.Contains(warn.String(), "install.json") {
+		t.Errorf("no warning about the missing install.json: %q", warn.String())
+	}
+	if _, err := Leave(context.Background(), o); err != ErrNotJoined {
+		t.Errorf("second leave: %v, want ErrNotJoined", err)
+	}
+}
+
+func TestLockHeldRefuses(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, _ := options(t, root, srv)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	l, err := statelock.Acquire(filepath.Join(root, StateDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Release()
+	before := snapshot(t, root)
+	if _, err := Leave(context.Background(), o); err == nil || !strings.Contains(err.Error(), "the scav agent or another join or leave is running") {
+		t.Fatalf("leave: %v", err)
+	}
+	if len(srv.leaves) != 0 {
+		t.Error("server told while locked")
+	}
+	diffSnapshots(t, before, snapshot(t, root))
+
+	// A fresh machine where the agent already runs.
+	root = newRoot(t)
+	if err := os.MkdirAll(filepath.Join(root, StateDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	l2, err := statelock.Acquire(filepath.Join(root, StateDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l2.Release()
+	o.Root = root
+	before = snapshot(t, root)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN2")); err == nil || !strings.Contains(err.Error(), "the scav agent or another join or leave is running") {
+		t.Fatalf("join: %v", err)
+	}
+	if len(srv.tokens) != 1 {
+		t.Error("server contacted while locked")
+	}
+	diffSnapshots(t, before, snapshot(t, root))
+}
+
+func TestStateDirMustBeSafe(t *testing.T) {
+	cases := map[string]func(t *testing.T, root string){
+		"symlink": func(t *testing.T, root string) {
+			real := filepath.Join(root, "elsewhere")
+			if err := os.MkdirAll(real, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(root, "var/lib"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(real, filepath.Join(root, StateDir)); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"world writable": func(t *testing.T, root string) {
+			p := filepath.Join(root, StateDir)
+			if err := os.MkdirAll(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(p, 0o777); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"group writable": func(t *testing.T, root string) {
+			p := filepath.Join(root, StateDir)
+			if err := os.MkdirAll(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(p, 0o770); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			root := newRoot(t)
+			setup(t, root)
+			srv := newEnrolServer(t)
+			o, _ := options(t, root, srv)
+			before := snapshot(t, root)
+			if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err == nil || !strings.Contains(err.Error(), StateDir) {
+				t.Fatalf("join: %v", err)
+			}
+			if _, err := Leave(context.Background(), o); err == nil || !strings.Contains(err.Error(), StateDir) {
+				t.Fatalf("leave: %v", err)
+			}
+			if len(srv.tokens) != 0 {
+				t.Error("server contacted")
+			}
+			diffSnapshots(t, before, snapshot(t, root))
+		})
+	}
+}
+
+func TestFailedMkdirNotRecorded(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	root := newRoot(t)
+	etc := filepath.Join(root, "etc")
+	if err := os.MkdirAll(etc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(etc, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(etc, 0o755) })
+	srv := newEnrolServer(t)
+	o, _ := options(t, root, srv)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err == nil {
+		t.Fatal("join succeeded with /etc read only")
+	}
+	if readManifest(t, root).has("/etc/scav") {
+		t.Error("/etc/scav recorded although it was never made")
+	}
+}
+
+func TestLeaveAfterHalfJoinWarns(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	srv.dropAfterEnrol = true
+	o, warn := options(t, root, srv)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err == nil {
+		t.Fatal("join succeeded")
+	}
+	if _, err := Leave(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(warn.String(), "may or may not") || !strings.Contains(warn.String(), "if one shows up") {
+		t.Errorf("warning = %q", warn.String())
 	}
 }

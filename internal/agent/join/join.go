@@ -42,14 +42,17 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/juanfont/scavengers/deploy/k3s"
+	"github.com/juanfont/scavengers/internal/agent/statelock"
 	"github.com/juanfont/scavengers/internal/joinproto"
 )
 
 // Paths on the machine. Options.Root is put in front of each.
 const (
+	StateDir      = "/var/lib/scav"
 	StatePath     = "/var/lib/scav/join.json"
 	IdentityPath  = "/var/lib/scav/identity"
 	ManifestPath  = "/var/lib/scav/install.json"
@@ -59,6 +62,7 @@ const (
 	CNIConfPath   = "/etc/cni/net.d/10-scav-island.conflist"
 	CNIBinPath    = "/opt/cni/bin"
 	CNIBinTarget  = "/var/lib/rancher/k3s/data/cni"
+	LockPath      = StateDir + "/" + statelock.Name
 	cgroupV2Probe = "/sys/fs/cgroup/cgroup.controllers"
 )
 
@@ -189,8 +193,7 @@ func LoadIdentity(path string) (ed25519.PrivateKey, error) {
 // fails after that, its error names what it left and says to run scav leave.
 func Join(ctx context.Context, o Options, readToken func() (string, error)) (State, error) {
 	o = o.withDefaults()
-	m, err := Preflight(ctx, o)
-	if err != nil {
+	if _, err := Preflight(ctx, o); err != nil {
 		return State{}, err
 	}
 	tok, err := readToken()
@@ -206,7 +209,25 @@ func Join(ctx context.Context, o Options, readToken func() (string, error)) (Sta
 		return State{}, err
 	}
 
-	w := &writer{o: o, m: m}
+	w := &writer{o: o}
+	if err := w.stateDir(); err != nil {
+		return State{}, w.halfJoined(err)
+	}
+	lock, err := acquire(o)
+	if err != nil {
+		return State{}, w.halfJoined(err)
+	}
+	defer lock.Release()
+	// Check again now that no agent, join or leave can run beside this one.
+	if w.m, err = Preflight(ctx, o); err != nil {
+		return State{}, w.halfJoined(err)
+	}
+	if lock.Created {
+		w.m.put(Entry{Kind: KindFile, Path: LockPath, SHA256: sum(nil)})
+		if err := w.save(); err != nil {
+			return State{}, w.halfJoined(err)
+		}
+	}
 	st, err := w.join(ctx, tok, pub, priv)
 	if err != nil {
 		return State{}, w.halfJoined(err)
@@ -228,6 +249,9 @@ func Preflight(ctx context.Context, o Options) (Manifest, error) {
 	}
 	if !filepath.IsAbs(o.HookPath) || filepath.Clean(o.HookPath) != o.HookPath {
 		return Manifest{}, fmt.Errorf("hook path %q must be absolute", o.HookPath)
+	}
+	if err := checkStateDir(o); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return Manifest{}, err
 	}
 	if _, err := os.Stat(o.path(cgroupV2Probe)); err != nil {
 		return Manifest{}, fmt.Errorf("this machine needs cgroup v2: %w", err)
@@ -371,33 +395,47 @@ func (w *writer) halfJoined(err error) error {
 
 func (w *writer) save() error { return w.m.Save(w.o.path(ManifestPath)) }
 
-// stateDir makes /var/lib/scav and records the directories it made. install.json
-// lives there, so these are made first and recorded right after.
+// stateDir makes /var/lib/scav and any missing parent, recording each right
+// after it is made. install.json lives there, so a parent made before it
+// exists is saved once it does. That only happens when /var or /var/lib is
+// missing.
 func (w *writer) stateDir() error {
-	dir := filepath.Dir(ManifestPath)
-	var made []string
-	for p := dir; p != "/"; p = filepath.Dir(p) {
+	m, err := LoadManifest(w.o.path(ManifestPath))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	w.m = m
+	var missing []string
+	for p := StateDir; p != "/"; p = filepath.Dir(p) {
 		if _, err := os.Lstat(w.o.path(p)); err == nil {
 			break
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		made = append([]string{p}, made...)
+		missing = append([]string{p}, missing...)
 	}
-	for _, p := range made {
+	for _, p := range missing {
 		mode := os.FileMode(0o755)
-		if p == dir {
+		if p == StateDir {
 			mode = 0o700
 		}
-		if err := os.Mkdir(w.o.path(p), mode); err != nil {
+		if err := os.Mkdir(w.o.path(p), mode); errors.Is(err, os.ErrExist) {
+			// Someone else made it: not ours.
+			continue
+		} else if err != nil {
 			return err
 		}
 		w.m.put(Entry{Kind: KindDir, Path: p})
+		if _, err := os.Lstat(w.o.path(StateDir)); err == nil {
+			if err := w.save(); err != nil {
+				return err
+			}
+		}
 	}
-	return w.save()
+	return checkStateDir(w.o)
 }
 
-// dir makes p and any missing parent, recording each before making it.
+// dir makes p and any missing parent, recording each once it is made.
 func (w *writer) dir(p string) error {
 	if _, err := os.Lstat(w.o.path(p)); err == nil {
 		return nil
@@ -407,11 +445,13 @@ func (w *writer) dir(p string) error {
 	if err := w.dir(filepath.Dir(p)); err != nil {
 		return err
 	}
-	w.m.put(Entry{Kind: KindDir, Path: p})
-	if err := w.save(); err != nil {
+	if err := os.Mkdir(w.o.path(p), 0o755); errors.Is(err, os.ErrExist) {
+		return nil
+	} else if err != nil {
 		return err
 	}
-	return os.Mkdir(w.o.path(p), 0o755)
+	w.m.put(Entry{Kind: KindDir, Path: p})
+	return w.save()
 }
 
 // file writes b to p. p must be absent or a file join wrote before.
@@ -612,4 +652,39 @@ func k3sConfig(r joinproto.EnrolResponse) []byte {
 		"server: " + q("https://"+joinproto.APIAddress) + "\n" +
 		"token: " + q(r.K3sToken) + "\n" +
 		"node-name: " + q(r.NodeName) + "\n")
+}
+
+// errLocked is the answer when the state dir lock is held.
+var errLocked = errors.New("the scav agent or another join or leave is running")
+
+// acquire takes the lock the agent holds, so join and leave never run beside
+// it or each other.
+func acquire(o Options) (*statelock.Lock, error) {
+	l, err := statelock.Acquire(o.path(StateDir))
+	if errors.Is(err, statelock.ErrHeld) {
+		return nil, errLocked
+	}
+	return l, err
+}
+
+// checkStateDir refuses a state dir that is not a real directory owned by
+// root, or the current user in tests, and writable by no one else. A missing
+// one returns an error satisfying errors.Is(err, os.ErrNotExist).
+func checkStateDir(o Options) error {
+	info, err := os.Lstat(o.path(StateDir))
+	if err != nil {
+		return err
+	}
+	bad := fmt.Errorf("%s must be a directory owned by root that only root can write", StateDir)
+	if !info.IsDir() {
+		return bad
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || (st.Uid != 0 && int(st.Uid) != os.Geteuid()) {
+		return bad
+	}
+	if info.Mode().Perm()&0o022 != 0 {
+		return bad
+	}
+	return nil
 }

@@ -21,17 +21,37 @@ var ErrNotJoined = errors.New("this machine has not joined")
 
 // Leave tells the server this install is leaving, then removes what
 // install.json lists, newest first, and join.json and the key last. A file that
-// changed since join wrote it is left in place and returned. It refuses while
-// the agent runs. When the server cannot be told it warns and goes on: an admin
-// can retire the install from the portal.
+// changed since join wrote it is left in place and returned; join.json, the key
+// and the lock file are scav's own and go whatever they hold. It refuses while
+// the agent, or another join or leave, runs. When the server cannot be told it
+// warns and goes on: an admin can retire the install from the portal.
 func Leave(ctx context.Context, o Options) (kept []string, err error) {
 	o = o.withDefaults()
+	if err := checkStateDir(o); errors.Is(err, os.ErrNotExist) {
+		return nil, ErrNotJoined
+	} else if err != nil {
+		return nil, err
+	}
+	lock, err := acquire(o)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Release()
+	// A lock file this call made is removed again on every way out, unless
+	// install.json takes it over below.
+	dropLock := lock.Created
+	defer func() {
+		if dropLock {
+			os.Remove(lock.Path)
+		}
+	}()
+
 	m, err := LoadManifest(o.path(ManifestPath))
 	if errors.Is(err, os.ErrNotExist) {
-		if _, serr := os.Lstat(o.path(StatePath)); serr == nil {
-			return nil, fmt.Errorf("%s is there but %s is not, so scav cannot tell what join wrote", StatePath, ManifestPath)
+		if _, serr := os.Lstat(o.path(StatePath)); serr != nil {
+			return nil, ErrNotJoined
 		}
-		return nil, ErrNotJoined
+		return nil, recoverState(ctx, o)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%w, nothing removed", err)
@@ -42,8 +62,29 @@ func Leave(ctx context.Context, o Options) (kept []string, err error) {
 
 	tellServer(ctx, o)
 
+	if lock.Created {
+		m.put(Entry{Kind: KindFile, Path: LockPath, SHA256: sum(nil)})
+		dropLock = false
+	}
 	l := &leaver{o: o, m: m}
 	return l.run()
+}
+
+// recoverState handles join.json without install.json: it tells the server,
+// then removes join.json and the key, so join can run again. What else join
+// wrote is unknown, so it stays.
+func recoverState(ctx context.Context, o Options) error {
+	if agentRunning(o.path(o.OwnerSocket)) {
+		return errors.New("the scav agent is running, stop it first")
+	}
+	tellServer(ctx, o)
+	for _, p := range []string{StatePath, IdentityPath} {
+		if err := os.Remove(o.path(p)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	fmt.Fprintf(o.Stderr, "%s was missing, so only %s and %s were removed. Anything else join wrote is still there\n", ManifestPath, StatePath, IdentityPath)
+	return nil
 }
 
 // agentRunning reports whether something answers on the owner socket.
@@ -60,7 +101,7 @@ func agentRunning(path string) bool {
 func tellServer(ctx context.Context, o Options) {
 	st, err := Load(o.path(StatePath))
 	if errors.Is(err, os.ErrNotExist) {
-		fmt.Fprintln(o.Stderr, "the last join did not finish, so the server was not told. Retire any pending install of this machine from the portal")
+		fmt.Fprintln(o.Stderr, "the last join did not finish, and the server may or may not have seen it. Retire the pending install of this machine from the portal if one shows up")
 		return
 	}
 	if err != nil {
@@ -100,12 +141,12 @@ type leaver struct {
 // directories that held it. It stops at the first pass that failed, saving
 // what is left in install.json, so running leave again finishes the job.
 func (l *leaver) run() ([]string, error) {
-	last := map[string]bool{StatePath: true, IdentityPath: true}
+	last := map[string]bool{StatePath: true, IdentityPath: true, LockPath: true}
 	holdsManifest := func(p string) bool { return strings.HasPrefix(ManifestPath, p+"/") }
 
 	passes := []func(Entry) bool{
 		func(e Entry) bool { return e.Kind != KindDir && !last[e.Path] },
-		func(e Entry) bool { return e.Kind != KindDir && last[e.Path] },
+		func(e Entry) bool { return e.Kind != KindDir && last[e.Path] && e.Path != LockPath },
 		func(e Entry) bool { return e.Kind == KindDir && !holdsManifest(e.Path) },
 	}
 	for _, pass := range passes {
@@ -114,8 +155,11 @@ func (l *leaver) run() ([]string, error) {
 		}
 	}
 	var rest []Entry
+	var lockEntry *Entry
 	for _, e := range l.m.Entries {
-		if e.Kind == KindDir && holdsManifest(e.Path) {
+		if e.Path == LockPath {
+			lockEntry = &e
+		} else if e.Kind == KindDir && holdsManifest(e.Path) {
 			rest = append(rest, e)
 		} else {
 			// Every other entry was handled above.
@@ -124,6 +168,12 @@ func (l *leaver) run() ([]string, error) {
 	}
 	if err := os.Remove(l.o.path(ManifestPath)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return l.kept, err
+	}
+	// The lock is held through this; unlinking a locked file is fine.
+	if lockEntry != nil {
+		if err := os.Remove(l.o.path(LockPath)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return l.kept, fmt.Errorf("install.json is gone, but %s is left: %w", LockPath, err)
+		}
 	}
 	for i := len(rest) - 1; i >= 0; i-- {
 		if _, err := l.remove(rest[i]); err != nil {
@@ -169,6 +219,10 @@ func (l *leaver) remove(e Entry) (done bool, err error) {
 	}
 	switch e.Kind {
 	case KindFile:
+		if scavOwned[e.Path] {
+			// scav's own state: the agent may have rewritten it.
+			break
+		}
 		if !info.Mode().IsRegular() {
 			l.keep(e.Path)
 			return true, nil
@@ -209,3 +263,6 @@ func (l *leaver) remove(e Entry) (done bool, err error) {
 }
 
 func (l *leaver) keep(p string) { l.kept = append(l.kept, p) }
+
+// scavOwned are files only scav uses. leave removes them whatever they hold.
+var scavOwned = map[string]bool{StatePath: true, IdentityPath: true, LockPath: true}
