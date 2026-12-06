@@ -221,6 +221,8 @@ func (a *App) registerRoutes() {
 		a.sessionMiddleware.RequireAuth(a.ListMachinesHandler)).Methods("GET")
 	a.router.HandleFunc("/api/machines",
 		a.sessionMiddleware.RequireAuth(a.CreateMachineHandler)).Methods("POST")
+	a.router.HandleFunc("/api/teams",
+		a.sessionMiddleware.RequireAuth(a.TeamsHandler)).Methods("GET")
 	a.router.HandleFunc("/api/machines/{id}/approve",
 		a.sessionMiddleware.RequireAuth(a.ApproveMachineHandler)).Methods("POST")
 	a.router.HandleFunc("/api/machines/{id}/token",

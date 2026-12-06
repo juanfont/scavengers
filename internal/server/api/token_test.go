@@ -134,7 +134,7 @@ func TestMachineTokenEndpoint(t *testing.T) {
 func TestMachinesOwnerCase(t *testing.T) {
 	e := newTestEnv(t)
 	owner := e.signIn(t, "Owner@Example.com", false, false)
-	m, _, err := e.app.enrol.CreateMachine(t.Context(), "owner@EXAMPLE.com", "rtx4090-24g")
+	m, _, err := e.app.enrol.CreateMachine(t.Context(), "owner@EXAMPLE.com", "rtx4090-24g", "")
 	if err != nil {
 		t.Fatal(err)
 	}

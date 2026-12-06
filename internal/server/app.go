@@ -163,6 +163,8 @@ func (a *App) Run(ctx context.Context) (err error) {
 		Nodes:           &k3s.Nodes{Client: a.deps.Kube},
 		Tailnet:         tn,
 		Tokens:          tokens,
+		Classes:         a.config.Classes,
+		Teams:           a.config.TeamNames(),
 	})
 	binder := &k3s.Binder{Client: a.deps.Kube, Store: store, Tokens: tokens}
 	retirer := &enrol.Retirer{Store: store}

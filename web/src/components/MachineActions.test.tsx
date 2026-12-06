@@ -8,6 +8,7 @@ const machine: Machine = {
   id: 'aaaabbbb',
   owner_email: 'a@example.com',
   class: 'rtx4090-24g',
+  team: '',
   created_at: '',
   state: 'pending',
   node_name: 'scav-aaaabbbb-1',

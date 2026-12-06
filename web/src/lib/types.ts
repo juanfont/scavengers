@@ -159,6 +159,8 @@ export interface Machine {
   id: string
   owner_email: string
   class: string
+  // Empty when the machine has no team. It lends nothing then.
+  team: string
   created_at: string
   retired_at?: string
   state: "" | "pending" | "active" | "retired"

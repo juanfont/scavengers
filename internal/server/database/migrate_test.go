@@ -1,0 +1,36 @@
+package database
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// A database made before machines had a team opens with the current schema, and
+// its machines get the empty team.
+func TestMigrateMachineTeam(t *testing.T) {
+	old, err := os.ReadFile("testdata/schema_before_team.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := Open(path, string(old))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB().Exec(`INSERT INTO machines (id, owner_email, class, created_at)
+		VALUES ('m1', 'a@example.com', 'rtx4090-24g', CURRENT_TIMESTAMP)`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	db, err = New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var team string
+	if err := db.DB().Get(&team, "SELECT team FROM machines WHERE id = 'm1'"); err != nil || team != "" {
+		t.Fatalf("team = %q, %v", team, err)
+	}
+}

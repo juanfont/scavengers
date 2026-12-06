@@ -8,7 +8,13 @@ import (
 
 	"github.com/juanfont/scavengers/internal/server/database"
 	"github.com/juanfont/scavengers/internal/server/enrol"
+	"github.com/juanfont/scavengers/internal/server/types"
 )
+
+var testCfg = &types.Config{
+	Classes: []string{"rtx4090-24g"},
+	Teams:   []types.Team{{Name: "team-a"}, {Name: "team-b"}},
+}
 
 func testDB(t *testing.T) *database.Database {
 	t.Helper()
@@ -33,7 +39,7 @@ func auditCount(t *testing.T, db *database.Database, action, resource string) in
 // machine whatever case their identity provider uses.
 func TestAddMachineOwnerCase(t *testing.T) {
 	db := testDB(t)
-	m, _, err := addMachine(context.Background(), db, "Owner@Example.com", "rtx4090-24g")
+	m, _, err := addMachine(context.Background(), db, testCfg, "Owner@Example.com", "rtx4090-24g", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +51,7 @@ func TestAddMachineOwnerCase(t *testing.T) {
 func TestMachineToken(t *testing.T) {
 	db := testDB(t)
 	ctx := context.Background()
-	m, _, err := addMachine(ctx, db, "owner@example.com", "rtx4090-24g")
+	m, _, err := addMachine(ctx, db, testCfg, "owner@example.com", "rtx4090-24g", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +70,7 @@ func TestMachineToken(t *testing.T) {
 func TestMachineRetire(t *testing.T) {
 	db := testDB(t)
 	ctx := context.Background()
-	m, _, err := addMachine(ctx, db, "owner@example.com", "rtx4090-24g")
+	m, _, err := addMachine(ctx, db, testCfg, "owner@example.com", "rtx4090-24g", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,5 +103,45 @@ func TestMachineRetire(t *testing.T) {
 	}
 	if _, err := retireMachine(ctx, db, "nosuchid"); !errors.Is(err, enrol.ErrNotFound) {
 		t.Fatalf("retire of an unknown machine: %v", err)
+	}
+}
+
+func TestAddMachineTeam(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	m, _, err := addMachine(ctx, db, testCfg, "owner@example.com", "rtx4090-24g", "team-a")
+	if err != nil || m.Team != "team-a" {
+		t.Fatalf("addMachine = %+v, %v", m, err)
+	}
+	if _, _, err := addMachine(ctx, db, testCfg, "owner@example.com", "rtx4090-24g", "team-z"); !errors.Is(err, enrol.ErrBadRequest) {
+		t.Fatalf("unknown team: %v", err)
+	}
+	if _, _, err := addMachine(ctx, db, testCfg, "owner@example.com", "h100-80g", ""); !errors.Is(err, enrol.ErrBadRequest) {
+		t.Fatalf("unknown class: %v", err)
+	}
+}
+
+func TestSetTeamCommand(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	m, _, err := addMachine(ctx, db, testCfg, "owner@example.com", "rtx4090-24g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := setTeam(ctx, db, testCfg, m.ID, "team-b"); err != nil {
+		t.Fatal(err)
+	}
+	var team string
+	if err := db.DB().Get(&team, "SELECT team FROM machines WHERE id = ?", m.ID); err != nil || team != "team-b" {
+		t.Fatalf("team = %q, %v", team, err)
+	}
+	if n := auditCount(t, db, "machine.team", m.ID); n != 1 {
+		t.Fatalf("%d machine.team audit entries, want 1", n)
+	}
+	if err := setTeam(ctx, db, testCfg, m.ID, "team-z"); !errors.Is(err, enrol.ErrBadRequest) {
+		t.Fatalf("unknown team: %v", err)
+	}
+	if err := setTeam(ctx, db, testCfg, "nosuchid", "team-a"); !errors.Is(err, enrol.ErrNotFound) {
+		t.Fatalf("unknown machine: %v", err)
 	}
 }

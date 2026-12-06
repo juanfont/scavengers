@@ -10,6 +10,19 @@ advertise_url: "http://localhost:8080"
 #   tls_cert: "/etc/scav-server/tls/portal.pem"
 #   tls_key: "/etc/scav-server/tls/portal.key"
 
+# GPU classes a machine may be given. At least one. Each is a lowercase name
+# like rtx4090-24g.
+classes:
+  - rtx4090-24g
+  - a100-80g
+
+# Teams share quota. A team's name is its namespace, so it must not be one that
+# exists already, like default or kube-system. group is the identity provider
+# group whose members belong to the team. A machine with no team lends nothing.
+teams:
+  - name: team-a
+    group: team-a
+
 # Admin mode timeout (how long admin mode stays active)
 admin_mode_timeout: 30m
 

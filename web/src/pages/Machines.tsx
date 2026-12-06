@@ -35,6 +35,7 @@ export default function Machines() {
   const { setItems } = useBreadcrumb()
   const { isAdminMode } = useAdmin()
   const [machines, setMachines] = useState<Machine[] | null>(null)
+  const [teams, setTeams] = useState<string[]>([])
   const [error, setError] = useState<string | null>(null)
   // issued is a new join token for an existing machine, shown once.
   const [issued, setIssued] = useState<{ id: string; token: string } | null>(null)
@@ -55,6 +56,10 @@ export default function Machines() {
     }
   }, [api])
 
+  useEffect(() => {
+    api.getTeams().then(setTeams, () => setTeams([]))
+  }, [api])
+
   // Admin mode changes which machines the server lists.
   useEffect(() => {
     load()
@@ -65,7 +70,7 @@ export default function Machines() {
       <h1 className="text-2xl font-bold">Machines</h1>
 
       <div className="rounded-lg border bg-card p-6">
-        <AddMachine create={(c) => api.createMachine(c)} onAdded={load} />
+        <AddMachine create={(c, t) => api.createMachine(c, t)} teams={teams} onAdded={load} />
       </div>
 
       {issued && (
@@ -93,6 +98,7 @@ export default function Machines() {
               <TableRow>
                 <TableHead>Machine</TableHead>
                 <TableHead>Class</TableHead>
+                <TableHead>Team</TableHead>
                 {isAdminMode && <TableHead>Owner</TableHead>}
                 <TableHead>State</TableHead>
                 <TableHead>Node</TableHead>
@@ -102,7 +108,7 @@ export default function Machines() {
             <TableBody>
               {machines?.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={isAdminMode ? 6 : 5} className="text-muted-foreground">
+                  <TableCell colSpan={isAdminMode ? 7 : 6} className="text-muted-foreground">
                     No machines yet.
                   </TableCell>
                 </TableRow>
@@ -111,6 +117,7 @@ export default function Machines() {
                 <TableRow key={m.id}>
                   <TableCell className="font-mono">{m.id}</TableCell>
                   <TableCell>{m.class}</TableCell>
+                  <TableCell>{m.team || <span className="text-muted-foreground">none, lends nothing</span>}</TableCell>
                   {isAdminMode && <TableCell>{m.owner_email}</TableCell>}
                   <TableCell>
                     <StateBadge machine={m} />

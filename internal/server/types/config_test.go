@@ -10,6 +10,7 @@ import (
 )
 
 const baseConfig = `
+classes: [rtx4090-24g]
 listen_addr: "127.0.0.1:8080"
 advertise_url: "http://localhost:8080"
 database:
@@ -143,6 +144,71 @@ portal:
 			_, err := loadConfig(t, baseConfig+yml)
 			if err == nil || !strings.Contains(err.Error(), "portal.tls_cert and portal.tls_key go together") {
 				t.Fatalf("err = %v", err)
+			}
+		})
+	}
+}
+
+func TestConfigTeams(t *testing.T) {
+	cfg, err := loadConfig(t, baseConfig+`
+  tls_cert: c
+  tls_key: k
+teams:
+  - name: team-a
+    group: a-people
+  - name: team-b
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Team{{Name: "team-a", Group: "a-people"}, {Name: "team-b"}}
+	if len(cfg.Teams) != 2 || cfg.Teams[0] != want[0] || cfg.Teams[1] != want[1] {
+		t.Fatalf("teams = %+v, want %+v", cfg.Teams, want)
+	}
+	for name, tc := range map[string]struct{ teams, want string }{
+		"uppercase": {"[{name: Team}]", `teams: "Team"`},
+		"space":     {"[{name: a b}]", `teams: "a b"`},
+		"empty":     {`[{name: ""}]`, `teams: ""`},
+		"dash":      {"[{name: -a}]", `teams: "-a"`},
+		"too long":  {"[{name: " + strings.Repeat("a", 64) + "}]", "teams: "},
+		"duplicate": {"[{name: a}, {name: a}]", `teams: "a" is listed twice`},
+		"default":   {"[{name: default}]", `teams: "default" is a reserved namespace`},
+		"system":    {"[{name: kube-system}]", `teams: "kube-system" is a reserved namespace`},
+		"public":    {"[{name: kube-public}]", `teams: "kube-public" is a reserved namespace`},
+		"lease":     {"[{name: kube-node-lease}]", `teams: "kube-node-lease" is a reserved namespace`},
+		"kueue":     {"[{name: kueue-system}]", `teams: "kueue-system" is a reserved namespace`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := loadConfig(t, baseConfig+"  tls_cert: c\n  tls_key: k\nteams: "+tc.teams+"\n")
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestConfigClasses(t *testing.T) {
+	tls := "  tls_cert: c\n  tls_key: k\n"
+	with := func(classes string) string {
+		return strings.Replace(baseConfig, "classes: [rtx4090-24g]\n", classes, 1) + tls
+	}
+	cfg, err := loadConfig(t, with("classes: [rtx4090-24g, a100-80g]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Classes) != 2 || cfg.Classes[0] != "rtx4090-24g" {
+		t.Fatalf("classes = %v", cfg.Classes)
+	}
+	for name, tc := range map[string]struct{ yml, want string }{
+		"none":      {"", "classes: at least one"},
+		"empty":     {"classes: []\n", "classes: at least one"},
+		"uppercase": {"classes: [RTX]\n", `classes: "RTX"`},
+		"duplicate": {"classes: [a, a]\n", `classes: "a" is listed twice`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := loadConfig(t, with(tc.yml))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
 			}
 		})
 	}

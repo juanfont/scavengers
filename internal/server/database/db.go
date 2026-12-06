@@ -15,10 +15,16 @@ import (
 //go:embed sql/schema.sql
 var dbSchema string
 
-// schemaUpdates take each deployed schema to the next, oldest first. Empty while a
-// schema change still means recreating the database; README.md says when and how to
-// add a rule.
-var schemaUpdates = []squibble.UpdateRule{}
+// schemaUpdates take each deployed schema to the next, oldest first. README.md says
+// how to add a rule.
+var schemaUpdates = []squibble.UpdateRule{
+	{
+		// Machines get a team. Existing ones have none.
+		Source: "78a826111d7057fab9b0f061bdc140ef7d0554a1ec807f2863166c331069cd82",
+		Target: "9bba9822b79623ba62ef0e45e1f8e2829079b1a0c6935b6407c2426b854f2f36",
+		Apply:  squibble.Exec(`ALTER TABLE machines ADD COLUMN team TEXT NOT NULL DEFAULT ''`),
+	},
+}
 
 func New(path string) (*Database, error) {
 	return Open(path, dbSchema, schemaUpdates...)

@@ -81,6 +81,7 @@ func writeConfig(t *testing.T) string {
 	yml := fmt.Sprintf(`
 listen_addr: "127.0.0.1:%d"
 advertise_url: "http://localhost:8080"
+classes: [rtx4090-24g]
 database:
   path: %q
 session:

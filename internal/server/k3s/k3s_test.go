@@ -235,6 +235,7 @@ func (h *harness) open(t *testing.T) {
 		Nodes:           &Nodes{Client: h.client},
 		Tailnet:         h.tailnet,
 		Tokens:          h.tokens,
+		Classes:         []string{"rtx4090-24g"},
 	})
 }
 
@@ -242,7 +243,7 @@ func (h *harness) open(t *testing.T) {
 func (h *harness) enrolled(t *testing.T) *joinproto.EnrolResponse {
 	t.Helper()
 	ctx := context.Background()
-	_, token, err := h.store.CreateMachine(ctx, "owner@example.com", "rtx4090-24g")
+	_, token, err := h.store.CreateMachine(ctx, "owner@example.com", "rtx4090-24g", "")
 	if err != nil {
 		t.Fatal(err)
 	}

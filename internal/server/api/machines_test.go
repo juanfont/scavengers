@@ -63,12 +63,15 @@ func newTestEnvWith(t *testing.T, change func(*types.Config)) *testEnv {
 			CookieName:        "scav_test",
 			CookieExpiry:      time.Hour,
 		},
-		OIDC: types.OIDCConfig{Issuer: fakeIssuer(t), ClientID: "id", ClientSecret: "secret"},
+		OIDC:    types.OIDCConfig{Issuer: fakeIssuer(t), ClientID: "id", ClientSecret: "secret"},
+		Classes: []string{"rtx4090-24g", "a100-80g"},
+		Teams:   []types.Team{{Name: "team-a"}, {Name: "team-b"}},
 	}
 	if change != nil {
 		change(cfg)
 	}
-	store := enrol.New(db.DB(), enrol.Config{Keys: stubKeys{}, Bootstrap: stubBoot{}, ServerTailnetIP: "100.64.0.1", ControlURL: "https://hs.example.com"})
+	store := enrol.New(db.DB(), enrol.Config{Keys: stubKeys{}, Bootstrap: stubBoot{}, ServerTailnetIP: "100.64.0.1", ControlURL: "https://hs.example.com",
+		Classes: cfg.Classes, Teams: cfg.TeamNames()})
 	router := mux.NewRouter()
 	app, err := NewApp(context.Background(), cfg, db, nil, store, router)
 	if err != nil {
@@ -450,10 +453,43 @@ func TestMachinesEndpoint(t *testing.T) {
 	if rec := e.do(t, http.MethodPost, "/api/machines", map[string]string{"class": "x"}, nil, ""); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("signed out POST = %d", rec.Code)
 	}
-	for _, class := range []string{"", "RTX 4090"} {
+	for _, class := range []string{"", "RTX 4090", "h100-80g"} {
 		if rec := e.do(t, http.MethodPost, "/api/machines", map[string]string{"class": class}, alice, ""); rec.Code != http.StatusBadRequest {
 			t.Fatalf("class %q = %d", class, rec.Code)
 		}
+	}
+}
+
+func TestCreateMachineTeam(t *testing.T) {
+	e := newTestEnv(t)
+	alice := e.signIn(t, "alice@example.com", false, false)
+	admin := e.signIn(t, "admin@example.com", true, false)
+	post := func(c *http.Cookie, team string) *httptest.ResponseRecorder {
+		return e.do(t, http.MethodPost, "/api/machines", map[string]string{"class": "rtx4090-24g", "team": team}, c, "")
+	}
+	for name, c := range map[string]*http.Cookie{"owner": alice, "admin": admin} {
+		rec := post(c, "team-a")
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("%s picks team-a = %d %q", name, rec.Code, rec.Body.String())
+		}
+		var got created
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || got.Machine.Team != "team-a" {
+			t.Fatalf("%s created %+v, %v", name, got, err)
+		}
+	}
+	if rec := post(alice, ""); rec.Code != http.StatusCreated {
+		t.Fatalf("no team = %d", rec.Code)
+	}
+	if rec := post(alice, "team-z"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown team = %d", rec.Code)
+	}
+
+	rec := e.do(t, http.MethodGet, "/api/teams", nil, alice, "")
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `["team-a","team-b"]` {
+		t.Fatalf("GET /api/teams = %d %q", rec.Code, rec.Body.String())
+	}
+	if rec := e.do(t, http.MethodGet, "/api/teams", nil, nil, ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("signed out GET /api/teams = %d", rec.Code)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -76,6 +77,23 @@ type K3sConfig struct {
 	APIUpstream string `mapstructure:"api_upstream"`
 }
 
+// Team is a group of people who share Kueue quota. Its name is also the
+// Kubernetes namespace, the ClusterQueue and the label value of its machines.
+type Team struct {
+	Name string `mapstructure:"name"`
+	// Group is the identity provider group whose members belong to the team.
+	Group string `mapstructure:"group"`
+}
+
+// nameRE is what a team or a GPU class may be called.
+var nameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+
+// reservedTeams are namespaces a team must never take over.
+var reservedTeams = map[string]bool{
+	"default": true, "kube-system": true, "kube-public": true,
+	"kube-node-lease": true, "kueue-system": true,
+}
+
 // insecureTLSKnob is Headscale's debug knob that tests use to run without a
 // certificate.
 const insecureTLSKnob = "HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR"
@@ -96,6 +114,20 @@ type Config struct {
 	Portal   PortalConfig   `mapstructure:"portal"`
 	Tailnet  TailnetConfig  `mapstructure:"tailnet"`
 	K3s      K3sConfig      `mapstructure:"k3s"`
+
+	// Teams and Classes are what a machine may be given. A class is a GPU class
+	// like rtx4090-24g.
+	Teams   []Team   `mapstructure:"teams"`
+	Classes []string `mapstructure:"classes"`
+}
+
+// TeamNames returns the configured team names.
+func (c *Config) TeamNames() []string {
+	names := make([]string, 0, len(c.Teams))
+	for _, t := range c.Teams {
+		names = append(names, t.Name)
+	}
+	return names
 }
 
 func ReadViperConfig(path string, isFile bool) error {
@@ -138,11 +170,17 @@ func GetConfig() (*Config, error) {
 	if err := validateConfig(); err != nil {
 		return nil, err
 	}
+	var teams []Team
+	if err := viper.UnmarshalKey("teams", &teams); err != nil {
+		return nil, fmt.Errorf("teams: %w", err)
+	}
 
 	logConfig := getLogConfig()
 	zerolog.SetGlobalLevel(logConfig.Level)
 
 	return &Config{
+		Teams:            teams,
+		Classes:          viper.GetStringSlice("classes"),
 		ListenAddr:       viper.GetString("listen_addr"),
 		AdvertiseURL:     viper.GetString("advertise_url"),
 		AdminModeTimeout: viper.GetDuration("admin_mode_timeout"),
@@ -246,6 +284,7 @@ func validateConfig() error {
 	}
 
 	errorText += validateTailnet()
+	errorText += validateTeamsAndClasses()
 
 	if errorText != "" {
 		return errors.New(strings.TrimSuffix(errorText, "\n"))
@@ -289,4 +328,40 @@ func samePort(a, b string) bool {
 	_, pa, errA := net.SplitHostPort(a)
 	_, pb, errB := net.SplitHostPort(b)
 	return errA == nil && errB == nil && pa == pb && pa != "0"
+}
+
+func validateTeamsAndClasses() string {
+	var errorText string
+	var teams []Team
+	if err := viper.UnmarshalKey("teams", &teams); err != nil {
+		return fmt.Sprintf("teams: %v\n", err)
+	}
+	seen := map[string]bool{}
+	for _, t := range teams {
+		switch {
+		case !nameRE.MatchString(t.Name):
+			errorText += fmt.Sprintf("teams: %q must be lowercase letters, digits and dashes, starting with a letter or digit, at most 63 characters\n", t.Name)
+		case reservedTeams[t.Name]:
+			errorText += fmt.Sprintf("teams: %q is a reserved namespace\n", t.Name)
+		case seen[t.Name]:
+			errorText += fmt.Sprintf("teams: %q is listed twice\n", t.Name)
+		}
+		seen[t.Name] = true
+	}
+
+	classes := viper.GetStringSlice("classes")
+	if len(classes) == 0 {
+		errorText += "classes: at least one GPU class is required, like rtx4090-24g\n"
+	}
+	seen = map[string]bool{}
+	for _, c := range classes {
+		switch {
+		case !nameRE.MatchString(c):
+			errorText += fmt.Sprintf("classes: %q must be lowercase letters, digits and dashes, starting with a letter or digit, at most 63 characters\n", c)
+		case seen[c]:
+			errorText += fmt.Sprintf("classes: %q is listed twice\n", c)
+		}
+		seen[c] = true
+	}
+	return errorText
 }

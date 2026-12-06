@@ -28,6 +28,8 @@ const (
 
 type createMachineRequest struct {
 	Class string `json:"class"`
+	// Team is optional. A machine with none lends nothing.
+	Team string `json:"team"`
 }
 
 type createMachineResponse struct {
@@ -91,6 +93,17 @@ func (a *App) ListMachinesHandler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ms)
 }
 
+// userInTeam reports whether user may put a machine in team. It says yes to
+// everyone until the admission plan brings OIDC groups and each team's group
+// from config, so for now any signed in user may pick any configured team.
+func userInTeam(user *types.User, team string) bool { return true }
+
+// TeamsHandler serves GET /api/teams: the configured team names, for the form
+// that adds a machine.
+func (a *App) TeamsHandler(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, a.config.TeamNames())
+}
+
 // CreateMachineHandler serves POST /api/machines. The signed in user owns the new
 // machine. The response carries its first join token, shown only this once.
 func (a *App) CreateMachineHandler(w http.ResponseWriter, r *http.Request) {
@@ -100,7 +113,11 @@ func (a *App) CreateMachineHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	m, token, err := a.enrol.CreateMachine(r.Context(), user.Email, req.Class)
+	if req.Team != "" && !user.IsAdmin && !userInTeam(user, req.Team) {
+		http.Error(w, "you are not in that team", http.StatusForbidden)
+		return
+	}
+	m, token, err := a.enrol.CreateMachine(r.Context(), user.Email, req.Class, req.Team)
 	if errors.Is(err, enrol.ErrBadRequest) {
 		http.Error(w, badRequestText(err), http.StatusBadRequest)
 		return
@@ -112,7 +129,7 @@ func (a *App) CreateMachineHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	entry := auth.NewAuditLogWithContext(r.Context(), "machine.create", "machine", m.ID).
-		WithChanges(map[string]interface{}{"class": m.Class, "owner_email": m.OwnerEmail}).
+		WithChanges(map[string]interface{}{"class": m.Class, "team": m.Team, "owner_email": m.OwnerEmail}).
 		WithIPAddress(clientip.FromRequest(r)).
 		WithUserAgent(r.UserAgent())
 	if err := a.db.CreateAuditLog(r.Context(), entry); err != nil {

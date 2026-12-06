@@ -94,7 +94,8 @@ CREATE TABLE IF NOT EXISTS machines (
     owner_email TEXT NOT NULL,
     class TEXT NOT NULL,
     created_at DATETIME NOT NULL,
-    retired_at DATETIME
+    retired_at DATETIME,
+    team TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_machines_owner ON machines(owner_email);

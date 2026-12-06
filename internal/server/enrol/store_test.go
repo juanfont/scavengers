@@ -96,6 +96,8 @@ func newHarness(t *testing.T) *harness {
 		Tokens:          tokenDeleter{h.tokens},
 		ServerTailnetIP: "100.64.0.1",
 		ControlURL:      "https://hs.example.com",
+		Classes:         []string{"rtx4090-24g", "a100-80g"},
+		Teams:           []string{"team-a", "team-b"},
 		Now:             func() time.Time { return h.now },
 	})
 	return h
@@ -112,7 +114,7 @@ func newKey(t *testing.T) ed25519.PublicKey {
 
 func (h *harness) machine(t *testing.T) (Machine, string) {
 	t.Helper()
-	m, token, err := h.store.CreateMachine(context.Background(), "owner@example.com", "rtx4090-24g")
+	m, token, err := h.store.CreateMachine(context.Background(), "owner@example.com", "rtx4090-24g", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -580,15 +582,15 @@ func TestEnrolHostname(t *testing.T) {
 func TestMachines(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
-	a, _, err := h.store.CreateMachine(ctx, "a@example.com", "rtx4090-24g")
+	a, _, err := h.store.CreateMachine(ctx, "a@example.com", "rtx4090-24g", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := h.store.CreateMachine(ctx, "b@example.com", "a100-80g"); err != nil {
+	if _, _, err := h.store.CreateMachine(ctx, "b@example.com", "a100-80g", ""); err != nil {
 		t.Fatal(err)
 	}
 	for _, bad := range []string{"", "RTX4090", "rtx 4090", "-x", strings.Repeat("a", 64)} {
-		if _, _, err := h.store.CreateMachine(ctx, "a@example.com", bad); !errors.Is(err, ErrBadRequest) {
+		if _, _, err := h.store.CreateMachine(ctx, "a@example.com", bad, ""); !errors.Is(err, ErrBadRequest) {
 			t.Fatalf("class %q: %v, want ErrBadRequest", bad, err)
 		}
 	}
@@ -744,7 +746,7 @@ func TestControlURLInEnrol(t *testing.T) {
 func TestOwnerEmailCase(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
-	m, _, err := h.store.CreateMachine(ctx, " Alice@Example.COM ", "rtx4090-24g")
+	m, _, err := h.store.CreateMachine(ctx, " Alice@Example.COM ", "rtx4090-24g", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -767,7 +769,54 @@ func TestOwnerEmailCase(t *testing.T) {
 	if _, err := h.store.Machine(ctx, "nosuchid"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Machine of an unknown id: %v, want ErrNotFound", err)
 	}
-	if _, _, err := h.store.CreateMachine(ctx, "  ", "rtx4090-24g"); !errors.Is(err, ErrBadRequest) {
+	if _, _, err := h.store.CreateMachine(ctx, "  ", "rtx4090-24g", ""); !errors.Is(err, ErrBadRequest) {
 		t.Fatalf("blank owner: %v, want ErrBadRequest", err)
+	}
+}
+
+func TestCreateMachineTeamAndClass(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	m, _, err := h.store.CreateMachine(ctx, "a@example.com", "rtx4090-24g", "team-a")
+	if err != nil || m.Team != "team-a" {
+		t.Fatalf("CreateMachine = %+v, %v", m, err)
+	}
+	got, err := h.store.Machine(ctx, m.ID)
+	if err != nil || got.Team != "team-a" {
+		t.Fatalf("Machine = %+v, %v", got, err)
+	}
+	m, _, err = h.store.CreateMachine(ctx, "a@example.com", "rtx4090-24g", "")
+	if err != nil || m.Team != "" {
+		t.Fatalf("no team: %+v, %v", m, err)
+	}
+	if _, _, err := h.store.CreateMachine(ctx, "a@example.com", "rtx4090-24g", "team-z"); !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("unknown team: %v, want ErrBadRequest", err)
+	}
+	if _, _, err := h.store.CreateMachine(ctx, "a@example.com", "h100-80g", "team-a"); !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("unknown class: %v, want ErrBadRequest", err)
+	}
+}
+
+func TestSetTeam(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	m, _ := h.machine(t)
+	if err := h.store.SetTeam(ctx, m.ID, "team-b"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := h.store.Machine(ctx, m.ID); got.Team != "team-b" {
+		t.Fatalf("team %q, want team-b", got.Team)
+	}
+	if err := h.store.SetTeam(ctx, m.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := h.store.Machine(ctx, m.ID); got.Team != "" {
+		t.Fatalf("team %q, want empty", got.Team)
+	}
+	if err := h.store.SetTeam(ctx, m.ID, "team-z"); !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("unknown team: %v", err)
+	}
+	if err := h.store.SetTeam(ctx, "nosuchid", "team-a"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown machine: %v", err)
 	}
 }

@@ -173,11 +173,16 @@ export class ApiClient {
     return this.request<Machine[]>("/machines")
   }
 
-  async createMachine(machineClass: string): Promise<CreateMachineResponse> {
+  async createMachine(machineClass: string, team: string): Promise<CreateMachineResponse> {
     return this.request<CreateMachineResponse>("/machines", {
       method: "POST",
-      body: JSON.stringify({ class: machineClass }),
+      body: JSON.stringify({ class: machineClass, team }),
     })
+  }
+
+  // getTeams returns the configured team names.
+  async getTeams(): Promise<string[]> {
+    return this.request<string[]>("/teams")
   }
 
   async approveMachine(id: string): Promise<unknown> {

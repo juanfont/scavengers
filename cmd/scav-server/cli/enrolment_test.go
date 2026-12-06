@@ -17,7 +17,7 @@ func TestApprove(t *testing.T) {
 	}
 	defer db.Close()
 	ctx := context.Background()
-	m, _, err := enrol.New(db.DB(), enrol.Config{}).CreateMachine(ctx, "owner@example.com", "rtx4090-24g")
+	m, _, err := enrol.New(db.DB(), enrol.Config{Classes: []string{"rtx4090-24g"}}).CreateMachine(ctx, "owner@example.com", "rtx4090-24g", "")
 	if err != nil {
 		t.Fatal(err)
 	}

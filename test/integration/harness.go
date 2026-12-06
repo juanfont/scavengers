@@ -1018,6 +1018,9 @@ func (t *Topology) startServer() error {
 			issuer, issuer+"/auth", issuer+"/token", issuer+"/keys"),
 		"etc/config.yml": fmt.Sprintf(`listen_addr: "0.0.0.0:%[1]d"
 advertise_url: "https://%[2]s:%[1]d"
+classes: [rtx4090-24g]
+teams:
+  - name: team-a
 database:
   path: /var/lib/scav-server/scav.db
 session:

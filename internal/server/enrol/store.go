@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -47,7 +48,6 @@ var (
 )
 
 var (
-	classRE    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 	hostnameRE = regexp.MustCompile(`^[A-Za-z0-9.-]*$`)
 	b32        = base32.StdEncoding.WithPadding(base32.NoPadding)
 )
@@ -78,6 +78,9 @@ type Config struct {
 	Nodes   NodeDeleter
 	Tailnet TailnetExpirer
 	Tokens  TokenDeleter
+	// Classes and Teams are what config allows. A machine's team may also be empty.
+	Classes []string
+	Teams   []string
 	// Now is the clock, time.Now when nil.
 	Now func() time.Time
 }
@@ -92,11 +95,13 @@ type Store struct {
 
 // Machine is a machine an owner registered.
 type Machine struct {
-	ID         string     `db:"id" json:"id"`
-	OwnerEmail string     `db:"owner_email" json:"owner_email"`
-	Class      string     `db:"class" json:"class"`
-	CreatedAt  time.Time  `db:"created_at" json:"created_at"`
-	RetiredAt  *time.Time `db:"retired_at" json:"retired_at,omitempty"`
+	ID         string `db:"id" json:"id"`
+	OwnerEmail string `db:"owner_email" json:"owner_email"`
+	Class      string `db:"class" json:"class"`
+	// Team is empty for a machine with none, which lends nothing to anyone.
+	Team      string     `db:"team" json:"team"`
+	CreatedAt time.Time  `db:"created_at" json:"created_at"`
+	RetiredAt *time.Time `db:"retired_at" json:"retired_at,omitempty"`
 	// State and NodeName are those of the machine's newest install, empty when
 	// it has none. Only Machines and MachinesOf fill them.
 	State    string `db:"state" json:"state"`
@@ -137,15 +142,18 @@ func newMachineID() (string, error) {
 
 // CreateMachine registers a machine for owner and returns it with its first join
 // token. The token is returned only here; the store keeps its hash.
-func (s *Store) CreateMachine(ctx context.Context, owner, class string) (Machine, string, error) {
+func (s *Store) CreateMachine(ctx context.Context, owner, class, team string) (Machine, string, error) {
 	owner = NormalEmail(owner)
 	if owner == "" {
 		return Machine{}, "", fmt.Errorf("%w: owner required", ErrBadRequest)
 	}
-	if !classRE.MatchString(class) {
-		return Machine{}, "", fmt.Errorf("%w: class must be a lowercase GPU class like rtx4090-24g", ErrBadRequest)
+	if !slices.Contains(s.cfg.Classes, class) {
+		return Machine{}, "", fmt.Errorf("%w: class %q is not configured", ErrBadRequest, class)
 	}
-	m := Machine{OwnerEmail: owner, Class: class, CreatedAt: s.now()}
+	if err := s.checkTeam(team); err != nil {
+		return Machine{}, "", err
+	}
+	m := Machine{OwnerEmail: owner, Class: class, Team: team, CreatedAt: s.now()}
 	var token string
 	err := s.withTx(ctx, func(tx *sqlx.Tx) error {
 		for range 5 {
@@ -154,8 +162,8 @@ func (s *Store) CreateMachine(ctx context.Context, owner, class string) (Machine
 				return err
 			}
 			res, err := tx.ExecContext(ctx,
-				"INSERT INTO machines (id, owner_email, class, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
-				id, m.OwnerEmail, m.Class, m.CreatedAt)
+				"INSERT INTO machines (id, owner_email, class, team, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+				id, m.OwnerEmail, m.Class, m.Team, m.CreatedAt)
 			if err != nil {
 				return err
 			}
@@ -177,6 +185,33 @@ func (s *Store) CreateMachine(ctx context.Context, owner, class string) (Machine
 		return Machine{}, "", err
 	}
 	return m, token, nil
+}
+
+// checkTeam accepts an empty team and any configured one.
+func (s *Store) checkTeam(team string) error {
+	if team != "" && !slices.Contains(s.cfg.Teams, team) {
+		return fmt.Errorf("%w: team %q is not configured", ErrBadRequest, team)
+	}
+	return nil
+}
+
+// SetTeam gives a machine that is not retired a team, or none when team is empty.
+// ErrNotFound means no such machine, or a retired one.
+func (s *Store) SetTeam(ctx context.Context, machineID, team string) error {
+	if err := s.checkTeam(team); err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx,
+		"UPDATE machines SET team = ? WHERE id = ? AND retired_at IS NULL", team, machineID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // NormalEmail is how an owner's email is stored: trimmed and lower case. Sign in
@@ -231,7 +266,7 @@ func (s *Store) insertToken(ctx context.Context, tx *sqlx.Tx, machineID string) 
 // machineSelect reads machines with the state and node name of each one's newest
 // incarnation.
 const machineSelect = `
-	SELECT m.id, m.owner_email, m.class, m.created_at, m.retired_at,
+	SELECT m.id, m.owner_email, m.class, m.team, m.created_at, m.retired_at,
 		COALESCE(i.state, '') AS state, COALESCE(i.node_name, '') AS node_name
 	FROM machines m LEFT JOIN incarnations i ON i.machine_id = m.id
 		AND i.seq = (SELECT MAX(seq) FROM incarnations WHERE machine_id = m.id)`
