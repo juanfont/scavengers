@@ -11,12 +11,16 @@ import (
 
 // OIDCConfig holds OIDC provider configuration.
 type OIDCConfig struct {
-	Issuer       string            `mapstructure:"issuer"`
-	ClientID     string            `mapstructure:"client_id"`
-	ClientSecret string            `mapstructure:"client_secret"`
-	Scopes       []string          `mapstructure:"scopes"`
-	ExtraParams  map[string]string `mapstructure:"extra_params"`
-	Expiry       time.Duration     `mapstructure:"expiry"`
+	Issuer       string `mapstructure:"issuer"`
+	ClientID     string `mapstructure:"client_id"`
+	ClientSecret string `mapstructure:"client_secret"`
+	// CLIClientID is the public client scav login uses.
+	CLIClientID string `mapstructure:"cli_client_id"`
+	// GroupsClaim is the ID token claim that lists a user's groups.
+	GroupsClaim string            `mapstructure:"groups_claim"`
+	Scopes      []string          `mapstructure:"scopes"`
+	ExtraParams map[string]string `mapstructure:"extra_params"`
+	Expiry      time.Duration     `mapstructure:"expiry"`
 }
 
 // OIDCClaims represents claims from an OIDC ID token.

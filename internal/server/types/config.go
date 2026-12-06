@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -13,6 +14,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/viper"
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 const (
@@ -75,6 +77,22 @@ type K3sConfig struct {
 	Kubeconfig string `mapstructure:"kubeconfig"`
 	// APIUpstream is where the server's tailnet node forwards port 6443.
 	APIUpstream string `mapstructure:"api_upstream"`
+	// AuthzListen is the loopback address of the authorization webhook.
+	AuthzListen string `mapstructure:"authz_listen"`
+	// RuntimeHandler is the containerd handler of the scav RuntimeClass.
+	RuntimeHandler string `mapstructure:"runtime_handler"`
+}
+
+// Slot is the CPU and memory that go with one GPU of a class.
+type Slot struct {
+	CPU    resource.Quantity
+	Memory resource.Quantity
+}
+
+// TenantConfig is what tenant pods may reach.
+type TenantConfig struct {
+	// EgressCIDRs are the ranges a tenant pod may reach besides the internet.
+	EgressCIDRs []netip.Prefix
 }
 
 // Team is a group of people who share Kueue quota. Its name is also the
@@ -119,6 +137,26 @@ type Config struct {
 	// like rtx4090-24g.
 	Teams   []Team   `mapstructure:"teams"`
 	Classes []string `mapstructure:"classes"`
+	// Slots is the CPU and memory of one GPU, by class.
+	Slots  map[string]Slot
+	Tenant TenantConfig
+}
+
+// SmallestSlot returns the smallest CPU and the smallest memory of any slot,
+// taken separately.
+func (c *Config) SmallestSlot() Slot {
+	var out Slot
+	first := true
+	for _, s := range c.Slots {
+		if first || s.CPU.Cmp(out.CPU) < 0 {
+			out.CPU = s.CPU.DeepCopy()
+		}
+		if first || s.Memory.Cmp(out.Memory) < 0 {
+			out.Memory = s.Memory.DeepCopy()
+		}
+		first = false
+	}
+	return out
 }
 
 // TeamNames returns the configured team names.
@@ -158,6 +196,9 @@ func ReadViperConfig(path string, isFile bool) error {
 	viper.SetDefault("k3s.binary", "k3s")
 	viper.SetDefault("k3s.kubeconfig", "/etc/rancher/k3s/k3s.yaml")
 	viper.SetDefault("k3s.api_upstream", "127.0.0.1:6443")
+	viper.SetDefault("k3s.authz_listen", "127.0.0.1:7445")
+	viper.SetDefault("k3s.runtime_handler", "nvidia")
+	viper.SetDefault("oidc.groups_claim", "groups")
 
 	if err := viper.ReadInConfig(); err != nil {
 		return err
@@ -175,12 +216,24 @@ func GetConfig() (*Config, error) {
 		return nil, fmt.Errorf("teams: %w", err)
 	}
 
+	slots := parseSlots(viper.GetStringSlice("classes"))
+	var egress []netip.Prefix
+	for _, raw := range viper.GetStringSlice("tenant.egress_cidrs") {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return nil, fmt.Errorf("tenant.egress_cidrs: %q is not a CIDR", raw)
+		}
+		egress = append(egress, p)
+	}
+
 	logConfig := getLogConfig()
 	zerolog.SetGlobalLevel(logConfig.Level)
 
 	return &Config{
 		Teams:            teams,
 		Classes:          viper.GetStringSlice("classes"),
+		Slots:            slots,
+		Tenant:           TenantConfig{EgressCIDRs: egress},
 		ListenAddr:       viper.GetString("listen_addr"),
 		AdvertiseURL:     viper.GetString("advertise_url"),
 		AdminModeTimeout: viper.GetDuration("admin_mode_timeout"),
@@ -208,6 +261,8 @@ func GetConfig() (*Config, error) {
 			ClientSecret: viper.GetString("oidc.client_secret"),
 			Issuer:       viper.GetString("oidc.issuer"),
 			Scopes:       viper.GetStringSlice("oidc.scopes"),
+			CLIClientID:  viper.GetString("oidc.cli_client_id"),
+			GroupsClaim:  viper.GetString("oidc.groups_claim"),
 		},
 		Portal: PortalConfig{
 			TLSCert: viper.GetString("portal.tls_cert"),
@@ -223,9 +278,11 @@ func GetConfig() (*Config, error) {
 			NodePort:   viper.GetUint16("tailnet.node_port"),
 		},
 		K3s: K3sConfig{
-			Binary:      viper.GetString("k3s.binary"),
-			Kubeconfig:  viper.GetString("k3s.kubeconfig"),
-			APIUpstream: viper.GetString("k3s.api_upstream"),
+			Binary:         viper.GetString("k3s.binary"),
+			Kubeconfig:     viper.GetString("k3s.kubeconfig"),
+			APIUpstream:    viper.GetString("k3s.api_upstream"),
+			AuthzListen:    viper.GetString("k3s.authz_listen"),
+			RuntimeHandler: viper.GetString("k3s.runtime_handler"),
 		},
 	}, nil
 }
@@ -272,6 +329,12 @@ func validateConfig() error {
 	}
 	if viper.GetString("oidc.issuer") == "" {
 		errorText += "oidc.issuer is required\n"
+	}
+	if viper.GetString("oidc.cli_client_id") == "" {
+		errorText += "oidc.cli_client_id is required\n"
+	}
+	if viper.GetString("oidc.groups_claim") == "" {
+		errorText += "oidc.groups_claim must not be empty\n"
 	}
 	for _, cidr := range viper.GetStringSlice("trusted_proxies") {
 		if _, _, err := net.ParseCIDR(cidr); err != nil {
@@ -320,7 +383,28 @@ func validateTailnet() string {
 	if viper.GetString("k3s.api_upstream") == "" {
 		errorText += "k3s.api_upstream is required\n"
 	}
+	if viper.GetString("k3s.runtime_handler") == "" {
+		errorText += "k3s.runtime_handler must not be empty\n"
+	}
+	if !loopbackAddr(viper.GetString("k3s.authz_listen")) {
+		errorText += "k3s.authz_listen must be a loopback address with a port, like 127.0.0.1:7445\n"
+	}
+	for _, raw := range viper.GetStringSlice("tenant.egress_cidrs") {
+		if _, err := netip.ParsePrefix(raw); err != nil {
+			errorText += fmt.Sprintf("tenant.egress_cidrs: %q is not a CIDR\n", raw)
+		}
+	}
 	return errorText
+}
+
+// loopbackAddr reports whether addr is host:port with a loopback IP.
+func loopbackAddr(addr string) bool {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || port == "" {
+		return false
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
 }
 
 // samePort reports whether two listen addresses use the same port.
@@ -362,6 +446,51 @@ func validateTeamsAndClasses() string {
 			errorText += fmt.Sprintf("classes: %q is listed twice\n", c)
 		}
 		seen[c] = true
+	}
+	errorText += validateSlots(classes)
+	return errorText
+}
+
+// parseSlots reads the slots of the classes. validateConfig has already
+// checked them.
+func parseSlots(classes []string) map[string]Slot {
+	slots := map[string]Slot{}
+	for _, c := range classes {
+		cpu, _ := parseQuantity("slots." + c + ".cpu")
+		mem, _ := parseQuantity("slots." + c + ".memory")
+		slots[c] = Slot{CPU: cpu, Memory: mem}
+	}
+	return slots
+}
+
+// parseQuantity reads the quantity at key. The message is empty when it is
+// good.
+func parseQuantity(key string) (resource.Quantity, string) {
+	raw := viper.GetString(key)
+	if raw == "" {
+		return resource.Quantity{}, key + " is required\n"
+	}
+	q, err := resource.ParseQuantity(raw)
+	if err != nil {
+		return resource.Quantity{}, fmt.Sprintf("%s is not a quantity, got %q\n", key, raw)
+	}
+	if q.Sign() <= 0 {
+		return resource.Quantity{}, key + " must be positive\n"
+	}
+	return q, ""
+}
+
+func validateSlots(classes []string) string {
+	var errorText string
+	for _, c := range classes {
+		if !viper.IsSet("slots." + c) {
+			errorText += "slots." + c + " is required\n"
+			continue
+		}
+		for _, k := range []string{"cpu", "memory"} {
+			_, msg := parseQuantity("slots." + c + "." + k)
+			errorText += msg
+		}
 	}
 	return errorText
 }

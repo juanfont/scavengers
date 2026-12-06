@@ -1019,6 +1019,9 @@ func (t *Topology) startServer() error {
 		"etc/config.yml": fmt.Sprintf(`listen_addr: "0.0.0.0:%[1]d"
 advertise_url: "https://%[2]s:%[1]d"
 classes: [rtx4090-24g, fake-1g]
+slots:
+  rtx4090-24g: {cpu: "4", memory: 8Gi}
+  fake-1g: {cpu: "1", memory: 1Gi}
 teams:
   - name: team-a
   - name: team-b
@@ -1032,6 +1035,7 @@ session:
 oidc:
   issuer: %[3]q
   client_id: scav-it
+  cli_client_id: scav-it-cli
   client_secret: scav-it
 portal:
   tls_cert: /etc/scav-server/tls/server.pem
@@ -1045,6 +1049,7 @@ k3s:
   binary: /bin/k3s
   kubeconfig: /etc/rancher/k3s/k3s.yaml
   api_upstream: "127.0.0.1:6443"
+  runtime_handler: runc
 `, portalPort, srvName, issuer, controlPort),
 	}
 	for rel, c := range files {

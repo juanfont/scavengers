@@ -84,6 +84,8 @@ func writeConfig(t *testing.T) string {
 listen_addr: "127.0.0.1:%d"
 advertise_url: "http://localhost:8080"
 classes: [rtx4090-24g]
+slots:
+  rtx4090-24g: {cpu: "8", memory: 32Gi}
 database:
   path: %q
 session:
@@ -94,6 +96,7 @@ session:
 oidc:
   issuer: %q
   client_id: "id"
+  cli_client_id: "cli"
   client_secret: "secret"
 tailnet:
   server_url: "http://127.0.0.1:%d"

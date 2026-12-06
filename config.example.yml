@@ -16,6 +16,11 @@ classes:
   - rtx4090-24g
   - a100-80g
 
+# CPU and memory that go with one GPU of each class. Every class needs one.
+slots:
+  rtx4090-24g: {cpu: "8", memory: 32Gi}
+  a100-80g: {cpu: "16", memory: 96Gi}
+
 # Teams share quota. A team's name is its namespace, so it must not be one that
 # exists already, like default or kube-system. group is the identity provider
 # group whose members belong to the team. A machine with no team lends nothing.
@@ -50,6 +55,10 @@ oidc:
   issuer: "https://login.microsoftonline.com/{tenant}/v2.0"
   client_id: "your-client-id"
   client_secret: "your-client-secret"
+  # Public client that scav login uses. Required.
+  cli_client_id: "your-cli-client-id"
+  # Token claim that lists the user's groups.
+  groups_claim: groups
   scopes:
     - openid
     - profile
@@ -92,6 +101,14 @@ k3s:
   kubeconfig: "/etc/rancher/k3s/k3s.yaml"
   # Where the server's tailnet node forwards port 6443.
   api_upstream: "127.0.0.1:6443"
+  # Where the authorization webhook listens. Loopback only.
+  authz_listen: "127.0.0.1:7445"
+  # containerd handler behind the scav RuntimeClass.
+  runtime_handler: nvidia
+
+# Ranges tenant pods may reach besides the internet.
+tenant:
+  egress_cidrs: []
 
 # Background tasks (Asynq task queue, requires Redis)
 tasks:

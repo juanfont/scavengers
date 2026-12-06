@@ -1,16 +1,20 @@
 package types
 
 import (
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/spf13/viper"
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 const baseConfig = `
 classes: [rtx4090-24g]
+slots:
+  rtx4090-24g: {cpu: "8", memory: 32Gi}
 listen_addr: "127.0.0.1:8080"
 advertise_url: "http://localhost:8080"
 database:
@@ -21,6 +25,7 @@ session:
 oidc:
   issuer: "https://issuer.example.com"
   client_id: "id"
+  cli_client_id: "cli"
 tailnet:
   server_url: "https://scav.example.com:8443"
   listen_addr: "0.0.0.0:8443"
@@ -61,7 +66,7 @@ func TestTailnetAndK3sConfig(t *testing.T) {
 	if cfg.Tailnet != want {
 		t.Errorf("tailnet = %+v, want %+v", cfg.Tailnet, want)
 	}
-	k := K3sConfig{Binary: "k3s", Kubeconfig: "/etc/rancher/k3s/k3s.yaml", APIUpstream: "127.0.0.1:6443"}
+	k := K3sConfig{Binary: "k3s", Kubeconfig: "/etc/rancher/k3s/k3s.yaml", APIUpstream: "127.0.0.1:6443", AuthzListen: "127.0.0.1:7445", RuntimeHandler: "nvidia"}
 	if cfg.K3s != k {
 		t.Errorf("k3s defaults = %+v, want %+v", cfg.K3s, k)
 	}
@@ -192,7 +197,7 @@ func TestConfigClasses(t *testing.T) {
 	with := func(classes string) string {
 		return strings.Replace(baseConfig, "classes: [rtx4090-24g]\n", classes, 1) + tls
 	}
-	cfg, err := loadConfig(t, with("classes: [rtx4090-24g, a100-80g]\n"))
+	cfg, err := loadConfig(t, strings.Replace(with("classes: [rtx4090-24g, a100-80g]\n"), "slots:\n", "slots:\n  a100-80g: {cpu: \"4\", memory: 8Gi}\n", 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,5 +216,123 @@ func TestConfigClasses(t *testing.T) {
 				t.Fatalf("err = %v, want %q", err, tc.want)
 			}
 		})
+	}
+}
+
+const twoClasses = `classes: [a, b]
+slots:
+  a: {cpu: "8", memory: 32Gi}
+  b: {cpu: "16", memory: 16Gi}
+`
+
+func withTwoClasses() string {
+	return strings.Replace(baseConfig, "classes: [rtx4090-24g]\nslots:\n  rtx4090-24g: {cpu: \"8\", memory: 32Gi}\n", twoClasses, 1)
+}
+
+func TestSlotsRequiredForEveryClass(t *testing.T) {
+	t.Setenv("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR", "127.0.0.1:0")
+	yml := strings.Replace(withTwoClasses(), "  b: {cpu: \"16\", memory: 16Gi}\n", "", 1)
+	_, err := loadConfig(t, yml)
+	if err == nil || !strings.Contains(err.Error(), "slots.b is required") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestSlotParse(t *testing.T) {
+	t.Setenv("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR", "127.0.0.1:0")
+	cfg, err := loadConfig(t, baseConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := cfg.Slots["rtx4090-24g"]
+	if s.CPU.Cmp(resource.MustParse("8")) != 0 || s.Memory.Cmp(resource.MustParse("32Gi")) != 0 {
+		t.Fatalf("slot = %+v", s)
+	}
+}
+
+func TestSlotNotPositive(t *testing.T) {
+	t.Setenv("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR", "127.0.0.1:0")
+	for want, yml := range map[string]string{
+		"slots.rtx4090-24g.cpu must be positive":    strings.Replace(baseConfig, `cpu: "8"`, `cpu: "0"`, 1),
+		"slots.rtx4090-24g.memory must be positive": strings.Replace(baseConfig, `memory: 32Gi`, `memory: 0`, 1),
+		"slots.rtx4090-24g.cpu is not a quantity":   strings.Replace(baseConfig, `cpu: "8"`, `cpu: "lots"`, 1),
+	} {
+		_, err := loadConfig(t, yml)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want %q", err, want)
+		}
+	}
+}
+
+func TestCLIClientIDRequired(t *testing.T) {
+	t.Setenv("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR", "127.0.0.1:0")
+	_, err := loadConfig(t, strings.Replace(baseConfig, "  cli_client_id: \"cli\"\n", "", 1))
+	if err == nil || !strings.Contains(err.Error(), "oidc.cli_client_id is required") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestLoginDefaults(t *testing.T) {
+	t.Setenv("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR", "127.0.0.1:0")
+	cfg, err := loadConfig(t, baseConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.OIDC.CLIClientID != "cli" || cfg.OIDC.GroupsClaim != "groups" {
+		t.Fatalf("oidc = %+v", cfg.OIDC)
+	}
+	if len(cfg.Tenant.EgressCIDRs) != 0 {
+		t.Fatalf("tenant = %+v", cfg.Tenant)
+	}
+}
+
+func TestAuthzListenLoopback(t *testing.T) {
+	t.Setenv("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR", "127.0.0.1:0")
+	for _, addr := range []string{"0.0.0.0:7445", ":7445", "10.0.0.1:7445", "localhost:7445", "127.0.0.1"} {
+		_, err := loadConfig(t, baseConfig+"k3s:\n  authz_listen: \""+addr+"\"\n")
+		if err == nil || !strings.Contains(err.Error(), "k3s.authz_listen must be a loopback address") {
+			t.Errorf("%s: err = %v", addr, err)
+		}
+	}
+	for _, addr := range []string{"127.0.0.1:9000", "[::1]:7445"} {
+		cfg, err := loadConfig(t, baseConfig+"k3s:\n  authz_listen: \""+addr+"\"\n")
+		if err != nil || cfg.K3s.AuthzListen != addr {
+			t.Errorf("%s: %v", addr, err)
+		}
+	}
+}
+
+func TestRuntimeHandler(t *testing.T) {
+	t.Setenv("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR", "127.0.0.1:0")
+	cfg, err := loadConfig(t, baseConfig+"k3s:\n  runtime_handler: runc\n")
+	if err != nil || cfg.K3s.RuntimeHandler != "runc" {
+		t.Fatalf("%v %+v", err, cfg.K3s)
+	}
+}
+
+func TestEgressCIDRs(t *testing.T) {
+	t.Setenv("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR", "127.0.0.1:0")
+	cfg, err := loadConfig(t, baseConfig+"tenant:\n  egress_cidrs: [\"10.0.0.0/24\"]\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Tenant.EgressCIDRs; len(got) != 1 || got[0] != netip.MustParsePrefix("10.0.0.0/24") {
+		t.Fatalf("egress = %v", got)
+	}
+	_, err = loadConfig(t, baseConfig+"tenant:\n  egress_cidrs: [\"10.0.0.0/24\", \"nope\"]\n")
+	if err == nil || !strings.Contains(err.Error(), `tenant.egress_cidrs: "nope"`) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestSmallestSlot(t *testing.T) {
+	t.Setenv("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR", "127.0.0.1:0")
+	cfg, err := loadConfig(t, withTwoClasses())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := cfg.SmallestSlot()
+	if s.CPU.Cmp(resource.MustParse("8")) != 0 || s.Memory.Cmp(resource.MustParse("16Gi")) != 0 {
+		t.Fatalf("smallest = cpu %s memory %s", s.CPU.String(), s.Memory.String())
 	}
 }
