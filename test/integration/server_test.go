@@ -536,6 +536,7 @@ func TestLeave(t *testing.T) {
 	// /var/lib/scav on stdout, above.
 	others := map[string]string{
 		"/var/lib/scav":                             "state.json",
+		"/var/lib/rancher/k3s/agent":                "",
 		"/var/lib/rancher/k3s/agent/etc":            "",
 		"/var/lib/rancher/k3s/agent/etc/containerd": "config.toml",
 	}
