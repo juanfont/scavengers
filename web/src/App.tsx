@@ -7,6 +7,7 @@ import { Toaster } from './components/ui/sonner'
 import Layout from './components/Layout'
 import Home from './pages/Home'
 import Login from './pages/Login'
+import Machines from './pages/Machines'
 import AdminUsers from './pages/admin/Users'
 import AdminAuditLogs from './pages/admin/AuditLogs'
 import AdminTasks from './pages/admin/Tasks'
@@ -27,6 +28,7 @@ export default function App() {
               }
             >
               <Route index element={<Home />} />
+              <Route path="machines" element={<Machines />} />
               <Route path="admin/users" element={<AdminUsers />} />
               <Route path="admin/audit-logs" element={<AdminAuditLogs />} />
               <Route path="admin/tasks" element={<AdminTasks />} />

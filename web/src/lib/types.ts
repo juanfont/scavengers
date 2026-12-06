@@ -152,3 +152,21 @@ export interface Notification {
   read_at?: string
   created_at: string
 }
+
+// Machines. state and node_name are those of the newest install, empty before
+// the machine has joined.
+export interface Machine {
+  id: string
+  owner_email: string
+  class: string
+  created_at: string
+  retired_at?: string
+  state: "" | "pending" | "active" | "retired"
+  node_name: string
+}
+
+export interface CreateMachineResponse {
+  machine: Machine
+  // Shown once. The server keeps only its hash.
+  token: string
+}

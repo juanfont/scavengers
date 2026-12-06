@@ -15,7 +15,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from './ui/dropdown-menu'
-import { Home, LogOut, User, ChevronRight, Users, FileText, Clock, ListTodo } from 'lucide-react'
+import { Home, LogOut, User, ChevronRight, Users, FileText, Clock, ListTodo, Server } from 'lucide-react'
 
 const navItems = [
   {
@@ -23,7 +23,11 @@ const navItems = [
     url: '/',
     icon: Home,
   },
-  // Add your navigation items here
+  {
+    title: 'Machines',
+    url: '/machines',
+    icon: Server,
+  },
 ]
 
 const adminNavItems = [

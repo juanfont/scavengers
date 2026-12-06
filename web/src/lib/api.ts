@@ -16,6 +16,8 @@ import type {
   AuditLogFilters,
   AuditLogStats,
   TaskResponse,
+  Machine,
+  CreateMachineResponse,
 } from "./types"
 
 const DEFAULT_API_BASE = "/api"
@@ -45,8 +47,10 @@ export class ApiClient {
     const response = await fetch(url, config)
 
     if (!response.ok) {
+      // The server explains a refusal in a short plain text body.
+      const text = (await response.text().catch(() => "")).trim()
       throw new Error(
-        `HTTP error! status: ${response.status} ${response.statusText}`
+        text || `HTTP error! status: ${response.status} ${response.statusText}`
       )
     }
 
@@ -161,6 +165,24 @@ export class ApiClient {
     return this.request<TaskResponse>("/admin/tasks/dummy", {
       method: "POST",
       body: JSON.stringify({ message, count }),
+    })
+  }
+
+  // Machines
+  async getMachines(): Promise<Machine[]> {
+    return this.request<Machine[]>("/machines")
+  }
+
+  async createMachine(machineClass: string): Promise<CreateMachineResponse> {
+    return this.request<CreateMachineResponse>("/machines", {
+      method: "POST",
+      body: JSON.stringify({ class: machineClass }),
+    })
+  }
+
+  async approveMachine(id: string): Promise<unknown> {
+    return this.request<unknown>(`/machines/${encodeURIComponent(id)}/approve`, {
+      method: "POST",
     })
   }
 
