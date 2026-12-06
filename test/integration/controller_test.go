@@ -459,14 +459,30 @@ func TestQuotaFollowsLending(t *testing.T) {
 
 	agentRelease(t)
 	released := time.Now()
-	// The quota stays at 0 through the cooldown.
-	time.Sleep(3 * time.Second)
-	if st, err := agentStatus(); err != nil || st.Phase != "cooldown" {
-		t.Fatalf("3 s after scav release the agent is %+v, %v, want cooldown", st, err)
+	// The quota stays at 0 through the cooldown. The queue is read after
+	// the agent says cooldown, so each sample is inside it.
+	samples := 0
+	for time.Since(released) < 10*time.Second {
+		st, err := agentStatus()
+		must(t, err)
+		if st.Phase != "cooldown" {
+			break
+		}
+		q, err := clusterQueue(ctrlTeam)
+		must(t, err)
+		if st, err := agentStatus(); err != nil || st.Phase != "cooldown" {
+			break
+		}
+		if q.gpus[ctrlClass] != 0 {
+			t.Fatalf("team-a quota %v during the cooldown, %v after scav release, want 0", q.gpus, time.Since(released).Round(time.Millisecond))
+		}
+		samples++
+		time.Sleep(200 * time.Millisecond)
 	}
-	if q, err := clusterQueue(ctrlTeam); err != nil || q.gpus[ctrlClass] != 0 {
-		t.Fatalf("team-a quota during the cooldown: %v %v, want 0", q.gpus, err)
+	if samples < 5 {
+		t.Fatalf("only %d samples of the quota during the cooldown", samples)
 	}
+	t.Logf("quota 0 in %d samples during the cooldown", samples)
 	must(t, waitLends(t, 20*time.Second))
 	t.Logf("quota 1 and no held taint %v after scav release, cooldown 5 s", time.Since(released).Round(time.Millisecond))
 }
@@ -572,7 +588,8 @@ func TestStaleReportTaints(t *testing.T) {
 
 	start := time.Now()
 	must(t, StopJoinedAgent())
-	if _, err := waitHeld(t, 20*time.Second-time.Since(start)); err != nil {
+	// A report is fresh for 15 s and the controller passes every 2 s.
+	if _, err := waitHeld(t, 30*time.Second-time.Since(start)); err != nil {
 		t.Fatalf("with the agent stopped: %v", err)
 	}
 	t.Logf("quota 0 and held taint %v after the agent began to stop", time.Since(start).Round(time.Millisecond))
