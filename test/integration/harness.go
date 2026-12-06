@@ -1336,6 +1336,26 @@ func AgentLogTail(n int) string {
 	return out
 }
 
+// AgentLogMark writes a marker line to the joined agent's log and returns it.
+func AgentLogMark(name string) (string, error) {
+	mark := fmt.Sprintf("=== %s %d ===", name, time.Now().UnixNano())
+	_, err := AgentSh(fmt.Sprintf("mkdir -p %s; echo '%s' >> %s", filepath.Dir(agentLog), mark, agentLog))
+	return mark, err
+}
+
+// AgentLogSinceMark is the joined agent's log after mark, empty if mark is
+// not in it.
+func AgentLogSinceMark(mark string) string {
+	out, err := AgentExec("cat", agentLog)
+	if err != nil {
+		return ""
+	}
+	if i := strings.LastIndex(out, mark); i >= 0 {
+		return out[i+len(mark):]
+	}
+	return ""
+}
+
 // ServerLogTail is the end of scav-server's log.
 func ServerLogTail(n int) string {
 	out, _ := Exec(srvName, "tail", "-n", strconv.Itoa(n), serverLog)

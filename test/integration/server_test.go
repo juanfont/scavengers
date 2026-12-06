@@ -114,6 +114,17 @@ func bootstrapAuth(secret string) (string, error) {
 kubectl --kubeconfig /tmp/empty.kubeconfig --server https://127.0.0.1:6443 --insecure-skip-tls-verify --token %q get --raw /api`, secret))
 }
 
+// tcpProbe sends plain HTTP to ip:port from the machine and returns what wget
+// said. A TLS server that gets the connection answers 400; a dropped one times
+// out.
+func tcpProbe(ip string, port int) string {
+	out, err := AgentExec("timeout", "10", "wget", "-T", "3", "-q", "-O-", fmt.Sprintf("http://%s:%d/", ip, port))
+	if err != nil {
+		return out + err.Error()
+	}
+	return out
+}
+
 // podFetch fetches url from inside the tenant pod.
 func podFetch(url string) error {
 	_, err := SrvKubectl("-n", tenantNS, "exec", tenantPod, "--", "wget", "-q", "-T", "3", "-O-", url)
@@ -125,10 +136,13 @@ func TestJoinApproveRun(t *testing.T) {
 	defer tp.done(t)
 
 	tp.snapshotDonor(t, "before join")
-	fence, err := AgentExec("iptables", "-t", "raw", "-S", "OUTPUT")
-	must(t, err)
-	if !strings.Contains(fence, "-d "+tp.srvIP+"/32 -p tcp -j DROP") {
-		t.Fatalf("the agent's fence to the server is missing:\n%s", fence)
+	// The machine reaches the server's portal over TCP, but not its API
+	// server: that goes only through Scav's tailnet.
+	if out := tcpProbe(tp.srvIP, portalPort); !strings.Contains(out, "400") {
+		t.Fatalf("positive control: no TCP answer from the portal at %s:%d: %q", tp.srvIP, portalPort, out)
+	}
+	if out := tcpProbe(tp.srvIP, 6443); strings.Contains(out, "400") || !strings.Contains(out, "timed out") {
+		t.Fatalf("the machine reaches the API server at %s:6443 directly: %q", tp.srvIP, out)
 	}
 
 	stdout, stderr, err := ScavServer("machine", "add", "--owner", machineOwner, "--class", machineClass)
@@ -253,9 +267,13 @@ spec:
 `))
 	time.Sleep(5 * time.Second)
 	for i := range 3 {
-		// The host's own path to the peer is up, so a failure below is the
-		// policy and not the donor's tailnet flapping.
+		// The host's own path to the peer is up and exec into the pod works,
+		// so a failure below is the policy, not the donor's tailnet flapping
+		// or a broken exec.
 		must(t, tp.PeerReachable(time.Minute))
+		if _, err := SrvKubectl("-n", tenantNS, "exec", tenantPod, "--", "true"); err != nil {
+			t.Fatalf("attempt %d: exec into the pod fails, so a refused fetch proves nothing: %v", i+1, err)
+		}
 		if err := podFetch("http://" + tp.peerIP + ":8000/"); err == nil {
 			t.Fatalf("attempt %d: the pod reached the donor peer under default deny", i+1)
 		}
@@ -370,12 +388,17 @@ func TestLeave(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The agent wrote its hold state when it reclaimed. join never wrote it,
+	// so leave keeps it and says so.
 	out, warn, err := Exec2(agentName, scavBin, "leave")
 	must(t, err)
-	if out != "left, the machine is back to how it was\n" {
-		t.Fatalf("scav leave said %q, %q", out, warn)
+	if want := "left. Kept /var/lib/scav/state.json, the agent's own state. Remove it if you won't run scav again.\n"; out != want {
+		t.Fatalf("scav leave said %q, %q, want %q", out, warn, want)
 	}
 	t.Logf("scav leave warned: %q", warn)
+	if strings.Contains(warn, "could not tell the server") {
+		t.Fatalf("leave did not reach the server: %q", warn)
+	}
 
 	if err := waitFor(30*time.Second, time.Second, func() bool {
 		_, ok := getNode(t, tp.nodeName)
@@ -387,8 +410,8 @@ func TestLeave(t *testing.T) {
 
 	// Every file and link join wrote is gone. A directory join made stays
 	// only when something else lives in it now, and leave says so: k3s's
-	// own config under its data dir, and the agent's hold state in
-	// /var/lib/scav, which join never wrote.
+	// own config under its data dir on stderr, and the agent's hold state in
+	// /var/lib/scav on stdout, above.
 	others := map[string]string{
 		"/var/lib/scav":                             "state.json",
 		"/var/lib/rancher/k3s/agent/etc":            "",
@@ -399,7 +422,8 @@ func TestLeave(t *testing.T) {
 			continue
 		}
 		want, ok := others[e.Path]
-		if !ok || !strings.Contains(warn, "kept "+e.Path+", it is not empty") {
+		said := e.Path == "/var/lib/scav" || strings.Contains(warn, "kept "+e.Path+", it is not empty")
+		if !ok || !said {
 			t.Errorf("%s is still there after leave", e.Path)
 			continue
 		}
@@ -457,7 +481,9 @@ func TestRetiredReconnect(t *testing.T) {
 	if _, err := AgentExec("tar", "-xpf", oldState, "-C", "/"); err != nil {
 		t.Fatal(err)
 	}
-	mark := time.Now()
+	mark, err := AgentLogMark(t.Name())
+	must(t, err)
+	start := time.Now()
 	must(t, StartJoinedAgent())
 	defer func() {
 		if err := StopJoinedAgent(); err != nil {
@@ -469,11 +495,20 @@ func TestRetiredReconnect(t *testing.T) {
 		}
 	}()
 
+	// Positive control: this incarnation of the agent runs k3s, or a Node
+	// staying gone proves nothing.
+	if err := waitFor(30*time.Second, time.Second, func() bool {
+		l := AgentLogSinceMark(mark)
+		return strings.Contains(l, "joined: starting /bin/k3s agent") && strings.Contains(l, "k3s: ")
+	}); err != nil {
+		t.Fatalf("the restored agent never ran k3s:\n%s", AgentLogSinceMark(mark))
+	}
+
 	// The old install has its node key, its k3s config and k3s's client
 	// certificates. Its tailnet node is expired, so it never reaches the API
 	// server, and the Node stays gone.
 	seen := false
-	for time.Since(mark) < 90*time.Second {
+	for time.Since(start) < 90*time.Second {
 		if n, ok := getNode(t, tp.nodeName); ok {
 			seen = true
 			if l := scavLabels(n); len(l) != 0 {
@@ -487,9 +522,6 @@ func TestRetiredReconnect(t *testing.T) {
 	}
 	t.Logf("retired install running 90 s, node seen: %v", seen)
 	tp.waitTailnetExpired(t)
-	if l := AgentLogTail(400); !strings.Contains(l, "k3s:") {
-		t.Fatalf("the agent never started k3s, so this proves nothing:\n%s", l)
-	}
 
 	// Should the old kubelet reach the API server some other way, its
 	// credentials still work, and it registers its Node again. The server
@@ -508,7 +540,7 @@ kubectl --kubeconfig /tmp/empty.kubeconfig --server https://127.0.0.1:6443 --ins
   --client-certificate /tmp/client-kubelet.crt --client-key /tmp/client-kubelet.key create -f -`); err != nil {
 		t.Fatalf("registering the node with the old kubelet's credentials: %v", err)
 	}
-	start := time.Now()
+	start = time.Now()
 	if err := waitFor(30*time.Second, 500*time.Millisecond, func() bool {
 		n, ok := getNode(t, tp.nodeName)
 		if ok && len(scavLabels(n)) != 0 {
