@@ -39,6 +39,10 @@ package joinproto
 // APIAddress is where every agent reaches the k3s API server.
 const APIAddress = "198.18.0.1:6443"
 
+// PendingTaint is the key of the NoSchedule taint a joined node registers
+// with. It keeps pods off the node until the server removes it on approval.
+const PendingTaint = "scav.dev/pending"
+
 // EnrolRequest trades a join token for what a machine needs to join.
 type EnrolRequest struct {
 	// Token is the single use join token from the portal, scav_ and base32.

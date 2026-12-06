@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 
+	"github.com/juanfont/scavengers/internal/joinproto"
 	"github.com/juanfont/scavengers/internal/server/enrol"
 )
 
@@ -28,6 +30,10 @@ const (
 	// set labels under node-restriction.kubernetes.io/, so only the server can.
 	LabelGPUClass = "node-restriction.kubernetes.io/scav-gpu-class"
 	LabelMachine  = "node-restriction.kubernetes.io/scav-machine"
+
+	// TaintPending keeps pods off a node until its incarnation is approved.
+	// The kubelet registers with it, from the k3s config scav join writes.
+	TaintPending = joinproto.PendingTaint
 
 	// FieldManager owns what the server applies to a Node.
 	FieldManager = "scav-server"
@@ -52,8 +58,8 @@ type TokenDeleter interface {
 
 // Binder watches Nodes and binds each to its incarnation:
 //   - pending: left alone, unlabelled, until an admin approves it;
-//   - active: pod range set if empty, placement labels applied, then the
-//     bootstrap token deleted;
+//   - active: pod range set if empty, placement labels applied, the pending
+//     taint removed, then the bootstrap token deleted;
 //   - retired: the Node is deleted;
 //   - unknown to the server: left alone.
 type Binder struct {
@@ -261,6 +267,10 @@ func (b *Binder) bind(ctx context.Context, logger zerolog.Logger, node *corev1.N
 			Str("pod_cidr", inc.PodCIDR).Msg("Labelled approved node")
 	}
 
+	if err := b.untaint(ctx, logger, node); err != nil {
+		return err
+	}
+
 	if inc.BootstrapTokenID != "" {
 		if err := b.Tokens.DeleteBootstrapToken(ctx, inc.BootstrapTokenID); err != nil {
 			return err
@@ -271,6 +281,30 @@ func (b *Binder) bind(ctx context.Context, logger zerolog.Logger, node *corev1.N
 	}
 	return nil
 }
+
+// untaint removes the pending taint from an approved node. The kubelet owns
+// the taints it registered with, so an apply cannot remove one; an update
+// against the node's resource version does, and a conflict is retried.
+func (b *Binder) untaint(ctx context.Context, logger zerolog.Logger, node *corev1.Node) error {
+	if !slices.ContainsFunc(node.Spec.Taints, isPending) {
+		return nil
+	}
+	n, err := b.Client.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("reading node to remove the pending taint: %w", err)
+	}
+	if !slices.ContainsFunc(n.Spec.Taints, isPending) {
+		return nil
+	}
+	n.Spec.Taints = slices.DeleteFunc(n.Spec.Taints, isPending)
+	if _, err := b.Client.CoreV1().Nodes().Update(ctx, n, metav1.UpdateOptions{FieldManager: FieldManager}); err != nil {
+		return fmt.Errorf("removing the pending taint: %w", err)
+	}
+	logger.Info().Str("node", node.Name).Msg("Removed the pending taint from approved node")
+	return nil
+}
+
+func isPending(t corev1.Taint) bool { return t.Key == TaintPending }
 
 // placed reports whether node already carries the labels and pod range.
 func placed(node *corev1.Node, want map[string]string, cidr string) bool {

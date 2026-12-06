@@ -294,13 +294,22 @@ func TestJoinWritesManifest(t *testing.T) {
 		return string(b)
 	}
 	k3s := read(K3sConfigPath)
-	for _, want := range []string{`server: "https://198.18.0.1:6443"`, `token: "K10abc::server:tok1"`, `node-name: "scav-m1-1"`} {
+	for _, want := range []string{`server: "https://198.18.0.1:6443"`, `token: "K10abc::server:tok1"`, `node-name: "scav-m1-1"`,
+		`node-taint: ["scav.dev/pending=true:NoSchedule"]`} {
 		if !strings.Contains(k3s, want) {
 			t.Errorf("k3s config lacks %s:\n%s", want, k3s)
 		}
 	}
 	if strings.Contains(k3s, "node-label") {
 		t.Errorf("k3s config sets labels:\n%s", k3s)
+	}
+	// The agent holds no Kubernetes credential: the k3s token is only in k3s's
+	// own config, never in join.json, which the agent reads.
+	if js := read(StatePath); strings.Contains(js, "K10abc") || strings.Contains(js, "k3s_token") {
+		t.Errorf("join.json holds the k3s token:\n%s", js)
+	}
+	if st.K3sToken != "" {
+		t.Errorf("Join returned the k3s token in its State")
 	}
 	var conf struct {
 		Plugins []struct {

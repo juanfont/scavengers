@@ -895,3 +895,61 @@ func TestRetireLateTailnetNode(t *testing.T) {
 		t.Fatal("the late node is live")
 	}
 }
+
+// addPendingNode registers name as join's k3s config makes the kubelet do: with
+// the pending taint, next to one of its own.
+func (h *harness) addPendingNode(t *testing.T, name string) {
+	t.Helper()
+	_, err := h.client.CoreV1().Nodes().Create(context.Background(), &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: corev1.NodeSpec{Taints: []corev1.Taint{
+			{Key: TaintPending, Value: "true", Effect: corev1.TaintEffectNoSchedule},
+			{Key: "node.kubernetes.io/not-ready", Effect: corev1.TaintEffectNoSchedule},
+		}},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func hasTaint(n *corev1.Node, key string) bool {
+	for _, tt := range n.Spec.Taints {
+		if tt.Key == key {
+			return true
+		}
+	}
+	return false
+}
+
+// A pending node keeps the pending taint, so no pod lands on it. Approval
+// removes the taint, and only that one.
+func TestApproveRemovesPendingTaint(t *testing.T) {
+	h := newHarness(t)
+	resp := h.enrolled(t)
+	h.addPendingNode(t, resp.NodeName)
+	b, rec := h.run(t, time.Hour)
+
+	eventually(t, "the pending node to be reconciled", func() bool { return rec.count(resp.NodeName) >= 1 })
+	if n := h.node(t, resp.NodeName); !hasTaint(n, TaintPending) {
+		t.Fatalf("pending node lost its taint: %v", n.Spec.Taints)
+	}
+
+	if _, err := h.store.Approve(context.Background(), resp.MachineID); err != nil {
+		t.Fatal(err)
+	}
+	b.Kick()
+	eventually(t, "the pending taint to go", func() bool { return !hasTaint(h.node(t, resp.NodeName), TaintPending) })
+	n := h.node(t, resp.NodeName)
+	if !hasTaint(n, "node.kubernetes.io/not-ready") {
+		t.Fatalf("removing the pending taint took another one: %v", n.Spec.Taints)
+	}
+	wantPlacement(t, n, resp.MachineID, resp.PodCIDR)
+
+	// Should the taint come back, the next pass takes it off again.
+	n.Spec.Taints = append(n.Spec.Taints, corev1.Taint{Key: TaintPending, Value: "true", Effect: corev1.TaintEffectNoSchedule})
+	if _, err := h.client.CoreV1().Nodes().Update(context.Background(), n, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	b.Kick()
+	eventually(t, "the pending taint to go again", func() bool { return !hasTaint(h.node(t, resp.NodeName), TaintPending) })
+}

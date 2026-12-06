@@ -10,8 +10,8 @@
 // Files join writes:
 //
 //	/var/lib/scav/identity        the incarnation's Ed25519 private key, the raw 32 byte seed, 0600
-//	/var/lib/scav/join.json       State, 0600
-//	/var/lib/scav/k3s-agent.yaml  k3s agent config: server, token and node name, 0600
+//	/var/lib/scav/join.json       State, without the k3s token, 0600
+//	/var/lib/scav/k3s-agent.yaml  k3s agent config: server, token, node name and the pending taint, 0600
 //	/etc/scav/base-spec.json      containerd's default spec with the Scav hook
 //	/var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d/scav-gate.toml
 //	                              containerd drop-in that points runc at the base spec
@@ -190,6 +190,10 @@ func (o Options) path(p string) string { return filepath.Join(o.Root, p) }
 // reads it to come up.
 type State struct {
 	joinproto.EnrolResponse
+	// K3sToken hides the enrol answer's k3s token from JSON, so join.json
+	// never holds it: the agent holds no Kubernetes credential. Only k3s's own
+	// config has the token. Join leaves this empty.
+	K3sToken string `json:"k3s_token,omitempty"`
 	// ServerURL is the portal address join enrolled with.
 	ServerURL string `json:"server_url"`
 	// CAFile is the CA bundle join trusted for the server, if any.
@@ -408,6 +412,7 @@ func (w *writer) join(ctx context.Context, tok string, pub ed25519.PublicKey, pr
 		return State{}, fmt.Errorf("the server's answer is not valid: %w", err)
 	}
 	st := State{EnrolResponse: resp, ServerURL: base, CAFile: o.CAFile, JoinedAt: time.Now().UTC()}
+	st.EnrolResponse.K3sToken = ""
 	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return State{}, err
@@ -707,14 +712,17 @@ func cniConfig(podCIDR string) []byte {
 	return append(b, '\n')
 }
 
-// k3sConfig is the agent's k3s config. Values are JSON strings, which YAML
-// reads as they are. Labels come from the server after approval, so none here.
+// k3sConfig is the agent's k3s config. Values are JSON, which YAML reads as
+// it is. Labels come from the server after approval, so none here. The node
+// registers with the pending taint, which the server removes on approval, so
+// no pod lands on it before then.
 func k3sConfig(r joinproto.EnrolResponse) []byte {
 	q := func(s string) string { b, _ := json.Marshal(s); return string(b) }
 	return []byte("# Written by scav join. scav leave removes it.\n" +
 		"server: " + q("https://"+joinproto.APIAddress) + "\n" +
 		"token: " + q(r.K3sToken) + "\n" +
-		"node-name: " + q(r.NodeName) + "\n")
+		"node-name: " + q(r.NodeName) + "\n" +
+		"node-taint: [" + q(joinproto.PendingTaint+"=true:NoSchedule") + "]\n")
 }
 
 // errLocked is the answer when the state dir lock is held.
