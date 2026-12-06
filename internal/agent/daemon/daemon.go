@@ -48,6 +48,7 @@ import (
 	"github.com/juanfont/scavengers/internal/agent/reclaim"
 	"github.com/juanfont/scavengers/internal/agent/runtime"
 	"github.com/juanfont/scavengers/internal/agent/state"
+	"github.com/juanfont/scavengers/internal/agent/statelock"
 )
 
 // OwnerGroup is the group that may use the owner socket.
@@ -246,24 +247,21 @@ func Run(ctx context.Context, c Config) error {
 }
 
 // lockStateDir takes an exclusive lock on scav.lock next to the state file.
-// A lock held by another process means another agent is running.
+// A lock held by another process means another agent, or a scav join or
+// leave, is running.
 func lockStateDir(statePath string) (func(), error) {
 	dir := filepath.Dir(statePath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, "scav.lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	l, err := statelock.Acquire(dir)
+	if errors.Is(err, statelock.ErrHeld) {
+		return nil, fmt.Errorf("another scav agent is running (%v)", err)
+	}
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, fmt.Errorf("another scav agent is running (lock %s held)", f.Name())
-		}
-		return nil, fmt.Errorf("lock %s: %w", f.Name(), err)
-	}
-	return func() { f.Close() }, nil
+	return l.Release, nil
 }
 
 // listenMu serialises the umask change around net.Listen.
