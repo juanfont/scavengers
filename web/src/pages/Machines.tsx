@@ -5,6 +5,7 @@ import { getApiClient } from '../lib/api'
 import type { Machine } from '../lib/types'
 import { AddMachine } from '../components/AddMachine'
 import { MachineActions } from '../components/MachineActions'
+import { LendingState } from '../components/LendingState'
 import { JoinToken } from '../components/JoinToken'
 import {
   Table,
@@ -101,6 +102,7 @@ export default function Machines() {
                 <TableHead>Team</TableHead>
                 {isAdminMode && <TableHead>Owner</TableHead>}
                 <TableHead>State</TableHead>
+                <TableHead>Lending</TableHead>
                 <TableHead>Node</TableHead>
                 <TableHead />
               </TableRow>
@@ -108,7 +110,7 @@ export default function Machines() {
             <TableBody>
               {machines?.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={isAdminMode ? 7 : 6} className="text-muted-foreground">
+                  <TableCell colSpan={isAdminMode ? 8 : 7} className="text-muted-foreground">
                     No machines yet.
                   </TableCell>
                 </TableRow>
@@ -122,6 +124,9 @@ export default function Machines() {
                   <TableCell>
                     <StateBadge machine={m} />
                   </TableCell>
+                  <TableCell>
+                    <LendingState machine={m} />
+                  </TableCell>
                   <TableCell className="font-mono">{m.node_name}</TableCell>
                   <TableCell className="text-right">
                     <MachineActions
@@ -129,6 +134,8 @@ export default function Machines() {
                       admin={isAdminMode}
                       approve={(id) => api.approveMachine(id)}
                       retire={(id) => api.retireMachine(id)}
+                      hold={(id, note) => api.holdMachine(id, note)}
+                      release={(id) => api.releaseMachine(id)}
                       newToken={(id) => api.newJoinToken(id)}
                       onToken={(id, token) => setIssued({ id, token })}
                       onChanged={load}

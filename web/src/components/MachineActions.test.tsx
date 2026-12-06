@@ -12,6 +12,8 @@ const machine: Machine = {
   created_at: '',
   state: 'pending',
   node_name: 'scav-aaaabbbb-1',
+  admin_hold: false,
+  admin_note: '',
 }
 
 function actions(overrides: Partial<Parameters<typeof MachineActions>[0]> = {}) {
@@ -20,6 +22,8 @@ function actions(overrides: Partial<Parameters<typeof MachineActions>[0]> = {}) 
     admin: false,
     approve: vi.fn().mockResolvedValue(undefined),
     retire: vi.fn().mockResolvedValue(undefined),
+    hold: vi.fn().mockResolvedValue(undefined),
+    release: vi.fn().mockResolvedValue(undefined),
     newToken: vi.fn().mockResolvedValue('scav_newtoken'),
     onToken: vi.fn(),
     onChanged: vi.fn(),
@@ -34,6 +38,8 @@ describe('MachineActions', () => {
     const p = actions()
     expect(screen.queryByRole('button', { name: 'Retire' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Hold' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Release' })).not.toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: 'New join token' }))
     expect(p.newToken).toHaveBeenCalledWith('aaaabbbb')
     expect(p.onToken).toHaveBeenCalledWith('aaaabbbb', 'scav_newtoken')
@@ -61,5 +67,30 @@ describe('MachineActions', () => {
     const p = actions({ admin: true })
     await userEvent.click(screen.getByRole('button', { name: 'Approve' }))
     expect(p.approve).toHaveBeenCalledWith('aaaabbbb')
+  })
+
+  it('holds with a note only after the admin confirms', async () => {
+    const p = actions({ admin: true, machine: { ...machine, state: 'active' } })
+    expect(screen.queryByRole('button', { name: 'Release' })).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Hold' }))
+    expect(await screen.findByText('Hold machine aaaabbbb?')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(p.hold).not.toHaveBeenCalled()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Hold' }))
+    await userEvent.type(await screen.findByLabelText('Note'), 'disk swap')
+    await userEvent.click(screen.getByRole('button', { name: 'Hold machine' }))
+    expect(p.hold).toHaveBeenCalledWith('aaaabbbb', 'disk swap')
+    expect(p.onChanged).toHaveBeenCalled()
+  })
+
+  it('releases a held machine only after the admin confirms', async () => {
+    const p = actions({ admin: true, machine: { ...machine, state: 'active', admin_hold: true, admin_note: 'disk swap' } })
+    expect(screen.queryByRole('button', { name: 'Hold' })).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Release' }))
+    expect(await screen.findByText('Release machine aaaabbbb?')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Release machine' }))
+    expect(p.release).toHaveBeenCalledWith('aaaabbbb')
+    expect(p.onChanged).toHaveBeenCalled()
   })
 })

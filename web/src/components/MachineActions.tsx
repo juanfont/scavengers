@@ -1,6 +1,8 @@
 import { useState } from 'react'
 import type { Machine } from '../lib/types'
 import { Button } from './ui/button'
+import { Input } from './ui/input'
+import { Label } from './ui/label'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -21,6 +23,8 @@ interface MachineActionsProps {
   admin: boolean
   approve: (id: string) => Promise<unknown>
   retire: (id: string) => Promise<unknown>
+  hold: (id: string, note: string) => Promise<unknown>
+  release: (id: string) => Promise<unknown>
   newToken: (id: string) => Promise<string>
   // onToken gets a new join token, to show once.
   onToken: (id: string, token: string) => void
@@ -28,9 +32,20 @@ interface MachineActionsProps {
 }
 
 // MachineActions are the buttons on one machine's row. The owner and admins
-// get a new join token; admins also approve and retire.
-export function MachineActions({ machine, admin, approve, retire, newToken, onToken, onChanged }: MachineActionsProps) {
+// get a new join token; admins also approve, hold, release and retire.
+export function MachineActions({
+  machine,
+  admin,
+  approve,
+  retire,
+  hold,
+  release,
+  newToken,
+  onToken,
+  onChanged,
+}: MachineActionsProps) {
   const [busy, setBusy] = useState<string | null>(null)
+  const [note, setNote] = useState('')
   if (machine.retired_at) return null
 
   const act = async (what: string, fn: () => Promise<void>) => {
@@ -71,6 +86,75 @@ export function MachineActions({ machine, admin, approve, retire, newToken, onTo
           {spin('approve')}
           Approve
         </Button>
+      )}
+      {admin && !machine.admin_hold && (
+        <AlertDialog onOpenChange={(open) => open && setNote('')}>
+          <AlertDialogTrigger asChild>
+            <Button size="sm" variant="outline" disabled={busy !== null}>
+              {spin('hold')}
+              Hold
+            </Button>
+          </AlertDialogTrigger>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Hold machine {machine.id}?</AlertDialogTitle>
+              <AlertDialogDescription>
+                It lends nothing until released. Its agent takes it back from borrowed work within seconds. The
+                owner sees the note.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <div className="space-y-2">
+              <Label htmlFor={`hold-note-${machine.id}`}>Note</Label>
+              <Input id={`hold-note-${machine.id}`} value={note} onChange={(e) => setNote(e.target.value)} />
+            </div>
+            <AlertDialogFooter>
+              <AlertDialogCancel>Cancel</AlertDialogCancel>
+              <AlertDialogAction
+                onClick={() =>
+                  act('hold', async () => {
+                    await hold(machine.id, note)
+                    toast.success(`Held ${machine.id}`)
+                    onChanged()
+                  })
+                }
+              >
+                Hold machine
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      )}
+      {admin && machine.admin_hold && (
+        <AlertDialog>
+          <AlertDialogTrigger asChild>
+            <Button size="sm" variant="outline" disabled={busy !== null}>
+              {spin('release')}
+              Release
+            </Button>
+          </AlertDialogTrigger>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Release machine {machine.id}?</AlertDialogTitle>
+              <AlertDialogDescription>
+                It lends again once nothing else holds it.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>Cancel</AlertDialogCancel>
+              <AlertDialogAction
+                onClick={() =>
+                  act('release', async () => {
+                    await release(machine.id)
+                    toast.success(`Released ${machine.id}`)
+                    onChanged()
+                  })
+                }
+              >
+                Release machine
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       )}
       {admin && (
         <AlertDialog>

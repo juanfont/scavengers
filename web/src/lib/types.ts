@@ -165,6 +165,17 @@ export interface Machine {
   retired_at?: string
   state: "" | "pending" | "active" | "retired"
   node_name: string
+  // admin_hold is set while an admin holds the machine, admin_note says why.
+  admin_hold: boolean
+  admin_note: string
+  // The rest comes with the machine list, from the controller's last pass.
+  // phase is the agent's last reported phase, empty without a report.
+  phase?: string
+  holds?: string[]
+  last_report?: string | null
+  lending?: boolean
+  // lending_reason says why the machine does not lend, empty while it does.
+  lending_reason?: string
 }
 
 export interface CreateMachineResponse {

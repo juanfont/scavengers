@@ -197,6 +197,20 @@ export class ApiClient {
     })
   }
 
+  // holdMachine keeps the machine from lending until it is released.
+  async holdMachine(id: string, note: string): Promise<unknown> {
+    return this.request<unknown>(`/machines/${encodeURIComponent(id)}/hold`, {
+      method: "POST",
+      body: JSON.stringify({ note }),
+    })
+  }
+
+  async releaseMachine(id: string): Promise<unknown> {
+    return this.request<unknown>(`/machines/${encodeURIComponent(id)}/release`, {
+      method: "POST",
+    })
+  }
+
   // newJoinToken returns a new join token for the machine, shown once.
   async newJoinToken(id: string): Promise<string> {
     const resp = await this.request<{ token: string }>(`/machines/${encodeURIComponent(id)}/token`, {
