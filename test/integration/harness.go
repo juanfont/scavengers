@@ -791,7 +791,7 @@ const (
 // srvArgs are the k3s server flags: the plan's Global Constraints, and the
 // add-ons the tests do not need turned off.
 var srvArgs = []string{
-	"--flannel-backend=none", "--advertise-address=198.18.0.1", "--tls-san=198.18.0.1",
+	"--flannel-backend=none", "--advertise-address=198.18.0.1", "--tls-san=198.18.0.1", "--bind-address=198.18.0.1",
 	"--kube-controller-manager-arg=allocate-node-cidrs=false", "--cluster-cidr=10.40.0.0/13",
 	"--disable", "traefik", "--disable", "metrics-server", "--disable", "servicelb",
 }
@@ -808,11 +808,20 @@ sed -e 's/ / +/g' -e 's/^/+/' /sys/fs/cgroup/cgroup.controllers > /sys/fs/cgroup
 `
 
 // srvInit is PID 1 of the server. The API server's virtual address lives on a
-// dummy interface, as in spike/net, and the server node gets a bridge on
-// serverPodCIDR, since no CNI comes with flannel off.
+// dummy interface, as in spike/net, the firewall from README.md keeps the
+// API server's ports to loopback and cni0, and the server node gets a bridge
+// on serverPodCIDR, since no CNI comes with flannel off.
 const srvInit = cgroupInit + `ip link add scav-vip type dummy
 ip addr add 198.18.0.1/32 dev scav-vip
 ip link set scav-vip up
+nft -f - <<'NFT'
+table inet scav-apiserver {
+  chain input {
+    type filter hook input priority filter; policy accept;
+    iifname != { "lo", "cni0" } tcp dport { 6443, 6444 } drop
+  }
+}
+NFT
 mkdir -p /etc/cni/net.d /opt/cni
 ln -sfn /var/lib/rancher/k3s/data/cni /opt/cni/bin
 cat > /etc/cni/net.d/10-island.conflist <<JSON
