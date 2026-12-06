@@ -272,8 +272,11 @@ func (l *leaver) remove(e Entry) (done bool, err error) {
 		if err := os.Remove(p); err != nil {
 			if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
 				// Something else lives there now. It stays, and so does the
-				// directory.
-				fmt.Fprintf(l.o.Stderr, "kept %s, it is not empty\n", e.Path)
+				// directory. The agent's own state is reported by the caller,
+				// through AgentStateKept.
+				if !(e.Path == StateDir && onlyAgentState(p)) {
+					fmt.Fprintf(l.o.Stderr, "kept %s, it is not empty\n", e.Path)
+				}
 				return true, nil
 			}
 			return false, err
@@ -290,3 +293,18 @@ func (l *leaver) keep(p string) { l.kept = append(l.kept, p) }
 
 // scavOwned are files only scav uses. leave removes them whatever they hold.
 var scavOwned = map[string]bool{StatePath: true, IdentityPath: true, LockPath: true}
+
+// AgentStateKept reports whether the agent's own state file is on the machine.
+// leave keeps it, since join did not write it.
+func AgentStateKept(o Options) bool {
+	o = o.withDefaults()
+	info, err := os.Lstat(o.path(AgentStatePath))
+	return err == nil && info.Mode().IsRegular()
+}
+
+// onlyAgentState reports whether dir holds the agent's state file and nothing
+// else.
+func onlyAgentState(dir string) bool {
+	names, err := os.ReadDir(dir)
+	return err == nil && len(names) == 1 && names[0].Name() == filepath.Base(AgentStatePath)
+}

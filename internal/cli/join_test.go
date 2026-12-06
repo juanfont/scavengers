@@ -156,3 +156,42 @@ func TestJoinCAFlag(t *testing.T) {
 		t.Fatalf("CA file %q, want %s", got, ca)
 	}
 }
+
+func TestLeaveKeptAgentState(t *testing.T) {
+	root, srv, _ := joinMachine(t)
+	withStdin(t, "scav_TOKEN\n")
+	if code, _, errOut := run("join", "--server", srv.URL); code != 0 {
+		t.Fatalf("join: %s", errOut)
+	}
+	if err := os.WriteFile(filepath.Join(root, join.AgentStatePath), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := run("leave")
+	want := "left. Kept /var/lib/scav/state.json, the agent's own state. Remove it if you won't run scav again.\n"
+	if code != 0 || out != want {
+		t.Fatalf("exit %d, out %q, err %q", code, out, errOut)
+	}
+}
+
+// A relative --ca is stored absolute, so leave finds it from anywhere.
+func TestJoinCARelative(t *testing.T) {
+	_, srv, _ := joinMachine(t)
+	var got string
+	inner := joinOptions
+	joinOptions = func(o *join.Options) {
+		got = o.CAFile
+		inner(o)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ca.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	withStdin(t, "scav_TOKEN\n")
+	if code, _, errOut := run("join", "--server", srv.URL, "--ca", "ca.pem"); code != 0 {
+		t.Fatalf("join: %s", errOut)
+	}
+	if want := filepath.Join(dir, "ca.pem"); got != want {
+		t.Fatalf("CA file %q, want %s", got, want)
+	}
+}

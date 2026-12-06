@@ -1107,3 +1107,43 @@ func TestJoinBadCA(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+// The agent's own state file is not join's, so leave keeps it, and says so
+// once instead of warning that the state dir is not empty.
+func TestLeaveKeepsAgentState(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, warn := options(t, root, srv)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(root, AgentStatePath), `{"holds":["owner"]}`)
+	if AgentStateKept(o) != true {
+		t.Fatal("AgentStateKept before leave = false")
+	}
+	warn.Reset()
+	kept, err := Leave(context.Background(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(kept) != 0 {
+		t.Fatalf("kept %v", kept)
+	}
+	if _, err := os.Stat(filepath.Join(root, AgentStatePath)); err != nil {
+		t.Fatalf("agent state removed: %v", err)
+	}
+	if !AgentStateKept(o) {
+		t.Fatal("AgentStateKept after leave = false")
+	}
+	if strings.Contains(warn.String(), StateDir) {
+		t.Fatalf("leave warned about %s: %q", StateDir, warn.String())
+	}
+	if _, err := os.Stat(filepath.Join(root, StatePath)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("join.json still there: %v", err)
+	}
+
+	os.Remove(filepath.Join(root, AgentStatePath))
+	if AgentStateKept(o) {
+		t.Fatal("AgentStateKept with no state file = true")
+	}
+}

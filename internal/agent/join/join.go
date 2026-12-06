@@ -67,9 +67,12 @@ const (
 	CNIBinTarget  = "/var/lib/rancher/k3s/data/cni"
 	// TailnetDir is the agent's tsnet state. The agent makes it; leave
 	// removes it.
-	TailnetDir    = "/var/lib/scav/tailnet"
-	LockPath      = StateDir + "/" + statelock.Name
-	cgroupV2Probe = "/sys/fs/cgroup/cgroup.controllers"
+	TailnetDir = "/var/lib/scav/tailnet"
+	// AgentStatePath is the agent's hold state. scav agent writes it, join
+	// never does, so leave keeps it.
+	AgentStatePath = "/var/lib/scav/state.json"
+	LockPath       = StateDir + "/" + statelock.Name
+	cgroupV2Probe  = "/sys/fs/cgroup/cgroup.controllers"
 )
 
 // Defaults for Options.

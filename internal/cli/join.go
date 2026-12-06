@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -31,6 +32,15 @@ func joinCmd(args []string, stdout, stderr io.Writer) int {
 	hook := fs.String("hook", join.DefaultHookPath, "where scav is installed, run by the base spec as the OCI hook")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *server == "" {
 		return badUsage(stderr)
+	}
+	if *ca != "" {
+		// join.json records it for leave, which may run from anywhere.
+		abs, err := filepath.Abs(*ca)
+		if err != nil {
+			fmt.Fprintf(stderr, "join failed: %v\n", err)
+			return 1
+		}
+		*ca = abs
 	}
 	o := join.Options{ServerURL: *server, K3s: *k3s, HookPath: *hook, CAFile: *ca, Stderr: stderr}
 	joinOptions(&o)
@@ -81,10 +91,17 @@ func leaveCmd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "leave failed: %v\n", err)
 		return 1
 	}
-	if len(kept) > 0 {
+	agentState := join.AgentStateKept(o)
+	switch {
+	case len(kept) > 0 && agentState:
+		fmt.Fprintf(stdout, "kept %s, the agent's own state. Remove it if you won't run scav again\n", join.AgentStatePath)
 		fmt.Fprintln(stdout, "left, except what is listed above")
-		return 0
+	case len(kept) > 0:
+		fmt.Fprintln(stdout, "left, except what is listed above")
+	case agentState:
+		fmt.Fprintf(stdout, "left. Kept %s, the agent's own state. Remove it if you won't run scav again.\n", join.AgentStatePath)
+	default:
+		fmt.Fprintln(stdout, "left, the machine is back to how it was")
 	}
-	fmt.Fprintln(stdout, "left, the machine is back to how it was")
 	return 0
 }
