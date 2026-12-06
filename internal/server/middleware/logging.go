@@ -63,3 +63,7 @@ func Logging(logger zerolog.Logger) func(http.Handler) http.Handler {
 func LoggingFunc(logger zerolog.Logger) func(http.Handler) http.Handler {
 	return Logging(logger)
 }
+
+// Unwrap lets http.ResponseController reach the real writer, so flushing and
+// connection upgrades work through this middleware.
+func (rw *responseWriter) Unwrap() http.ResponseWriter { return rw.ResponseWriter }

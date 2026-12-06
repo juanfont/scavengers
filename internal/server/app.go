@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"sync"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/juanfont/scavengers/internal/server/enrol"
 	"github.com/juanfont/scavengers/internal/server/frontend"
 	"github.com/juanfont/scavengers/internal/server/k3s"
+	"github.com/juanfont/scavengers/internal/server/k8sproxy"
 	"github.com/juanfont/scavengers/internal/server/middleware"
 	"github.com/juanfont/scavengers/internal/server/tailnet"
 	"github.com/juanfont/scavengers/internal/server/tasks"
@@ -45,6 +47,9 @@ type Deps struct {
 	Kube kubernetes.Interface
 	// Dynamic is a client of the same API server, for the Kueue objects.
 	Dynamic dynamic.Interface
+	// ProxyTransport reaches the API server for the /k8s/ proxy. It trusts the
+	// API server's CA and presents no client certificate.
+	ProxyTransport http.RoundTripper
 }
 
 // App is scav-server serve: the database, the embedded Headscale, the server's
@@ -79,7 +84,11 @@ func New(config *types.Config) (*App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("k3s dynamic client: %w", err)
 	}
-	return NewWithDeps(config, Deps{K3s: k3s.ExecRunner{Binary: config.K3s.Binary}, Kube: kube, Dynamic: dyn})
+	rt, err := k8sproxy.UpstreamTransport(config.K3s.Kubeconfig)
+	if err != nil {
+		return nil, err
+	}
+	return NewWithDeps(config, Deps{K3s: k3s.ExecRunner{Binary: config.K3s.Binary}, Kube: kube, Dynamic: dyn, ProxyTransport: rt})
 }
 
 // NewWithDeps opens the database. Run starts everything else.
@@ -324,8 +333,33 @@ func (a *App) routes(ctx context.Context, router *mux.Router, store *enrol.Store
 		log.Warn().Msg("No admin yet. Sign in once, then run: scav-server make-admin <email>")
 	}
 
+	if err := a.mountProxy(ctx, router); err != nil {
+		return nil, err
+	}
+
 	frontend.Setup(router, web.FS, "dist")
 	return apiApp, nil
+}
+
+// mountProxy serves the Kubernetes API proxy at /k8s/. It is registered
+// before the frontend's fallback and has no session or CSRF check, since it
+// verifies the bearer token itself.
+func (a *App) mountProxy(ctx context.Context, router *mux.Router) error {
+	verifier, err := k8sproxy.NewOIDCVerifier(ctx, a.config.OIDC.Issuer, a.config.OIDC.CLIClientID, a.config.OIDC.GroupsClaim)
+	if err != nil {
+		return err
+	}
+	// Without a transport, as in tests with fake clients, the proxy trusts only
+	// the system roots, so it cannot reach a k3s API server.
+	rt := a.deps.ProxyTransport
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	upstream := &url.URL{Scheme: "https", Host: a.config.K3s.APIUpstream}
+	tokens := k8sproxy.NewSATokenSource(a.deps.Kube, "kube-system", "scav-proxy", time.Hour)
+	teams := func() []types.Team { return a.config.Teams }
+	router.PathPrefix(k8sproxy.Prefix + "/").Handler(k8sproxy.New(upstream, rt, verifier, tokens, teams, log.Logger))
+	return nil
 }
 
 // closeStores closes the task client and the database.

@@ -113,3 +113,7 @@ func MetricsSimple() func(http.Handler) http.Handler {
 		})
 	}
 }
+
+// Unwrap lets http.ResponseController reach the real writer, so flushing and
+// connection upgrades work through this middleware.
+func (rw *metricsResponseWriter) Unwrap() http.ResponseWriter { return rw.ResponseWriter }
