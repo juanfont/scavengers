@@ -9,6 +9,7 @@ import (
 
 	"github.com/juanfont/scavengers/internal/agent/dnat"
 	"github.com/juanfont/scavengers/internal/agent/join"
+	"github.com/juanfont/scavengers/internal/agent/podfw"
 	"github.com/juanfont/scavengers/internal/server/enrol"
 )
 
@@ -41,7 +42,7 @@ func TestScavJoinAndLeave(t *testing.T) {
 		t.Fatal(err)
 	}
 	var warn bytes.Buffer
-	o := join.Options{Root: root, ServerURL: srv.URL, K3s: k3s, Hostname: "gpu-box", Client: srv.Client(), Stderr: &warn, Iptables: dnat.NewFake()}
+	o := join.Options{Root: root, ServerURL: srv.URL, K3s: k3s, Hostname: "gpu-box", Client: srv.Client(), Stderr: &warn, Iptables: dnat.NewFake(), PodFW: podfw.NewFake()}
 
 	st, err := join.Join(t.Context(), o, func() (string, error) { return c.Token, nil })
 	if err != nil {

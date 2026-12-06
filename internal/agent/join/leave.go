@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/juanfont/scavengers/internal/agent/dnat"
+	"github.com/juanfont/scavengers/internal/agent/podfw"
 	"github.com/juanfont/scavengers/internal/agent/state"
 	"github.com/juanfont/scavengers/internal/joinproto"
 )
@@ -119,10 +120,10 @@ func recoverState(ctx context.Context, o Options) error {
 }
 
 // clearServerState drops what came from the server in the agent's state
-// file: the Admin hold, NeedsReconcile and LastExchange. Nothing would clear
-// the first two once the machine no longer talks to the server, and a later
-// join starts its silence count from the agent start. Every other hold stays. A missing or
-// corrupt file is left alone, since the agent holds the machine on a
+// file: the Admin and podfw holds, NeedsReconcile and LastExchange. Nothing
+// would clear them once the machine no longer talks to the server or runs
+// k3s, and a later join starts its silence count from the agent start. Every
+// other hold stays. A missing or corrupt file is left alone, since the agent holds the machine on a
 // corrupt one. Failing to save is a warning, and keeps both.
 func clearServerState(o Options) {
 	path := o.path(AgentStatePath)
@@ -131,10 +132,12 @@ func clearServerState(o Options) {
 		return
 	}
 	_, admin := st.Holds[state.Admin]
-	if !admin && !st.NeedsReconcile && st.LastExchange.IsZero() {
+	_, podFW := st.Holds[state.PodFW]
+	if !admin && !podFW && !st.NeedsReconcile && st.LastExchange.IsZero() {
 		return
 	}
 	delete(st.Holds, state.Admin)
+	delete(st.Holds, state.PodFW)
 	st.NeedsReconcile = false
 	st.LastExchange = time.Time{}
 	if err := state.Save(path, st); err != nil {
@@ -143,11 +146,14 @@ func clearServerState(o Options) {
 }
 
 // removeAgentState removes what the agent leaves behind when it stops: its
-// DNAT rule, which it keeps after a crash, and its tailnet state. Either one
-// failing is a warning, since leave must still finish.
+// DNAT rule and pod firewall, which it keeps after a crash, and its tailnet
+// state. Any of them failing is a warning, since leave must still finish.
 func removeAgentState(ctx context.Context, o Options) {
 	if _, err := dnat.Remove(ctx, o.Iptables); err != nil && !errors.Is(err, exec.ErrNotFound) {
 		fmt.Fprintf(o.Stderr, "could not remove the DNAT rule for %s: %v\n", joinproto.APIAddress, err)
+	}
+	if err := podfw.Remove(ctx, o.PodFW); err != nil && !errors.Is(err, exec.ErrNotFound) {
+		fmt.Fprintf(o.Stderr, "could not remove the tenant pod firewall: %v\n", err)
 	}
 	if err := os.RemoveAll(o.path(TailnetDir)); err != nil {
 		fmt.Fprintf(o.Stderr, "could not remove %s: %v\n", TailnetDir, err)

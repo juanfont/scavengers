@@ -49,6 +49,7 @@ import (
 	"github.com/juanfont/scavengers/internal/agent/machine"
 	"github.com/juanfont/scavengers/internal/agent/nriplugin"
 	"github.com/juanfont/scavengers/internal/agent/owner"
+	"github.com/juanfont/scavengers/internal/agent/podfw"
 	"github.com/juanfont/scavengers/internal/agent/proc"
 	"github.com/juanfont/scavengers/internal/agent/reclaim"
 	"github.com/juanfont/scavengers/internal/agent/report"
@@ -100,7 +101,10 @@ type Config struct {
 	// dnat.Exec, and DNATInterval, how often the rule is checked, to 30 s.
 	JoinPath, TailnetDir, K3s, K3sConfig, ForwardAddr string
 	Iptables                                          dnat.Iptables
-	DNATInterval                                      time.Duration
+	// PodFW installs the tenant pod firewall, default podfw.Exec. It is
+	// retried every DNATInterval.
+	PodFW        podfw.Runner
+	DNATInterval time.Duration
 	// IdentityPath is the incarnation key that signs reports, default
 	// identity next to StatePath. ReportInterval is the time between
 	// reports, default 5 s.
@@ -158,6 +162,9 @@ func (c Config) withDefaults() Config {
 	str(&c.K3sConfig, filepath.Join(dir, "k3s-agent.yaml"))
 	str(&c.K3s, join.DefaultK3s)
 	str(&c.ForwardAddr, dnat.ForwardAddr)
+	if c.PodFW == nil {
+		c.PodFW = podfw.Exec{}
+	}
 	if c.Iptables == nil {
 		c.Iptables = dnat.Exec{}
 	}
@@ -305,6 +312,7 @@ func Run(ctx context.Context, c Config) error {
 	// them; a reclaim before this point reports nothing. Run stops it all
 	// before it returns.
 	if isJoined {
+		wg.Go(d.startPodFW(jst))
 		j := startJoined(ctx, c, jst, d.snapshot)
 		var answers <-chan joinproto.ReportAnswer
 		if j.rep != nil {

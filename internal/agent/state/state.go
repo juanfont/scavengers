@@ -24,6 +24,7 @@ const (
 	VerifyFailed     Reason = "verify-failed"
 	GPUUnreadable    Reason = "gpu-unreadable"
 	UnknownState     Reason = "unknown-state"
+	PodFW            Reason = "podfw"
 )
 
 // Hold records one reason the machine is not lent.

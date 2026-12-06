@@ -21,6 +21,7 @@ import (
 	"github.com/juanfont/scavengers/internal/agent/dnat"
 	"github.com/juanfont/scavengers/internal/agent/gpu"
 	"github.com/juanfont/scavengers/internal/agent/join"
+	"github.com/juanfont/scavengers/internal/agent/podfw"
 	"github.com/juanfont/scavengers/internal/agent/reclaim"
 	"github.com/juanfont/scavengers/internal/agent/state"
 	"github.com/juanfont/scavengers/internal/agent/tailnet"
@@ -125,6 +126,7 @@ trap 'echo term >> `+record+`; exit 0' TERM
 while :; do sleep 0.05; done`)
 	ipt := dnat.NewFake()
 	f.cfg.Iptables = ipt
+	f.cfg.PodFW = podfw.NewFake()
 	f.cfg.ForwardAddr = freeAddr(f.t)
 	f.cfg.DNATInterval = 50 * time.Millisecond
 	return ipt, record
@@ -728,4 +730,75 @@ func captureLog(t *testing.T) *lockedBuffer {
 	log.SetOutput(io.MultiWriter(prev, buf))
 	t.Cleanup(func() { log.SetOutput(prev) })
 	return buf
+}
+
+// TestPodFWInstalledBeforeLending checks a joined agent puts the pod
+// firewall in place for its pod range, and that nothing is held.
+func TestPodFWInstalledBeforeLending(t *testing.T) {
+	nodes(t)
+	f := newFixture(t)
+	f.joined()
+	fw := podfw.NewFake()
+	f.cfg.PodFW = fw
+	f.run()
+	rep := f.waitPhase(state.Lending)
+	if len(rep.Holds) != 0 {
+		t.Errorf("holds %v", rep.Holds)
+	}
+	want := "! -s 10.40.1.0/24 -j RETURN"
+	if r := fw.Rules(false); len(r) == 0 || r[0] != want {
+		t.Errorf("rules %q, want %q first", r, want)
+	}
+	if r := fw.Rules(false); !slices.Contains(r, "-d 10.40.1.1/32 -p udp --dport 53 -j ACCEPT") {
+		t.Errorf("no DNS rule to the gateway in %q", r)
+	}
+}
+
+// TestPodFWFailureHoldsThenClears checks a failing install keeps the gate
+// shut with the podfw hold saved, retries, and on success clears that hold
+// and only that one.
+func TestPodFWFailureHoldsThenClears(t *testing.T) {
+	nodes(t)
+	f := newFixture(t)
+	f.joined()
+	fw := podfw.NewFake()
+	fw.SetErr(errors.New("iptables: no permission"))
+	f.cfg.PodFW = fw
+	f.persist(state.Pause)
+	f.run()
+
+	rep := f.do(api.OpStatus)
+	if rep.Phase != string(state.Quarantined) || !slices.Contains(rep.Holds, string(state.PodFW)) {
+		t.Fatalf("status %+v, want quarantined with podfw", rep)
+	}
+	st, err := state.Load(f.cfg.StatePath)
+	must(t, err)
+	if _, ok := st.Holds[state.PodFW]; !ok {
+		t.Fatalf("podfw hold not saved: %v", st.Holds)
+	}
+	hc, err := api.Dial(f.cfg.HookSocket)
+	must(t, err)
+	if r, err := hc.Do(api.Request{Op: api.OpAdmit, ID: "c1", Namespace: "team", Pod: "p"}); err != nil || r.OK {
+		t.Fatalf("admit with the pod firewall failed = %+v, %v", r, err)
+	}
+
+	fw.SetErr(nil)
+	eventually(t, "the podfw hold to clear", func() bool {
+		return !slices.Contains(f.do(api.OpStatus).Holds, string(state.PodFW))
+	})
+	rep = f.do(api.OpStatus)
+	if !slices.Equal(rep.Holds, []string{string(state.Pause)}) {
+		t.Errorf("holds %v after the clear, want only pause", rep.Holds)
+	}
+}
+
+// TestPodFWHoldFromEarlierRunClears checks a podfw hold left in the state
+// file goes once the install works.
+func TestPodFWHoldFromEarlierRunClears(t *testing.T) {
+	nodes(t)
+	f := newFixture(t)
+	f.joined()
+	f.persist(state.PodFW)
+	f.run()
+	f.waitPhase(state.Lending)
 }

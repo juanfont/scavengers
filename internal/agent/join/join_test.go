@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"github.com/juanfont/scavengers/internal/agent/dnat"
+	"github.com/juanfont/scavengers/internal/agent/podfw"
 	"github.com/juanfont/scavengers/internal/agent/state"
 	"github.com/juanfont/scavengers/internal/agent/statelock"
 	"github.com/juanfont/scavengers/internal/joinproto"
@@ -186,6 +188,7 @@ func options(t *testing.T, root string, srv *enrolServer) (Options, *bytes.Buffe
 		Client:    srv.Client(),
 		Stderr:    &warn,
 		Iptables:  dnat.NewFake(),
+		PodFW:     podfw.NewFake(),
 	}, &warn
 }
 
@@ -1171,6 +1174,7 @@ func TestLeaveClearsServerState(t *testing.T) {
 	if err := state.Save(path, state.State{
 		Holds: map[state.Reason]state.Hold{
 			state.Admin: {Since: since, Note: "maintenance"},
+			state.PodFW: {Since: since, Note: "iptables broke"},
 			state.Owner: {Since: since, Note: "reclaim"},
 			state.Pause: {Since: since},
 		},
@@ -1189,9 +1193,69 @@ func TestLeaveClearsServerState(t *testing.T) {
 	if _, ok := st.Holds[state.Admin]; ok || st.NeedsReconcile || !st.LastExchange.IsZero() {
 		t.Fatalf("server state kept: %+v", st)
 	}
+	if _, ok := st.Holds[state.PodFW]; ok {
+		t.Fatalf("podfw hold kept: %+v", st.Holds)
+	}
 	for _, r := range []state.Reason{state.Owner, state.Pause} {
 		if _, ok := st.Holds[r]; !ok {
 			t.Fatalf("%s hold dropped: %+v", r, st.Holds)
 		}
+	}
+}
+
+// TestLeaveRemovesPodFW checks leave takes out the pod firewall chain and
+// its jumps, and that a second leave with nothing left to remove is quiet.
+func TestLeaveRemovesPodFW(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, warn := options(t, root, srv)
+	fw := podfw.NewFake()
+	o.PodFW = fw
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := podfw.Install(context.Background(), fw, netip.MustParsePrefix("10.40.1.0/24"), netip.MustParseAddr("10.40.1.1")); err != nil {
+		t.Fatal(err)
+	}
+	warn.Reset()
+	if _, err := Leave(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if fw.HasChain(false) || fw.HasChain(true) || fw.Jumps(false, "INPUT") != 0 || fw.Jumps(false, "FORWARD") != 0 {
+		t.Error("pod firewall still there")
+	}
+	if warn.Len() != 0 {
+		t.Errorf("warnings: %s", warn.String())
+	}
+
+	// Already gone is no warning. A failing iptables is one, and leave finishes.
+	root = newRoot(t)
+	o, warn = options(t, root, srv)
+	fw = podfw.NewFake()
+	o.PodFW = fw
+	if _, err := Join(context.Background(), o, token("scav_TOKEN2")); err != nil {
+		t.Fatal(err)
+	}
+	warn.Reset()
+	if _, err := Leave(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if warn.Len() != 0 {
+		t.Errorf("warnings with nothing to remove: %s", warn.String())
+	}
+	root = newRoot(t)
+	o, warn = options(t, root, srv)
+	fw = podfw.NewFake()
+	o.PodFW = fw
+	if _, err := Join(context.Background(), o, token("scav_TOKEN3")); err != nil {
+		t.Fatal(err)
+	}
+	fw.SetErr(errors.New("iptables broke"))
+	warn.Reset()
+	if _, err := Leave(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(warn.String(), "pod firewall") {
+		t.Errorf("no warning about the pod firewall: %q", warn.String())
 	}
 }

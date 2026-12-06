@@ -51,6 +51,7 @@ import (
 	"github.com/juanfont/scavengers/deploy/k3s"
 	"github.com/juanfont/scavengers/internal/agent/dnat"
 	"github.com/juanfont/scavengers/internal/agent/gpu"
+	"github.com/juanfont/scavengers/internal/agent/podfw"
 	"github.com/juanfont/scavengers/internal/agent/statelock"
 	"github.com/juanfont/scavengers/internal/joinproto"
 )
@@ -124,6 +125,8 @@ type Options struct {
 	Stderr io.Writer
 	// Iptables removes the agent's DNAT rule on leave. Default dnat.Exec.
 	Iptables dnat.Iptables
+	// PodFW removes the tenant pod firewall on leave. Default podfw.Exec.
+	PodFW podfw.Runner
 	// CgroupRoot and ProcRoot are machine paths. Default /sys/fs/cgroup and
 	// /proc. Leave kills the pods' cgroups under CgroupRoot.
 	CgroupRoot, ProcRoot string
@@ -162,6 +165,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.Iptables == nil {
 		o.Iptables = dnat.Exec{}
+	}
+	if o.PodFW == nil {
+		o.PodFW = podfw.Exec{}
 	}
 	if o.CgroupRoot == "" {
 		o.CgroupRoot = "/sys/fs/cgroup"
