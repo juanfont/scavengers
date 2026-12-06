@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"github.com/juanfont/scavengers/internal/server/types"
+	"k8s.io/apimachinery/pkg/runtime"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	"tailscale.com/envknob"
 )
@@ -97,7 +99,8 @@ type run struct {
 // component is up.
 func startApp(t *testing.T, cfg *types.Config) *run {
 	t.Helper()
-	a, err := NewWithDeps(cfg, Deps{K3s: fakeK3s{}, Kube: fake.NewClientset()})
+	a, err := NewWithDeps(cfg, Deps{K3s: fakeK3s{}, Kube: fake.NewClientset(),
+		Dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +261,8 @@ func TestServePortalBadCert(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.Portal.TLSCert = filepath.Join(t.TempDir(), "missing.pem")
 	cfg.Portal.TLSKey = cfg.Portal.TLSCert
-	a, err := NewWithDeps(cfg, Deps{K3s: fakeK3s{}, Kube: fake.NewClientset()})
+	a, err := NewWithDeps(cfg, Deps{K3s: fakeK3s{}, Kube: fake.NewClientset(),
+		Dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())})
 	if err != nil {
 		t.Fatal(err)
 	}

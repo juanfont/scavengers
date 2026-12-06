@@ -15,6 +15,7 @@ import (
 	"github.com/juanfont/scavengers/internal/joinproto"
 	"github.com/juanfont/scavengers/internal/server/agentapi"
 	"github.com/juanfont/scavengers/internal/server/api"
+	"github.com/juanfont/scavengers/internal/server/controller"
 	"github.com/juanfont/scavengers/internal/server/database"
 	"github.com/juanfont/scavengers/internal/server/enrol"
 	"github.com/juanfont/scavengers/internal/server/frontend"
@@ -26,6 +27,7 @@ import (
 	"github.com/juanfont/scavengers/web"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/rs/zerolog/log"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
 )
@@ -38,13 +40,16 @@ const shutdownTimeout = 10 * time.Second
 type Deps struct {
 	// K3s runs the k3s binary, for bootstrap tokens.
 	K3s k3s.Runner
-	// Kube is the client of the k3s API server, for the binder and retirement.
+	// Kube is the client of the k3s API server, for the binder, retirement and
+	// the controller.
 	Kube kubernetes.Interface
+	// Dynamic is a client of the same API server, for the Kueue objects.
+	Dynamic dynamic.Interface
 }
 
 // App is scav-server serve: the database, the embedded Headscale, the server's
-// tailnet node and its agent API, the binder, the retirer and the portal, in
-// one process.
+// tailnet node and its agent API, the binder, the controller, the retirer and
+// the portal, in one process.
 type App struct {
 	config     *types.Config
 	deps       Deps
@@ -70,13 +75,17 @@ func New(config *types.Config) (*App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("k3s client: %w", err)
 	}
-	return NewWithDeps(config, Deps{K3s: k3s.ExecRunner{Binary: config.K3s.Binary}, Kube: kube})
+	dyn, err := dynamic.NewForConfig(restConfig)
+	if err != nil {
+		return nil, fmt.Errorf("k3s dynamic client: %w", err)
+	}
+	return NewWithDeps(config, Deps{K3s: k3s.ExecRunner{Binary: config.K3s.Binary}, Kube: kube, Dynamic: dyn})
 }
 
 // NewWithDeps opens the database. Run starts everything else.
 func NewWithDeps(config *types.Config, deps Deps) (*App, error) {
-	if deps.K3s == nil || deps.Kube == nil {
-		return nil, errors.New("serve needs a k3s runner and a k3s client")
+	if deps.K3s == nil || deps.Kube == nil || deps.Dynamic == nil {
+		return nil, errors.New("serve needs a k3s runner and k3s clients")
 	}
 	db, err := database.New(config.Database.Path)
 	if err != nil {
@@ -109,11 +118,11 @@ func (a *App) Ready() <-chan struct{} { return a.ready }
 func (a *App) ServerTailnetIP() netip.Addr { return a.serverIP }
 
 // Run starts Headscale, the server's tailnet node, enrolment, the agent API, the
-// binder, the retirer and the portal, in that order, and runs them until ctx ends or one of
-// them stops. It returns nil after ctx ends and an error when a component
-// stopped on its own, so the process exits and its supervisor restarts it. Run
-// closes everything it started, the database included, before it returns. An
-// App runs once.
+// binder, the controller, the retirer and the portal, in that order, and runs
+// them until ctx ends or one of them stops. It returns nil after ctx ends and an
+// error when a component stopped on its own, so the process exits and its
+// supervisor restarts it. Run closes everything it started, the database
+// included, before it returns. An App runs once.
 func (a *App) Run(ctx context.Context) (err error) {
 	defer a.closeStores()
 
@@ -174,7 +183,15 @@ func (a *App) Run(ctx context.Context) (err error) {
 	binder := &k3s.Binder{Client: a.deps.Kube, Store: store, Tokens: tokens}
 	retirer := &enrol.Retirer{Store: store}
 	a.status = agentapi.NewStatus()
-	// Until the controller exists, a report gets an answer that knows nothing
+	ctrl := &controller.Controller{
+		Kube:    a.deps.Kube,
+		Dynamic: a.deps.Dynamic,
+		Store:   store,
+		Reports: a.status,
+		Teams:   a.config.Teams,
+		Classes: a.config.Classes,
+	}
+	// Until the controller answers reports, a report gets an answer that knows nothing
 	// and a reclaim marks no pod.
 	agentAPI := agentapi.Handler(store, a.status, func(context.Context, agentapi.Seen) joinproto.ReportAnswer {
 		return joinproto.ReportAnswer{}
@@ -219,6 +236,7 @@ func (a *App) Run(ctx context.Context) (err error) {
 		return tn.ServeAgentAPI(ctx, agentAPI)
 	})
 	g.Go("binder", binder.Run)
+	g.Go("controller", ctrl.Run)
 	g.Go("retirer", func(ctx context.Context) error {
 		retirer.Run(ctx)
 		return nil

@@ -22,6 +22,8 @@ import (
 	"github.com/juanfont/scavengers/internal/server/database"
 	"github.com/juanfont/scavengers/internal/server/types"
 	"github.com/spf13/viper"
+	"k8s.io/apimachinery/pkg/runtime"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	"tailscale.com/envknob"
 )
@@ -137,7 +139,8 @@ func TestServeStartsEverything(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	app, err := server.NewWithDeps(cfg, server.Deps{K3s: fakeK3s{}, Kube: fake.NewClientset()})
+	app, err := server.NewWithDeps(cfg, server.Deps{K3s: fakeK3s{}, Kube: fake.NewClientset(),
+		Dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())})
 	if err != nil {
 		t.Fatal(err)
 	}
