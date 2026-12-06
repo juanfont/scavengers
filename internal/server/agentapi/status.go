@@ -13,7 +13,9 @@ import (
 type Seen struct {
 	Report joinproto.Report
 	// At is when the server received the report.
-	At          time.Time
+	At time.Time
+	// Incarnation is as it was when the report was stored. It can be retired
+	// since: check the store for its current state.
 	Incarnation enrol.Incarnation
 }
 
@@ -72,17 +74,22 @@ func (s *Status) Changed() <-chan struct{} { return s.changed }
 // incarnation, and returns the report the incarnation now has and whether seen
 // was stored.
 //
-// Seq counts up from 1 per agent start. A Seq at or below the stored one is
-// dropped. Seq 1 above a stored Seq is a restart, and is stored only when it
-// was signed no earlier than the stored report, so a replayed seq 1 from
-// before cannot roll the state back.
+// A report signed before the stored one is dropped, whatever its Seq, so a
+// replayed or delayed report from before an agent restart cannot roll the
+// state back. Signing times are in whole seconds, so an equal time is let
+// through to the Seq rules. Seq counts up from 1 per agent start: a Seq at or
+// below the stored one is dropped, except that seq 1 above a stored Seq is a
+// restart and is stored.
 func (s *Status) put(seen Seen, signedAt time.Time) (Seen, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	id := seen.Incarnation.ID
 	if old, ok := s.last[id]; ok {
+		if signedAt.Before(old.signedAt) {
+			return old.seen, false
+		}
 		seq, oldSeq := seen.Report.Seq, old.seen.Report.Seq
-		restart := seq == 1 && oldSeq > 1 && !signedAt.Before(old.signedAt)
+		restart := seq == 1 && oldSeq > 1
 		if seq <= oldSeq && !restart {
 			return old.seen, false
 		}

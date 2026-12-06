@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -840,5 +842,19 @@ func TestIncarnationByNodePublicKey(t *testing.T) {
 	}
 	if !pub.Equal(ed25519.PublicKey(got.PublicKey)) {
 		t.Fatalf("public key %x, want %x", got.PublicKey, pub)
+	}
+}
+
+// An incarnation's JSON never carries its public key.
+func TestIncarnationJSONHasNoPublicKey(t *testing.T) {
+	b, err := json.Marshal(Incarnation{ID: "i", PublicKey: []byte("secret-key-bytes")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	for _, bad := range []string{"public_key", "PublicKey", base64.StdEncoding.EncodeToString([]byte("secret-key-bytes"))} {
+		if strings.Contains(s, bad) {
+			t.Fatalf("incarnation JSON %s contains %q", s, bad)
+		}
 	}
 }

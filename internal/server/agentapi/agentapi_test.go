@@ -423,3 +423,53 @@ func TestStarted(t *testing.T) {
 		t.Errorf("started %v", s.Started())
 	}
 }
+
+// A report from before a restart, signed earlier than the stored seq 1, is
+// dropped even though its Seq is higher.
+func TestReportFromBeforeRestartDropped(t *testing.T) {
+	n := newNode(t, "scav-a-1", enrol.StateActive)
+	e := newEnv(n)
+	now := time.Now()
+	sign := func(b []byte, at time.Time) http.Header {
+		return joinproto.Sign(n.priv, http.MethodPost, joinproto.ReportPath, b, at)
+	}
+
+	var oldBody []byte
+	var oldSig http.Header
+	for seq := uint64(1); seq <= 20; seq++ {
+		r := report(n.inc.NodeName, seq)
+		if seq == 20 {
+			r.Reclaimed = []joinproto.PodRef{{Namespace: "ns", Name: "p", UID: "u"}}
+		}
+		b := body(t, r)
+		h := sign(b, now.Add(-3*time.Second))
+		if rec := e.post(b, h); rec.Code != http.StatusOK {
+			t.Fatalf("seq %d: code %d", seq, rec.Code)
+		}
+		oldBody, oldSig = b, h
+	}
+	restart := body(t, report(n.inc.NodeName, 1))
+	if rec := e.post(restart, sign(restart, now)); rec.Code != http.StatusOK {
+		t.Fatalf("restart code %d", rec.Code)
+	}
+	if s, _ := e.status.Get(n.inc.ID); s.Report.Seq != 1 {
+		t.Fatalf("stored seq %d after restart, want 1", s.Report.Seq)
+	}
+	<-e.status.Changed()
+	reclaims := len(e.reclaimed)
+
+	if rec := e.post(oldBody, oldSig); rec.Code != http.StatusOK {
+		t.Fatalf("replay code %d, want 200", rec.Code)
+	}
+	if s, _ := e.status.Get(n.inc.ID); s.Report.Seq != 1 {
+		t.Fatalf("stored seq %d after a report from before the restart, want 1", s.Report.Seq)
+	}
+	if len(e.reclaimed) != reclaims {
+		t.Error("onReclaim called for a report from before the restart")
+	}
+	select {
+	case <-e.status.Changed():
+		t.Error("Changed signalled for a report from before the restart")
+	default:
+	}
+}
