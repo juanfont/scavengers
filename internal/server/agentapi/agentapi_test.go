@@ -224,9 +224,13 @@ func TestReportOlderSeqDropped(t *testing.T) {
 		}
 		return s.Report.Seq
 	}
+	// One signing time for every report, so only the Seq rules decide. A
+	// later time would make a lower Seq a restart.
+	at := time.Now()
 	ok := func(r joinproto.Report) {
 		t.Helper()
-		if rec := e.send(t, n, r); rec.Code != http.StatusOK {
+		b := body(t, r)
+		if rec := e.post(b, joinproto.Sign(n.priv, http.MethodPost, joinproto.ReportPath, b, at)); rec.Code != http.StatusOK {
 			t.Fatalf("seq %d: code %d", r.Seq, rec.Code)
 		}
 	}
@@ -513,5 +517,60 @@ func TestReportRestartWithoutSeq1Stored(t *testing.T) {
 	}
 	if s, _ := e.status.Get(n.inc.ID); s.Report.Seq != 2 {
 		t.Fatalf("stored seq %d after a restart that lost seq 1, want 2", s.Report.Seq)
+	}
+}
+
+// A lower Seq signed in the same second as the stored report is dropped.
+func TestReportLowerSeqSameSecondDropped(t *testing.T) {
+	n := newNode(t, "scav-a-1", enrol.StateActive)
+	e := newEnv(n)
+	at := time.Now().Truncate(time.Second)
+	post := func(seq uint64, signed time.Time) {
+		t.Helper()
+		b := body(t, report(n.inc.NodeName, seq))
+		if rec := e.post(b, joinproto.Sign(n.priv, http.MethodPost, joinproto.ReportPath, b, signed)); rec.Code != http.StatusOK {
+			t.Fatalf("seq %d: code %d", seq, rec.Code)
+		}
+	}
+	post(9, at)
+	<-e.status.Changed()
+	post(8, at.Add(900*time.Millisecond))
+	if s, _ := e.status.Get(n.inc.ID); s.Report.Seq != 9 {
+		t.Fatalf("stored seq %d after a lower seq in the same second, want 9", s.Report.Seq)
+	}
+	select {
+	case <-e.status.Changed():
+		t.Error("Changed signalled for a dropped report")
+	default:
+	}
+}
+
+// The stored report sent again, same signature and Seq, is dropped.
+func TestReportExactReplayDropped(t *testing.T) {
+	n := newNode(t, "scav-a-1", enrol.StateActive)
+	e := newEnv(n)
+	r := report(n.inc.NodeName, 4)
+	r.Reclaimed = []joinproto.PodRef{{Namespace: "ns", Name: "p", UID: "u"}}
+	b := body(t, r)
+	h := joinproto.Sign(n.priv, http.MethodPost, joinproto.ReportPath, b, time.Now())
+	if rec := e.post(b, h); rec.Code != http.StatusOK {
+		t.Fatalf("code %d", rec.Code)
+	}
+	<-e.status.Changed()
+	before, _ := e.status.Get(n.inc.ID)
+	reclaims := len(e.reclaimed)
+	if rec := e.post(b, h); rec.Code != http.StatusOK {
+		t.Fatalf("replay code %d, want 200", rec.Code)
+	}
+	if after, _ := e.status.Get(n.inc.ID); !after.At.Equal(before.At) {
+		t.Error("the replay was stored")
+	}
+	if len(e.reclaimed) != reclaims {
+		t.Error("onReclaim called for the replay")
+	}
+	select {
+	case <-e.status.Changed():
+		t.Error("Changed signalled for the replay")
+	default:
 	}
 }
