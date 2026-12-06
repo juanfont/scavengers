@@ -9,6 +9,7 @@ package report
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"log"
 	"sort"
@@ -51,6 +52,10 @@ type Config struct {
 type Reporter struct {
 	cfg Config
 	seq atomic.Uint64
+	// bootID is random per Reporter, so per agent start. The server takes a
+	// new one as a restart and otherwise drops a post whose Seq is not above
+	// the last it stored.
+	bootID string
 
 	// pending holds reclaimed pods until their window ends. Every post made
 	// in the window carries them, periodic ones too, so the server gets
@@ -88,6 +93,7 @@ type pendingPod struct {
 func New(cfg Config) *Reporter {
 	return &Reporter{
 		cfg:     cfg,
+		bootID:  rand.Text(),
 		pending: map[string]pendingPod{},
 		answers: make(chan joinproto.ReportAnswer, 1),
 	}
@@ -234,6 +240,7 @@ func (r *Reporter) send(ctx context.Context) (joinproto.ReportAnswer, error) {
 	}
 	var until time.Time
 	rep.Reclaimed, until, rep.Seq = r.current()
+	rep.BootID = r.bootID
 	if pendingRead != nil {
 		pendingRead(rep.Reclaimed)
 	}

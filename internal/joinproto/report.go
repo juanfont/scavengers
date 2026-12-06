@@ -29,6 +29,9 @@ type Report struct {
 	// Seq counts up per agent start, so the server can drop an older report
 	// that arrives after a newer one.
 	Seq uint64 `json:"seq"`
+	// BootID is random per agent start. A new one tells the server the
+	// agent restarted, so Seq began again.
+	BootID string `json:"boot_id"`
 }
 
 // ReportAnswer is the server's reply to a report.

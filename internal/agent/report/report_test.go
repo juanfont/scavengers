@@ -109,6 +109,28 @@ func TestReporterInterval(t *testing.T) {
 	}
 }
 
+// Every post of one Reporter carries the same BootID, and another Reporter,
+// as after a restart, carries another.
+func TestBootID(t *testing.T) {
+	s1, s2 := &server{}, &server{}
+	start(t, Config{Interval: 20 * time.Millisecond, Snapshot: snapshot, Post: s1.post})
+	start(t, Config{Interval: 20 * time.Millisecond, Snapshot: snapshot, Post: s2.post})
+	p1 := waitPosts(t, s1, 3, 10*time.Second)
+	p2 := waitPosts(t, s2, 1, 10*time.Second)
+	boot := p1[0].rep.BootID
+	if len(boot) < 16 {
+		t.Fatalf("boot id %q is too short", boot)
+	}
+	for i, p := range p1[:3] {
+		if p.rep.BootID != boot {
+			t.Fatalf("post %d has boot id %q, want %q", i, p.rep.BootID, boot)
+		}
+	}
+	if p2[0].rep.BootID == boot {
+		t.Fatalf("two reporters share boot id %q", boot)
+	}
+}
+
 func TestAnswersKeepLatest(t *testing.T) {
 	s := &server{}
 	r := start(t, Config{Interval: 10 * time.Millisecond, Snapshot: snapshot, Post: s.post})

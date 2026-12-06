@@ -574,3 +574,85 @@ func TestReportExactReplayDropped(t *testing.T) {
 	default:
 	}
 }
+
+func bootReport(name, boot string, seq uint64) joinproto.Report {
+	r := report(name, seq)
+	r.BootID = boot
+	return r
+}
+
+// Within one boot a lower Seq is dropped even when it was signed in a later
+// second, as when a periodic post took its Seq before a reclaim post.
+func TestReportReorderedWithinBootDropped(t *testing.T) {
+	n := newNode(t, "scav-a-1", enrol.StateActive)
+	e := newEnv(n)
+	at := time.Now().Truncate(time.Second)
+	post := func(r joinproto.Report, signed time.Time) {
+		t.Helper()
+		b := body(t, r)
+		if rec := e.post(b, joinproto.Sign(n.priv, http.MethodPost, joinproto.ReportPath, b, signed)); rec.Code != http.StatusOK {
+			t.Fatalf("seq %d: code %d", r.Seq, rec.Code)
+		}
+	}
+	post(bootReport(n.inc.NodeName, "boot-1", 9), at)
+	<-e.status.Changed()
+	post(bootReport(n.inc.NodeName, "boot-1", 8), at.Add(2*time.Second))
+	post(bootReport(n.inc.NodeName, "boot-1", 9), at.Add(3*time.Second))
+	if s, _ := e.status.Get(n.inc.ID); s.Report.Seq != 9 || !s.At.Equal(e.answered[0].At) {
+		t.Fatalf("stored seq %d at %v, want the first seq 9", s.Report.Seq, s.At)
+	}
+	select {
+	case <-e.status.Changed():
+		t.Error("Changed signalled for a dropped report")
+	default:
+	}
+}
+
+// A new BootID is a restart, whatever its Seq, as long as it was not signed
+// before the stored report.
+func TestReportNewBootStored(t *testing.T) {
+	n := newNode(t, "scav-a-1", enrol.StateActive)
+	e := newEnv(n)
+	at := time.Now().Truncate(time.Second)
+	post := func(r joinproto.Report, signed time.Time) {
+		t.Helper()
+		b := body(t, r)
+		if rec := e.post(b, joinproto.Sign(n.priv, http.MethodPost, joinproto.ReportPath, b, signed)); rec.Code != http.StatusOK {
+			t.Fatalf("seq %d: code %d", r.Seq, rec.Code)
+		}
+	}
+	post(bootReport(n.inc.NodeName, "boot-1", 50), at)
+	post(bootReport(n.inc.NodeName, "boot-2", 1), at.Add(time.Second))
+	if s, _ := e.status.Get(n.inc.ID); s.Report.BootID != "boot-2" || s.Report.Seq != 1 {
+		t.Fatalf("stored %s seq %d, want boot-2 seq 1", s.Report.BootID, s.Report.Seq)
+	}
+	// Seq 1 was lost and the restart is signed in the same second as the
+	// stored report, with a lower Seq.
+	post(bootReport(n.inc.NodeName, "boot-2", 20), at.Add(time.Second))
+	post(bootReport(n.inc.NodeName, "boot-3", 3), at.Add(time.Second))
+	if s, _ := e.status.Get(n.inc.ID); s.Report.BootID != "boot-3" || s.Report.Seq != 3 {
+		t.Fatalf("stored %s seq %d, want boot-3 seq 3", s.Report.BootID, s.Report.Seq)
+	}
+}
+
+// A report of an earlier boot, signed before the stored one, is dropped
+// though its BootID differs and its Seq is higher.
+func TestReportOldBootReplayDropped(t *testing.T) {
+	n := newNode(t, "scav-a-1", enrol.StateActive)
+	e := newEnv(n)
+	now := time.Now()
+	old := body(t, bootReport(n.inc.NodeName, "boot-1", 40))
+	oldSig := joinproto.Sign(n.priv, http.MethodPost, joinproto.ReportPath, old, now.Add(-10*time.Second))
+	if rec := e.post(old, oldSig); rec.Code != http.StatusOK {
+		t.Fatalf("code %d", rec.Code)
+	}
+	if rec := e.send(t, n, bootReport(n.inc.NodeName, "boot-2", 1)); rec.Code != http.StatusOK {
+		t.Fatalf("code %d", rec.Code)
+	}
+	if rec := e.post(old, oldSig); rec.Code != http.StatusOK {
+		t.Fatalf("replay code %d, want 200", rec.Code)
+	}
+	if s, _ := e.status.Get(n.inc.ID); s.Report.BootID != "boot-2" || s.Report.Seq != 1 {
+		t.Fatalf("stored %s seq %d after a replay of boot-1, want boot-2 seq 1", s.Report.BootID, s.Report.Seq)
+	}
+}

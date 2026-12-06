@@ -74,12 +74,18 @@ func (s *Status) Changed() <-chan struct{} { return s.changed }
 // incarnation, and returns the report the incarnation now has and whether seen
 // was stored.
 //
-// A report signed before the stored one is dropped, whatever its Seq, so a
-// replayed or delayed report from before an agent restart cannot roll the
-// state back. Signing times are in whole seconds, so an equal time is let
-// through to the Seq rules. Seq counts up from 1 per agent start: a Seq at or
-// below the stored one is dropped, except that seq 1 above a stored Seq, or a
-// lower Seq signed after the stored report, is a restart and is stored.
+// A report signed before the stored one is dropped, whatever its BootID or
+// Seq, so a replayed or delayed report from before an agent restart cannot
+// roll the state back. Signing times are in whole seconds, so an equal time
+// is let through to the rules below.
+//
+// A BootID other than the stored one is a restart and is stored. Within one
+// BootID a Seq at or below the stored one is dropped, whenever it was signed.
+//
+// A report without a BootID follows Seq alone. Seq counts up from 1 per agent
+// start: a Seq at or below the stored one is dropped, except that seq 1 above
+// a stored Seq, or a lower Seq signed after the stored report, is a restart
+// and is stored.
 func (s *Status) put(seen Seen, signedAt time.Time) (Seen, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -89,9 +95,13 @@ func (s *Status) put(seen Seen, signedAt time.Time) (Seen, bool) {
 			return old.seen, false
 		}
 		seq, oldSeq := seen.Report.Seq, old.seen.Report.Seq
-		// Seq 1 may be lost to a post that failed, so a later signing time
-		// with a lower Seq is a restart too.
-		restart := (seq == 1 && oldSeq > 1) || signedAt.After(old.signedAt)
+		boot := seen.Report.BootID
+		restart := boot != "" && boot != old.seen.Report.BootID
+		if boot == "" {
+			// Seq 1 may be lost to a post that failed, so a later signing
+			// time with a lower Seq is a restart too.
+			restart = (seq == 1 && oldSeq > 1) || signedAt.After(old.signedAt)
+		}
 		if seq <= oldSeq && !restart {
 			return old.seen, false
 		}
