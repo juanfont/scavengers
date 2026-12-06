@@ -1,0 +1,690 @@
+package join
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/juanfont/scavengers/internal/joinproto"
+)
+
+// enrolServer is a stand-in for scav-server's /api/enrol and /api/leave. It
+// checks every signature with joinproto.Verify, as the real handlers do.
+type enrolServer struct {
+	*httptest.Server
+	mu sync.Mutex
+	// keys maps node name to the public key it enrolled with.
+	keys   map[string]ed25519.PublicKey
+	tokens []string
+	leaves []joinproto.LeaveRequest
+	// dropAfterEnrol records the enrolment and then drops the connection
+	// without an answer, as a server dying mid-request would.
+	dropAfterEnrol bool
+	// refuse answers every enrol with 403.
+	refuse bool
+	seq    int
+	bad    []string
+}
+
+func newEnrolServer(t *testing.T) *enrolServer {
+	t.Helper()
+	s := &enrolServer{keys: map[string]ed25519.PublicKey{}}
+	s.Server = httptest.NewTLSServer(http.HandlerFunc(s.serve))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func (s *enrolServer) fail(format string, args ...any) {
+	s.bad = append(s.bad, fmt.Sprintf(format, args...))
+}
+
+func (s *enrolServer) serve(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	body, _ := io.ReadAll(r.Body)
+	switch {
+	case r.Method == http.MethodPost && r.URL.Path == "/api/enrol":
+		var req joinproto.EnrolRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			s.fail("enrol body: %v", err)
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if err := joinproto.Verify(req.PublicKey, r.Header, r.Method, r.URL.EscapedPath(), body, time.Now()); err != nil {
+			s.fail("enrol signature: %v", err)
+			http.Error(w, "request not signed by its public key", http.StatusBadRequest)
+			return
+		}
+		if s.refuse {
+			http.Error(w, "join token not valid", http.StatusForbidden)
+			return
+		}
+		s.tokens = append(s.tokens, req.Token)
+		s.seq++
+		name := fmt.Sprintf("scav-m1-%d", s.seq)
+		s.keys[name] = req.PublicKey
+		if s.dropAfterEnrol {
+			c, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				c.Close()
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(joinproto.EnrolResponse{
+			MachineID:       "m1",
+			NodeName:        name,
+			PodCIDR:         fmt.Sprintf("10.40.%d.0/24", s.seq),
+			TailnetKey:      "tskey-test",
+			ServerTailnetIP: "100.64.0.1",
+			K3sToken:        fmt.Sprintf("K10abc::server:tok%d", s.seq),
+			APIAddress:      joinproto.APIAddress,
+		})
+	case r.Method == http.MethodPost && r.URL.Path == "/api/leave":
+		var req joinproto.LeaveRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			s.fail("leave body: %v", err)
+			http.Error(w, "not signed by a known incarnation", http.StatusUnauthorized)
+			return
+		}
+		pub, ok := s.keys[req.NodeName]
+		if !ok {
+			s.fail("leave for unknown node %q", req.NodeName)
+			http.Error(w, "not signed by a known incarnation", http.StatusUnauthorized)
+			return
+		}
+		if err := joinproto.Verify(pub, r.Header, r.Method, r.URL.EscapedPath(), body, time.Now()); err != nil {
+			s.fail("leave signature: %v", err)
+			http.Error(w, "not signed by a known incarnation", http.StatusUnauthorized)
+			return
+		}
+		s.leaves = append(s.leaves, req)
+		json.NewEncoder(w).Encode(map[string]string{"node_name": req.NodeName, "state": "retired"})
+	default:
+		s.fail("unexpected %s %s", r.Method, r.URL.Path)
+		http.NotFound(w, r)
+	}
+}
+
+func (s *enrolServer) check(t *testing.T) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, b := range s.bad {
+		t.Error(b)
+	}
+}
+
+// newRoot is a machine root with cgroup v2.
+func newRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "sys/fs/cgroup/cgroup.controllers"), "cpu memory pids\n")
+	return root
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fakeK3s is a k3s binary that only answers --version.
+func fakeK3s(t *testing.T, version string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "k3s")
+	script := fmt.Sprintf("#!/bin/sh\necho 'k3s version %s (0123abcd)'\necho 'go version go1.27.4'\n", version)
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func options(t *testing.T, root string, srv *enrolServer) (Options, *bytes.Buffer) {
+	t.Helper()
+	var warn bytes.Buffer
+	return Options{
+		Root:      root,
+		ServerURL: srv.URL,
+		K3s:       fakeK3s(t, K3sVersion),
+		Hostname:  "gpu-box",
+		Client:    srv.Client(),
+		Stderr:    &warn,
+	}, &warn
+}
+
+func token(s string) func() (string, error) {
+	return func() (string, error) { return s, nil }
+}
+
+// snapshot describes every path under root: kind, mode and content or target.
+func snapshot(t *testing.T, root string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, p)
+		if rel == "." {
+			return nil
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		desc := info.Mode().String()
+		switch {
+		case info.Mode()&fs.ModeSymlink != 0:
+			target, _ := os.Readlink(p)
+			desc += " -> " + target
+		case info.Mode().IsRegular():
+			b, _ := os.ReadFile(p)
+			desc += " " + string(b)
+		}
+		out["/"+rel] = desc
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func diffSnapshots(t *testing.T, before, after map[string]string) {
+	t.Helper()
+	for p, d := range before {
+		if a, ok := after[p]; !ok {
+			t.Errorf("%s was removed", p)
+		} else if a != d {
+			t.Errorf("%s changed: %q, was %q", p, a, d)
+		}
+	}
+	for p := range after {
+		if _, ok := before[p]; !ok {
+			t.Errorf("%s was left behind", p)
+		}
+	}
+}
+
+func readManifest(t *testing.T, root string) Manifest {
+	t.Helper()
+	m, err := LoadManifest(filepath.Join(root, ManifestPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func TestJoinWritesManifest(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, warn := options(t, root, srv)
+	before := snapshot(t, root)
+
+	st, err := Join(context.Background(), o, token("scav_TOKEN1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.check(t)
+	if st.NodeName != "scav-m1-1" || st.ServerURL != srv.URL || st.JoinedAt.IsZero() {
+		t.Fatalf("state = %+v", st)
+	}
+
+	m := readManifest(t, root)
+	listed := map[string]bool{}
+	for _, e := range m.Entries {
+		listed[e.Path] = true
+	}
+	after := snapshot(t, root)
+	for p := range after {
+		if _, ok := before[p]; ok || p == ManifestPath {
+			continue
+		}
+		if !listed[p] {
+			t.Errorf("%s written but not in install.json", p)
+		}
+	}
+	for _, p := range []string{IdentityPath, StatePath, DropInPath, BaseSpecPath, CNIConfPath, CNIBinPath, K3sConfigPath, "/etc/scav", "/etc/cni/net.d"} {
+		if !listed[p] {
+			t.Errorf("%s not in install.json", p)
+		}
+	}
+
+	read := func(p string) string {
+		b, err := os.ReadFile(filepath.Join(root, p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	k3s := read(K3sConfigPath)
+	for _, want := range []string{`server: "https://198.18.0.1:6443"`, `token: "K10abc::server:tok1"`, `node-name: "scav-m1-1"`} {
+		if !strings.Contains(k3s, want) {
+			t.Errorf("k3s config lacks %s:\n%s", want, k3s)
+		}
+	}
+	if strings.Contains(k3s, "node-label") {
+		t.Errorf("k3s config sets labels:\n%s", k3s)
+	}
+	var conf struct {
+		Plugins []struct {
+			Type      string `json:"type"`
+			Bridge    string `json:"bridge"`
+			IsGateway bool   `json:"isGateway"`
+			IPMasq    bool   `json:"ipMasq"`
+			Hairpin   bool   `json:"hairpinMode"`
+			IPAM      struct {
+				Type   string `json:"type"`
+				Ranges [][]struct {
+					Subnet string `json:"subnet"`
+				} `json:"ranges"`
+			} `json:"ipam"`
+		} `json:"plugins"`
+	}
+	if err := json.Unmarshal([]byte(read(CNIConfPath)), &conf); err != nil {
+		t.Fatal(err)
+	}
+	if len(conf.Plugins) != 2 || conf.Plugins[0].Type != "bridge" || conf.Plugins[0].Bridge != "cni0" ||
+		!conf.Plugins[0].IsGateway || !conf.Plugins[0].IPMasq || !conf.Plugins[0].Hairpin ||
+		conf.Plugins[0].IPAM.Type != "host-local" || conf.Plugins[0].IPAM.Ranges[0][0].Subnet != "10.40.1.0/24" ||
+		conf.Plugins[1].Type != "portmap" {
+		t.Errorf("CNI config = %+v", conf)
+	}
+	if target, err := os.Readlink(filepath.Join(root, CNIBinPath)); err != nil || target != CNIBinTarget {
+		t.Errorf("CNI bin link = %q, %v", target, err)
+	}
+	var spec struct {
+		Hooks struct {
+			CreateRuntime []struct {
+				Path string   `json:"path"`
+				Args []string `json:"args"`
+			} `json:"createRuntime"`
+		} `json:"hooks"`
+	}
+	if err := json.Unmarshal([]byte(read(BaseSpecPath)), &spec); err != nil {
+		t.Fatal(err)
+	}
+	if len(spec.Hooks.CreateRuntime) != 1 || spec.Hooks.CreateRuntime[0].Path != DefaultHookPath {
+		t.Errorf("base spec hooks = %+v", spec.Hooks)
+	}
+	if !strings.Contains(warn.String(), "scav is not at "+DefaultHookPath) {
+		t.Errorf("no warning about the missing hook binary: %q", warn.String())
+	}
+	if !strings.Contains(read(DropInPath), `base_runtime_spec = "/etc/scav/base-spec.json"`) {
+		t.Errorf("drop-in = %s", read(DropInPath))
+	}
+	for _, p := range []string{IdentityPath, StatePath, ManifestPath, K3sConfigPath} {
+		info, err := os.Stat(filepath.Join(root, p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("%s mode %v, want 0600", p, info.Mode().Perm())
+		}
+	}
+}
+
+func TestJoinHookPathFlag(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, _ := options(t, root, srv)
+	o.HookPath = "/usr/local/bin/scav"
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(root, BaseSpecPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"/usr/local/bin/scav"`) || strings.Contains(string(b), DefaultHookPath) {
+		t.Errorf("base spec does not use the hook path flag")
+	}
+}
+
+func TestEnrolRequestSigned(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, _ := options(t, root, srv)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	srv.check(t)
+	priv, err := LoadIdentity(filepath.Join(root, IdentityPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !priv.Public().(ed25519.PublicKey).Equal(srv.keys["scav-m1-1"]) {
+		t.Fatal("identity on disk is not the key that enrolled")
+	}
+	if len(srv.tokens) != 1 || srv.tokens[0] != "scav_TOKEN1" {
+		t.Fatalf("tokens = %v", srv.tokens)
+	}
+}
+
+func TestEnrolRefused(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	srv.refuse = true
+	o, warn := options(t, root, srv)
+	_, err := Join(context.Background(), o, token("scav_SECRET"))
+	if err == nil {
+		t.Fatal("join succeeded")
+	}
+	msg := err.Error() + warn.String()
+	if !strings.Contains(msg, "join token not valid") || !strings.Contains(msg, "scav leave") || !strings.Contains(msg, IdentityPath) {
+		t.Errorf("error = %q", msg)
+	}
+	if strings.Contains(msg, "SECRET") {
+		t.Errorf("token printed: %q", msg)
+	}
+	if _, err := os.Stat(filepath.Join(root, StatePath)); !os.IsNotExist(err) {
+		t.Errorf("join.json written after a refused enrol: %v", err)
+	}
+}
+
+func TestLeaveRemovesOnlyManifest(t *testing.T) {
+	root := newRoot(t)
+	// Things that were here before join, in the directories join writes to.
+	writeFile(t, filepath.Join(root, "etc/cni/net.d/99-other.conflist"), "{}")
+	writeFile(t, filepath.Join(root, "var/lib/scav/state.json"), `{"owner":true}`)
+	writeFile(t, filepath.Join(root, "etc/hosts"), "127.0.0.1 localhost\n")
+	srv := newEnrolServer(t)
+	o, _ := options(t, root, srv)
+	before := snapshot(t, root)
+
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	kept, err := Leave(context.Background(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(kept) != 0 {
+		t.Errorf("kept = %v", kept)
+	}
+	srv.check(t)
+	diffSnapshots(t, before, snapshot(t, root))
+}
+
+func TestLeaveLeavesExistingCNIBin(t *testing.T) {
+	root := newRoot(t)
+	writeFile(t, filepath.Join(root, "opt/cni/bin/bridge"), "elf")
+	srv := newEnrolServer(t)
+	o, _ := options(t, root, srv)
+	before := snapshot(t, root)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range readManifest(t, root).Entries {
+		if strings.HasPrefix(e.Path, "/opt/cni") {
+			t.Errorf("recorded %s although /opt/cni/bin existed", e.Path)
+		}
+	}
+	if _, err := Leave(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	diffSnapshots(t, before, snapshot(t, root))
+}
+
+func TestJoinAgainAfterHalfJoin(t *testing.T) {
+	root := newRoot(t)
+	writeFile(t, filepath.Join(root, "etc/cni/net.d/99-other.conflist"), "{}")
+	before := snapshot(t, root)
+
+	dying := newEnrolServer(t)
+	dying.dropAfterEnrol = true
+	o, _ := options(t, root, dying)
+	_, err := Join(context.Background(), o, token("scav_TOKEN1"))
+	if err == nil {
+		t.Fatal("join succeeded against a server that died")
+	}
+	if !strings.Contains(err.Error(), "scav leave") {
+		t.Errorf("error does not say to run scav leave: %v", err)
+	}
+	dying.check(t)
+
+	srv := newEnrolServer(t)
+	o.ServerURL, o.Client = srv.URL, srv.Client()
+	st, err := Join(context.Background(), o, token("scav_TOKEN2"))
+	if err != nil {
+		t.Fatalf("join after a half join: %v", err)
+	}
+	srv.check(t)
+	priv, err := LoadIdentity(filepath.Join(root, IdentityPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if priv.Public().(ed25519.PublicKey).Equal(dying.keys["scav-m1-1"]) {
+		t.Error("second join reused the first attempt's key")
+	}
+
+	if _, err := Leave(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	srv.check(t)
+	if len(srv.leaves) != 1 || srv.leaves[0].NodeName != st.NodeName {
+		t.Errorf("leaves = %+v", srv.leaves)
+	}
+	diffSnapshots(t, before, snapshot(t, root))
+}
+
+func TestLeaveAfterHalfJoin(t *testing.T) {
+	root := newRoot(t)
+	before := snapshot(t, root)
+	srv := newEnrolServer(t)
+	srv.dropAfterEnrol = true
+	o, _ := options(t, root, srv)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err == nil {
+		t.Fatal("join succeeded")
+	}
+	if _, err := Leave(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	diffSnapshots(t, before, snapshot(t, root))
+}
+
+func TestPreflightRefusesBeforeChanges(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, root string, o *Options)
+		want  string
+	}{
+		{"no k3s", func(t *testing.T, root string, o *Options) {
+			o.K3s = filepath.Join(t.TempDir(), "k3s")
+		}, "k3s"},
+		{"wrong k3s", func(t *testing.T, root string, o *Options) {
+			o.K3s = fakeK3s(t, "v1.36.0+k3s1")
+		}, K3sVersion},
+		{"cgroup v1", func(t *testing.T, root string, o *Options) {
+			os.Remove(filepath.Join(root, "sys/fs/cgroup/cgroup.controllers"))
+		}, "cgroup v2"},
+		{"joined", func(t *testing.T, root string, o *Options) {
+			writeFile(t, filepath.Join(root, StatePath), "{}")
+		}, "scav leave"},
+		{"foreign file", func(t *testing.T, root string, o *Options) {
+			writeFile(t, filepath.Join(root, CNIConfPath), "{}")
+		}, CNIConfPath},
+		{"plain url", func(t *testing.T, root string, o *Options) {
+			o.ServerURL = strings.Replace(o.ServerURL, "https://", "http://", 1)
+		}, "https"},
+		{"url with a path", func(t *testing.T, root string, o *Options) {
+			o.ServerURL += "/scav"
+		}, "path"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			root := newRoot(t)
+			srv := newEnrolServer(t)
+			o, _ := options(t, root, srv)
+			c.setup(t, root, &o)
+			before := snapshot(t, root)
+			asked := false
+			_, err := Join(context.Background(), o, func() (string, error) {
+				asked = true
+				return "scav_TOKEN1", nil
+			})
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want it to mention %q", err, c.want)
+			}
+			if asked {
+				t.Error("token asked for before preflight passed")
+			}
+			if len(srv.tokens) != 0 {
+				t.Error("server contacted")
+			}
+			diffSnapshots(t, before, snapshot(t, root))
+		})
+	}
+}
+
+func TestLeaveSigned(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, _ := options(t, root, srv)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Leave(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	srv.check(t)
+	if len(srv.leaves) != 1 || srv.leaves[0].NodeName != "scav-m1-1" {
+		t.Fatalf("leaves = %+v", srv.leaves)
+	}
+}
+
+func TestLeaveKeepsEditedFile(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, _ := options(t, root, srv)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	edited := filepath.Join(root, CNIConfPath)
+	if err := os.WriteFile(edited, []byte(`{"edited":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	kept, err := Leave(context.Background(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(kept) != 1 || kept[0] != CNIConfPath {
+		t.Errorf("kept = %v", kept)
+	}
+	if b, err := os.ReadFile(edited); err != nil || string(b) != `{"edited":true}` {
+		t.Errorf("edited file = %q, %v", b, err)
+	}
+	for _, p := range []string{K3sConfigPath, BaseSpecPath, StatePath, IdentityPath, ManifestPath} {
+		if _, err := os.Lstat(filepath.Join(root, p)); !os.IsNotExist(err) {
+			t.Errorf("%s still there: %v", p, err)
+		}
+	}
+}
+
+func TestLeaveRefusesWhileAgentRuns(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, _ := options(t, root, srv)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(root, DefaultOwnerSocket)
+	if err := os.MkdirAll(filepath.Dir(sock), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	before := snapshot(t, root)
+	if _, err := Leave(context.Background(), o); err == nil || !strings.Contains(err.Error(), "stop") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(srv.leaves) != 0 {
+		t.Error("told the server while the agent runs")
+	}
+	diffSnapshots(t, before, snapshot(t, root))
+}
+
+func TestLeaveServerDown(t *testing.T) {
+	root := newRoot(t)
+	before := snapshot(t, root)
+	srv := newEnrolServer(t)
+	o, warn := options(t, root, srv)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	srv.Close()
+	if _, err := Leave(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(warn.String(), "portal") {
+		t.Errorf("no warning to retire from the portal: %q", warn.String())
+	}
+	diffSnapshots(t, before, snapshot(t, root))
+}
+
+func TestLeaveCorruptManifest(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, _ := options(t, root, srv)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ManifestPath), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshot(t, root)
+	if _, err := Leave(context.Background(), o); err == nil {
+		t.Fatal("leave ran on a corrupt install.json")
+	}
+	diffSnapshots(t, before, snapshot(t, root))
+}
+
+func TestStateRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "join.json")
+	want := State{
+		EnrolResponse: joinproto.EnrolResponse{NodeName: "scav-m1-1", PodCIDR: "10.40.1.0/24"},
+		ServerURL:     "https://scav.example.com",
+		JoinedAt:      time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC),
+	}
+	if err := want.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %v, %v", info.Mode().Perm(), err)
+	}
+	if err := os.WriteFile(path, []byte("null"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("null state loaded")
+	}
+}

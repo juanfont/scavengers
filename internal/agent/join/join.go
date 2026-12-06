@@ -1,0 +1,615 @@
+// Package join is scav join and scav leave.
+//
+// scav join trades a single use join token at scav-server for what the machine
+// needs to join the cluster, and writes the machine's side of it. scav leave
+// tells the server and removes exactly what join wrote. Both run as root on
+// someone's machine, so join records every file, symlink and directory it
+// creates in /var/lib/scav/install.json before creating it, and leave removes
+// only what that file lists.
+//
+// Files join writes:
+//
+//	/var/lib/scav/identity        the incarnation's Ed25519 private key, the raw 32 byte seed, 0600
+//	/var/lib/scav/join.json       State, 0600
+//	/var/lib/scav/k3s-agent.yaml  k3s agent config: server, token and node name, 0600
+//	/etc/scav/base-spec.json      containerd's default spec with the Scav hook
+//	/var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d/scav-gate.toml
+//	                              containerd drop-in that points runc at the base spec
+//	/etc/cni/net.d/10-scav-island.conflist
+//	                              island CNI: bridge cni0 and host-local on the pod range
+//	/opt/cni/bin                  symlink to k3s's CNI plugins, only if /opt/cni/bin is absent
+//
+// plus any directory above them that was missing. The base spec runs
+// /opt/scav/bin/scav hook on every container start, so scav must be installed
+// there, or at the path given with --hook. Without it no container starts.
+package join
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/juanfont/scavengers/deploy/k3s"
+	"github.com/juanfont/scavengers/internal/joinproto"
+)
+
+// Paths on the machine. Options.Root is put in front of each.
+const (
+	StatePath     = "/var/lib/scav/join.json"
+	IdentityPath  = "/var/lib/scav/identity"
+	ManifestPath  = "/var/lib/scav/install.json"
+	K3sConfigPath = "/var/lib/scav/k3s-agent.yaml"
+	DropInPath    = "/var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d/scav-gate.toml"
+	BaseSpecPath  = "/etc/scav/base-spec.json"
+	CNIConfPath   = "/etc/cni/net.d/10-scav-island.conflist"
+	CNIBinPath    = "/opt/cni/bin"
+	CNIBinTarget  = "/var/lib/rancher/k3s/data/cni"
+	cgroupV2Probe = "/sys/fs/cgroup/cgroup.controllers"
+)
+
+// Defaults for Options.
+const (
+	DefaultHookPath    = "/opt/scav/bin/scav"
+	DefaultK3s         = "/usr/local/bin/k3s"
+	DefaultOwnerSocket = "/run/scav/agent.sock"
+)
+
+// K3sVersion is the only k3s join accepts.
+const K3sVersion = "v1.37.3+k3s1"
+
+// ClusterCIDR holds every pod range the server hands out.
+var ClusterCIDR = netip.MustParsePrefix("10.40.0.0/13")
+
+var (
+	nodeNameRE = regexp.MustCompile(`^scav-[a-z0-9]{1,40}-[0-9]{1,9}$`)
+	hostnameRE = regexp.MustCompile(`^[A-Za-z0-9.-]{1,253}$`)
+)
+
+// Options configure Join and Leave.
+type Options struct {
+	// Root is put in front of every machine path. Empty means /. Tests use a
+	// temp dir.
+	Root string
+	// ServerURL is the portal's HTTPS address, with no path.
+	ServerURL string
+	// K3s is the k3s binary, an absolute path used as is. Default DefaultK3s.
+	K3s string
+	// HookPath is where the base spec runs scav hook from. Default
+	// DefaultHookPath.
+	HookPath string
+	// Hostname is sent to the server for admins to see. Default os.Hostname.
+	// One the server would refuse is sent empty.
+	Hostname string
+	// OwnerSocket is the agent's owner socket, a machine path. leave refuses
+	// while it answers. Default DefaultOwnerSocket.
+	OwnerSocket string
+	// Client talks to the server. Default a client with a 30 s timeout that
+	// follows no redirects.
+	Client *http.Client
+	// Stderr gets warnings. Default discards them.
+	Stderr io.Writer
+}
+
+func (o Options) withDefaults() Options {
+	if o.Root == "" {
+		o.Root = "/"
+	}
+	if o.K3s == "" {
+		o.K3s = DefaultK3s
+	}
+	if o.HookPath == "" {
+		o.HookPath = DefaultHookPath
+	}
+	if o.OwnerSocket == "" {
+		o.OwnerSocket = DefaultOwnerSocket
+	}
+	if o.Client == nil {
+		o.Client = &http.Client{
+			Timeout: 30 * time.Second,
+			// The signature covers the path, so a redirect cannot be followed.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+	}
+	if o.Stderr == nil {
+		o.Stderr = io.Discard
+	}
+	return o
+}
+
+// path is p on the machine under Root.
+func (o Options) path(p string) string { return filepath.Join(o.Root, p) }
+
+// State is join.json: what enrolment returned and where it came from. The agent
+// reads it to come up.
+type State struct {
+	joinproto.EnrolResponse
+	// ServerURL is the portal address join enrolled with.
+	ServerURL string `json:"server_url"`
+	// IncarnationID is the server's id for this install. The enrol answer does
+	// not carry it today, so it stays empty and leave names the node instead.
+	IncarnationID string    `json:"incarnation_id,omitempty"`
+	JoinedAt      time.Time `json:"joined_at"`
+}
+
+// Load reads join.json. A missing file returns an error satisfying
+// errors.Is(err, os.ErrNotExist); a corrupt one returns a different error.
+func Load(path string) (State, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return State{}, err
+	}
+	var s *State
+	if err := json.Unmarshal(b, &s); err != nil {
+		return State{}, fmt.Errorf("corrupt %s: %w", path, err)
+	}
+	if s == nil {
+		return State{}, fmt.Errorf("corrupt %s: null document", path)
+	}
+	return *s, nil
+}
+
+// Save writes join.json atomically, mode 0600. The directory must exist.
+func (s State) Save(path string) error {
+	b, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWrite(path, b, 0o600)
+}
+
+// LoadIdentity reads the incarnation key: a file of exactly the 32 byte seed.
+func LoadIdentity(path string) (ed25519.PrivateKey, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(b) != ed25519.SeedSize {
+		return nil, fmt.Errorf("%s is not a %d byte Ed25519 seed", path, ed25519.SeedSize)
+	}
+	return ed25519.NewKeyFromSeed(b), nil
+}
+
+// Join checks the machine, then asks readToken for the join token, enrols and
+// writes the machine's side. It changes nothing until preflight passes. When it
+// fails after that, its error names what it left and says to run scav leave.
+func Join(ctx context.Context, o Options, readToken func() (string, error)) (State, error) {
+	o = o.withDefaults()
+	m, err := Preflight(ctx, o)
+	if err != nil {
+		return State{}, err
+	}
+	tok, err := readToken()
+	if err != nil {
+		return State{}, fmt.Errorf("reading the join token: %w", err)
+	}
+	tok = strings.TrimSpace(tok)
+	if err := checkToken(tok); err != nil {
+		return State{}, err
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return State{}, err
+	}
+
+	w := &writer{o: o, m: m}
+	st, err := w.join(ctx, tok, pub, priv)
+	if err != nil {
+		return State{}, w.halfJoined(err)
+	}
+	if _, err := os.Stat(o.path(o.HookPath)); err != nil {
+		fmt.Fprintf(o.Stderr, "scav is not at %s, install it there before k3s starts, no container starts without it\n", o.HookPath)
+	}
+	return st, nil
+}
+
+// Preflight checks the machine before join changes anything: a valid server
+// address, cgroup v2, the pinned k3s, not joined already, and no file in the
+// way that join did not write. It returns install.json as it stands, empty if
+// there is none.
+func Preflight(ctx context.Context, o Options) (Manifest, error) {
+	o = o.withDefaults()
+	if _, err := serverURL(o.ServerURL); err != nil {
+		return Manifest{}, err
+	}
+	if !filepath.IsAbs(o.HookPath) || filepath.Clean(o.HookPath) != o.HookPath {
+		return Manifest{}, fmt.Errorf("hook path %q must be absolute", o.HookPath)
+	}
+	if _, err := os.Stat(o.path(cgroupV2Probe)); err != nil {
+		return Manifest{}, fmt.Errorf("this machine needs cgroup v2: %w", err)
+	}
+	if err := checkK3s(ctx, o.K3s); err != nil {
+		return Manifest{}, err
+	}
+	if _, err := os.Lstat(o.path(StatePath)); err == nil {
+		return Manifest{}, errors.New("this machine has joined already, run scav leave first")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Manifest{}, err
+	}
+	m, err := LoadManifest(o.path(ManifestPath))
+	if errors.Is(err, os.ErrNotExist) {
+		m = Manifest{}
+	} else if err != nil {
+		return Manifest{}, err
+	}
+	for _, p := range []string{IdentityPath, K3sConfigPath, BaseSpecPath, DropInPath, CNIConfPath} {
+		if _, err := os.Lstat(o.path(p)); err == nil && !m.has(p) {
+			return Manifest{}, fmt.Errorf("%s exists and scav did not write it, move it away first", p)
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return Manifest{}, err
+		}
+	}
+	return m, nil
+}
+
+// serverURL checks that raw is an https address with no path, and returns it
+// without a trailing slash.
+func serverURL(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || raw == "" {
+		return "", fmt.Errorf("server address %q is not a URL", raw)
+	}
+	if u.Scheme != "https" || u.Host == "" {
+		return "", fmt.Errorf("server address %q must be https://host", raw)
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return "", fmt.Errorf("server address %q must have no path, the server answers at /api/enrol", raw)
+	}
+	return "https://" + u.Host, nil
+}
+
+func checkK3s(ctx context.Context, bin string) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "--version").Output()
+	if err != nil {
+		return fmt.Errorf("k3s %s not found or not working, install k3s %s or point --k3s at it: %w", bin, K3sVersion, err)
+	}
+	line, _, _ := strings.Cut(string(out), "\n")
+	fields := strings.Fields(line)
+	if len(fields) < 3 || fields[0] != "k3s" || fields[1] != "version" {
+		return fmt.Errorf("k3s %s gave no version, want %s", bin, K3sVersion)
+	}
+	if fields[2] != K3sVersion {
+		return fmt.Errorf("k3s %s is %s, want %s", bin, fields[2], K3sVersion)
+	}
+	return nil
+}
+
+func checkToken(tok string) error {
+	if tok == "" {
+		return errors.New("no join token given")
+	}
+	if len(tok) > 256 || strings.ContainsFunc(tok, func(r rune) bool { return r <= ' ' || r > '~' }) {
+		return errors.New("that does not look like a join token")
+	}
+	return nil
+}
+
+// writer creates files and records each in install.json first.
+type writer struct {
+	o Options
+	m Manifest
+}
+
+func (w *writer) join(ctx context.Context, tok string, pub ed25519.PublicKey, priv ed25519.PrivateKey) (State, error) {
+	o := w.o
+	if err := w.stateDir(); err != nil {
+		return State{}, err
+	}
+	// The key is on disk before the server knows it, so leave can always sign.
+	if err := w.file(IdentityPath, priv.Seed(), 0o600); err != nil {
+		return State{}, err
+	}
+	base, _ := serverURL(o.ServerURL)
+	resp, err := enrol(ctx, o, base, joinproto.EnrolRequest{Token: tok, PublicKey: pub, Hostname: hostname(o.Hostname)}, priv)
+	if err != nil {
+		return State{}, err
+	}
+	if err := checkResponse(resp); err != nil {
+		return State{}, fmt.Errorf("the server's answer is not valid: %w", err)
+	}
+	st := State{EnrolResponse: resp, ServerURL: base, JoinedAt: time.Now().UTC()}
+	b, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return State{}, err
+	}
+	if err := w.file(StatePath, b, 0o600); err != nil {
+		return State{}, err
+	}
+
+	spec, err := baseSpec(o.HookPath)
+	if err != nil {
+		return State{}, err
+	}
+	files := []struct {
+		path string
+		b    []byte
+		mode os.FileMode
+	}{
+		{BaseSpecPath, spec, 0o644},
+		{DropInPath, k3s.DropIn, 0o644},
+		{CNIConfPath, cniConfig(resp.PodCIDR), 0o644},
+		{K3sConfigPath, k3sConfig(resp), 0o600},
+	}
+	for _, f := range files {
+		if err := w.file(f.path, f.b, f.mode); err != nil {
+			return State{}, err
+		}
+	}
+	if err := w.cniBin(); err != nil {
+		return State{}, err
+	}
+	return st, nil
+}
+
+// halfJoined says what a failed join left behind.
+func (w *writer) halfJoined(err error) error {
+	if len(w.m.Entries) == 0 {
+		return err
+	}
+	var paths []string
+	for _, e := range w.m.Entries {
+		paths = append(paths, e.Path)
+	}
+	return fmt.Errorf("%w\nleft on this machine: %s\nrun scav leave to remove them", err, strings.Join(paths, ", "))
+}
+
+func (w *writer) save() error { return w.m.Save(w.o.path(ManifestPath)) }
+
+// stateDir makes /var/lib/scav and records the directories it made. install.json
+// lives there, so these are made first and recorded right after.
+func (w *writer) stateDir() error {
+	dir := filepath.Dir(ManifestPath)
+	var made []string
+	for p := dir; p != "/"; p = filepath.Dir(p) {
+		if _, err := os.Lstat(w.o.path(p)); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		made = append([]string{p}, made...)
+	}
+	for _, p := range made {
+		mode := os.FileMode(0o755)
+		if p == dir {
+			mode = 0o700
+		}
+		if err := os.Mkdir(w.o.path(p), mode); err != nil {
+			return err
+		}
+		w.m.put(Entry{Kind: KindDir, Path: p})
+	}
+	return w.save()
+}
+
+// dir makes p and any missing parent, recording each before making it.
+func (w *writer) dir(p string) error {
+	if _, err := os.Lstat(w.o.path(p)); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := w.dir(filepath.Dir(p)); err != nil {
+		return err
+	}
+	w.m.put(Entry{Kind: KindDir, Path: p})
+	if err := w.save(); err != nil {
+		return err
+	}
+	return os.Mkdir(w.o.path(p), 0o755)
+}
+
+// file writes b to p. p must be absent or a file join wrote before.
+func (w *writer) file(p string, b []byte, mode os.FileMode) error {
+	if err := w.dir(filepath.Dir(p)); err != nil {
+		return err
+	}
+	i := w.m.find(p)
+	if _, err := os.Lstat(w.o.path(p)); err == nil && i < 0 {
+		return fmt.Errorf("%s exists and scav did not write it", p)
+	}
+	var old *Entry
+	if i >= 0 {
+		e := w.m.Entries[i]
+		old = &e
+	}
+	w.m.put(Entry{Kind: KindFile, Path: p, SHA256: sum(b)})
+	if err := w.save(); err != nil {
+		return err
+	}
+	if err := atomicWrite(w.o.path(p), b, mode); err != nil {
+		// Nothing changed on disk, so neither does the record.
+		if old != nil {
+			w.m.put(*old)
+		} else {
+			w.m.drop(p)
+		}
+		if serr := w.save(); serr != nil {
+			return fmt.Errorf("%w, and updating install.json: %v", err, serr)
+		}
+		return err
+	}
+	return nil
+}
+
+// cniBin links /opt/cni/bin to k3s's plugins, unless something is there.
+func (w *writer) cniBin() error {
+	if _, err := os.Lstat(w.o.path(CNIBinPath)); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := w.dir(filepath.Dir(CNIBinPath)); err != nil {
+		return err
+	}
+	w.m.put(Entry{Kind: KindSymlink, Path: CNIBinPath, Target: CNIBinTarget})
+	if err := w.save(); err != nil {
+		return err
+	}
+	return os.Symlink(CNIBinTarget, w.o.path(CNIBinPath))
+}
+
+// hostname is h, or the machine's own, or empty when the server would refuse it.
+func hostname(h string) string {
+	if h == "" {
+		h, _ = os.Hostname()
+	}
+	if !hostnameRE.MatchString(h) {
+		return ""
+	}
+	return h
+}
+
+func enrol(ctx context.Context, o Options, base string, req joinproto.EnrolRequest, priv ed25519.PrivateKey) (joinproto.EnrolResponse, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return joinproto.EnrolResponse{}, err
+	}
+	b, err := post(ctx, o, base, "/api/enrol", body, priv)
+	if err != nil {
+		return joinproto.EnrolResponse{}, fmt.Errorf("enrol: %w", err)
+	}
+	var resp joinproto.EnrolResponse
+	if err := json.Unmarshal(b, &resp); err != nil {
+		return joinproto.EnrolResponse{}, fmt.Errorf("enrol: the server's answer is not valid: %w", err)
+	}
+	return resp, nil
+}
+
+// post sends a signed POST and returns the body of a 200 answer.
+func post(ctx context.Context, o Options, base, path string, body []byte, priv ed25519.PrivateKey) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header = joinproto.Sign(priv, http.MethodPost, path, body, time.Now())
+	req.Header.Set("Content-Type", "application/json")
+	res, err := o.Client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("cannot reach the server: %w", err)
+	}
+	defer res.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(res.Body, 64<<10))
+	if err != nil {
+		return nil, fmt.Errorf("reading the server's answer: %w", err)
+	}
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("the server said %d %s", res.StatusCode, firstLine(b))
+	}
+	return b, nil
+}
+
+// firstLine is the first line of a server's error text, printable and short.
+func firstLine(b []byte) string {
+	s := bufio.NewScanner(bytes.NewReader(b))
+	if !s.Scan() {
+		return ""
+	}
+	line := strings.Map(func(r rune) rune {
+		if r < ' ' || r > '~' {
+			return -1
+		}
+		return r
+	}, s.Text())
+	if len(line) > 200 {
+		line = line[:200]
+	}
+	return line
+}
+
+func checkResponse(r joinproto.EnrolResponse) error {
+	if !nodeNameRE.MatchString(r.NodeName) {
+		return fmt.Errorf("node name %q", r.NodeName)
+	}
+	p, err := netip.ParsePrefix(r.PodCIDR)
+	if err != nil || !p.Addr().Is4() || p.Bits() != 24 || p.Masked() != p || !ClusterCIDR.Contains(p.Addr()) {
+		return fmt.Errorf("pod range %q is not a /24 in %s", r.PodCIDR, ClusterCIDR)
+	}
+	if r.APIAddress != joinproto.APIAddress {
+		return fmt.Errorf("api address %q, want %s", r.APIAddress, joinproto.APIAddress)
+	}
+	if _, err := netip.ParseAddr(r.ServerTailnetIP); err != nil {
+		return fmt.Errorf("server tailnet address %q", r.ServerTailnetIP)
+	}
+	if checkToken(r.K3sToken) != nil {
+		return errors.New("k3s token")
+	}
+	if checkToken(r.TailnetKey) != nil {
+		return errors.New("tailnet key")
+	}
+	return nil
+}
+
+// baseSpec is the embedded spec with its hook at hookPath.
+func baseSpec(hookPath string) ([]byte, error) {
+	var spec map[string]any
+	if err := json.Unmarshal(k3s.BaseSpec, &spec); err != nil {
+		return nil, fmt.Errorf("embedded base spec: %w", err)
+	}
+	hooks, _ := spec["hooks"].(map[string]any)
+	cr, _ := hooks["createRuntime"].([]any)
+	if len(cr) != 1 {
+		return nil, errors.New("embedded base spec has no Scav hook")
+	}
+	h, _ := cr[0].(map[string]any)
+	if h == nil {
+		return nil, errors.New("embedded base spec has no Scav hook")
+	}
+	h["path"] = hookPath
+	b, err := json.MarshalIndent(spec, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
+}
+
+// cniConfig is the island network: a local bridge on the incarnation's pod
+// range, as in spike/net.
+func cniConfig(podCIDR string) []byte {
+	conf := map[string]any{
+		"cniVersion": "1.0.0",
+		"name":       "scav-island",
+		"plugins": []any{
+			map[string]any{
+				"type":        "bridge",
+				"bridge":      "cni0",
+				"isGateway":   true,
+				"ipMasq":      true,
+				"hairpinMode": true,
+				"ipam": map[string]any{
+					"type":   "host-local",
+					"ranges": []any{[]any{map[string]any{"subnet": podCIDR}}},
+					"routes": []any{map[string]any{"dst": "0.0.0.0/0"}},
+				},
+			},
+			map[string]any{"type": "portmap", "capabilities": map[string]any{"portMappings": true}},
+		},
+	}
+	b, _ := json.MarshalIndent(conf, "", "  ")
+	return append(b, '\n')
+}
+
+// k3sConfig is the agent's k3s config. Values are JSON strings, which YAML
+// reads as they are. Labels come from the server after approval, so none here.
+func k3sConfig(r joinproto.EnrolResponse) []byte {
+	q := func(s string) string { b, _ := json.Marshal(s); return string(b) }
+	return []byte("# Written by scav join. scav leave removes it.\n" +
+		"server: " + q("https://"+joinproto.APIAddress) + "\n" +
+		"token: " + q(r.K3sToken) + "\n" +
+		"node-name: " + q(r.NodeName) + "\n")
+}
