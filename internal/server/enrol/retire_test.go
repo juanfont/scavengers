@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -15,6 +16,13 @@ import (
 	"github.com/juanfont/scavengers/internal/server/tailnet"
 	"github.com/rs/zerolog"
 )
+
+// The tailnet settle delay is off in this package's tests, but where a test
+// sets it.
+func TestMain(m *testing.M) {
+	TailnetSettle = 0
+	os.Exit(m.Run())
+}
 
 // fakeCleanup records the names it is called with and fails with err while set.
 // While block is set, each call waits for it to close first.
@@ -54,11 +62,20 @@ type nodeDeleter struct{ *fakeCleanup }
 
 func (d nodeDeleter) DeleteNode(_ context.Context, name string) error { return d.call(name) }
 
-type tailnetExpirer struct{ *fakeCleanup }
+// tailnetExpirer records node expiries in its fakeCleanup, ExpireNodesByKey as
+// key:<id>, and key revocations in revokes.
+type tailnetExpirer struct {
+	*fakeCleanup
+	revokes *fakeCleanup
+}
+
+func (e tailnetExpirer) RevokeKey(_ context.Context, keyID uint64) error {
+	return e.revokes.call(fmt.Sprintf("key:%d", keyID))
+}
 
 func (e tailnetExpirer) ExpireNode(_ context.Context, hostname string) error { return e.call(hostname) }
 
-func (e tailnetExpirer) ExpireByKey(_ context.Context, keyID uint64) error {
+func (e tailnetExpirer) ExpireNodesByKey(_ context.Context, keyID uint64) error {
 	return e.call(fmt.Sprintf("key:%d", keyID))
 }
 
@@ -552,4 +569,66 @@ func TestRetireMachine(t *testing.T) {
 func enrolReq(t *testing.T, token string) joinproto.EnrolRequest {
 	t.Helper()
 	return joinproto.EnrolRequest{Token: token, PublicKey: newKey(t)}
+}
+
+// expire_tailnet is two-phase: the key is revoked once, then the step is done
+// only on an attempt that starts TailnetSettle after the revoke and finds no live
+// node. Earlier attempts expire what they see and leave it pending, and the range
+// stays held.
+func TestRetireTailnetSettles(t *testing.T) {
+	prev := TailnetSettle
+	TailnetSettle = 30 * time.Second
+	t.Cleanup(func() { TailnetSettle = prev })
+
+	h := newHarness(t)
+	ctx := context.Background()
+	m, _ := h.machine(t)
+	resp, err := h.enrolNew(t, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := h.retireState(t, resp.NodeName).IncarnID
+	key := h.keyCall(t, resp.NodeName)
+
+	// A failing revoke records nothing and expires nothing.
+	h.revokes.setErr(errors.New("headscale busy"))
+	if err := h.store.Retire(ctx, id); !errors.Is(err, ErrCleanupPending) {
+		t.Fatalf("retire with the revoke failing: %v", err)
+	}
+	if st := h.retireState(t, resp.NodeName); st.StepsByName[StepRevokeKey] {
+		t.Fatal("revoke recorded though it failed")
+	}
+	wantCalls(t, "tailnet expire", h.tailnet)
+	h.revokes.setErr(nil)
+
+	revokedAt := h.now
+	if err := h.store.Retire(ctx, id); !errors.Is(err, ErrCleanupPending) {
+		t.Fatalf("retire right after the revoke: %v, want ErrCleanupPending", err)
+	}
+	st := h.retireState(t, resp.NodeName)
+	if !st.StepsByName[StepRevokeKey] || st.StepsByName[StepExpireTailnet] || st.Released != nil {
+		t.Fatalf("right after the revoke %+v, want revoked, expire pending, range held", st)
+	}
+	if !st.StepsByName[StepDeleteNode] || !st.StepsByName[StepDeleteToken] {
+		t.Fatalf("other steps waited for the tailnet: %+v", st)
+	}
+
+	h.now = revokedAt.Add(TailnetSettle - time.Second)
+	if err := (&Retirer{Store: h.store}).Sweep(ctx); !errors.Is(err, ErrCleanupPending) {
+		t.Fatalf("sweep before the settle delay: %v", err)
+	}
+	if st := h.retireState(t, resp.NodeName); st.StepsByName[StepExpireTailnet] || st.Released != nil {
+		t.Fatalf("before the settle delay %+v, want pending", st)
+	}
+
+	h.now = revokedAt.Add(TailnetSettle)
+	if err := (&Retirer{Store: h.store}).Sweep(ctx); err != nil {
+		t.Fatalf("sweep after the settle delay: %v", err)
+	}
+	if st := h.retireState(t, resp.NodeName); !st.StepsByName[StepExpireTailnet] || st.Released == nil {
+		t.Fatalf("after the settle delay %+v, want done and released", st)
+	}
+	// One revoke; every attempt after it expired what it saw.
+	wantCalls(t, "key revoke", h.revokes, key, key)
+	wantCalls(t, "tailnet expire", h.tailnet, key, key, key)
 }

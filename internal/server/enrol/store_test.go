@@ -66,6 +66,7 @@ type harness struct {
 	boot    *fakeBoot
 	nodes   *fakeCleanup
 	tailnet *fakeCleanup
+	revokes *fakeCleanup
 	tokens  *fakeCleanup
 	now     time.Time
 }
@@ -83,6 +84,7 @@ func newHarness(t *testing.T) *harness {
 		boot:    &fakeBoot{},
 		nodes:   &fakeCleanup{},
 		tailnet: &fakeCleanup{},
+		revokes: &fakeCleanup{},
 		tokens:  &fakeCleanup{},
 		now:     time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC),
 	}
@@ -90,7 +92,7 @@ func newHarness(t *testing.T) *harness {
 		Keys:            h.keys,
 		Bootstrap:       h.boot,
 		Nodes:           nodeDeleter{h.nodes},
-		Tailnet:         tailnetExpirer{h.tailnet},
+		Tailnet:         tailnetExpirer{h.tailnet, h.revokes},
 		Tokens:          tokenDeleter{h.tokens},
 		ServerTailnetIP: "100.64.0.1",
 		Now:             func() time.Time { return h.now },

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -97,6 +98,9 @@ type fakeTSNode struct {
 	hostname string
 	keyID    uint64
 	expired  bool
+	// hidden is a registration Headscale committed but has not put in its
+	// NodeStore yet: listing nodes does not show it.
+	hidden bool
 }
 
 func (f *fakeTailnet) NodeKeyID(context.Context, bool, []string, time.Duration) (string, uint64, error) {
@@ -110,6 +114,25 @@ func (f *fakeTailnet) NodeKeyID(context.Context, bool, []string, time.Duration) 
 
 // register is a node joining the tailnet with key, reporting hostname.
 func (f *fakeTailnet) register(key, hostname string) error {
+	return f.registerAs(key, hostname, false)
+}
+
+// registerLate claims key like register, but the node stays out of listings
+// until land is called, as in the window between Headscale's commit and its
+// NodeStore update.
+func (f *fakeTailnet) registerLate(key, hostname string) error {
+	return f.registerAs(key, hostname, true)
+}
+
+func (f *fakeTailnet) land() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, n := range f.nodes {
+		n.hidden = false
+	}
+}
+
+func (f *fakeTailnet) registerAs(key, hostname string, hidden bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	k, ok := f.keys[key]
@@ -122,11 +145,11 @@ func (f *fakeTailnet) register(key, hostname string) error {
 		return errors.New("key used")
 	}
 	k.used = true
-	f.nodes = append(f.nodes, &fakeTSNode{hostname: hostname, keyID: k.id})
+	f.nodes = append(f.nodes, &fakeTSNode{hostname: hostname, keyID: k.id, hidden: hidden})
 	return nil
 }
 
-func (f *fakeTailnet) ExpireByKey(_ context.Context, keyID uint64) error {
+func (f *fakeTailnet) RevokeKey(_ context.Context, keyID uint64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, k := range f.keys {
@@ -134,8 +157,14 @@ func (f *fakeTailnet) ExpireByKey(_ context.Context, keyID uint64) error {
 			k.revoked = true
 		}
 	}
+	return nil
+}
+
+func (f *fakeTailnet) ExpireNodesByKey(_ context.Context, keyID uint64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for _, n := range f.nodes {
-		if n.keyID == keyID {
+		if n.keyID == keyID && !n.hidden {
 			n.expired = true
 		}
 	}
@@ -147,7 +176,7 @@ func (f *fakeTailnet) ExpireNode(_ context.Context, hostname string) error {
 	defer f.mu.Unlock()
 	found := false
 	for _, n := range f.nodes {
-		if n.hostname == hostname {
+		if n.hostname == hostname && !n.hidden {
 			n.expired, found = true, true
 		}
 	}
@@ -168,6 +197,13 @@ func (f *fakeTailnet) live(key string) bool {
 		}
 	}
 	return false
+}
+
+// The tailnet settle delay is off in this package's tests, but where a test
+// sets it.
+func TestMain(m *testing.M) {
+	enrol.TailnetSettle = 0
+	os.Exit(m.Run())
 }
 
 func newHarness(t *testing.T) *harness {
@@ -797,5 +833,65 @@ func TestNodesDelete(t *testing.T) {
 	})
 	if err := n.DeleteNode(context.Background(), "scav-a-1"); err == nil {
 		t.Fatal("delete failure swallowed")
+	}
+}
+
+// A registration Headscale committed before the revoke but listed only after
+// the first expire attempt is expired by a later attempt. The step is not done,
+// nor the range released, before the settle delay has passed.
+func TestRetireLateTailnetNode(t *testing.T) {
+	prev := enrol.TailnetSettle
+	enrol.TailnetSettle = 2 * time.Second
+	t.Cleanup(func() { enrol.TailnetSettle = prev })
+
+	h := newHarness(t)
+	ctx := context.Background()
+	resp := h.enrolled(t)
+	if err := h.tailnet.registerLate(resp.TailnetKey, "gpu-box"); err != nil {
+		t.Fatal(err)
+	}
+	id := h.incarnationID(t, resp.NodeName)
+	released := func() bool {
+		var n int
+		if err := h.db.DB().Get(&n, "SELECT COUNT(*) FROM incarnations WHERE id = ? AND released_at IS NOT NULL", id); err != nil {
+			t.Fatal(err)
+		}
+		return n == 1
+	}
+
+	// The first attempt revokes the key and sees no node.
+	if err := h.store.Retire(ctx, id); !errors.Is(err, enrol.ErrCleanupPending) {
+		t.Fatalf("retire: %v, want ErrCleanupPending while the tailnet settles", err)
+	}
+	if released() {
+		t.Fatal("released before the settle delay")
+	}
+
+	// The node lands, live. The next attempt, still early, expires it but stays
+	// pending.
+	h.tailnet.land()
+	if !h.tailnet.live(resp.TailnetKey) {
+		t.Fatal("the late node is not live")
+	}
+	r := &enrol.Retirer{Store: h.store}
+	if err := r.Sweep(ctx); !errors.Is(err, enrol.ErrCleanupPending) {
+		t.Fatalf("early sweep: %v, want ErrCleanupPending", err)
+	}
+	if h.tailnet.live(resp.TailnetKey) {
+		t.Fatal("the late node was not expired")
+	}
+	if released() {
+		t.Fatal("released before the settle delay")
+	}
+
+	time.Sleep(enrol.TailnetSettle)
+	if err := r.Sweep(ctx); err != nil {
+		t.Fatalf("sweep after the settle delay: %v", err)
+	}
+	if !released() {
+		t.Fatal("not released after the settle delay")
+	}
+	if h.tailnet.live(resp.TailnetKey) {
+		t.Fatal("the late node is live")
 	}
 }

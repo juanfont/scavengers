@@ -19,8 +19,12 @@ const (
 	// StepDeleteNode deletes the incarnation's k3s Node.
 	StepDeleteNode = "delete_node"
 	// StepExpireTailnet revokes the tailnet key it enrolled with and expires
-	// every tailnet node that registered with that key.
+	// every tailnet node that registered with that key. It is done only on an
+	// attempt that starts TailnetSettle after the revoke.
 	StepExpireTailnet = "expire_tailnet"
+	// StepRevokeKey is recorded inside StepExpireTailnet once the key is
+	// revoked. Its done_at starts the settle delay.
+	StepRevokeKey = "revoke_key"
 	// StepDeleteToken deletes the k3s bootstrap token it still has, if any.
 	StepDeleteToken = "delete_token"
 	// StepReleaseRange sets released_at, so another incarnation may take the pod
@@ -31,6 +35,12 @@ const (
 // SweepInterval is how often the Retirer retries unfinished retirements.
 const SweepInterval = 30 * time.Second
 
+// TailnetSettle is how long after revoking an incarnation's tailnet key an
+// expire attempt must start before it may mark the tailnet step done. Headscale
+// commits a new node before it lists it, so a registration that beat the revoke
+// can show up a moment after the first attempt looked. Tests shorten it.
+var TailnetSettle = 30 * time.Second
+
 var (
 	// ErrCleanupPending means the incarnation is retired but some cleanup step
 	// failed. The retirement stands; calling Retire again, or the sweep, retries
@@ -38,6 +48,7 @@ var (
 	ErrCleanupPending = errors.New("retirement cleanup pending")
 
 	errNotWired = errors.New("cleanup not wired in yet")
+	errSettling = errors.New("tailnet key revoked, waiting for late registrations to show")
 )
 
 // NodeDeleter deletes a k3s Node by name. A Node that does not exist counts as
@@ -49,10 +60,12 @@ type NodeDeleter interface {
 // TailnetExpirer cuts a retired incarnation off the tailnet. tailnet.Tailnet
 // implements it.
 type TailnetExpirer interface {
-	// ExpireByKey revokes the pre-auth key keyID, then expires every node that
-	// registered with it. A key that is gone, or that no node used, is not an
-	// error.
-	ExpireByKey(ctx context.Context, keyID uint64) error
+	// RevokeKey revokes the pre-auth key keyID, so it registers no node from
+	// then on. A key that is gone is not an error.
+	RevokeKey(ctx context.Context, keyID uint64) error
+	// ExpireNodesByKey expires every node listed as registered with keyID. No
+	// such node is not an error.
+	ExpireNodesByKey(ctx context.Context, keyID uint64) error
 	// ExpireNode expires the nodes reporting hostname, and returns an error
 	// wrapping tailnet.ErrNodeNotFound when there is none. It is the fallback
 	// for an incarnation with no key id recorded.
@@ -237,7 +250,7 @@ func (s *Store) cleanup(ctx context.Context, id string) error {
 		run  func() error
 	}{
 		{StepDeleteNode, func() error { return s.deleteNode(ctx, inc.NodeName) }},
-		{StepExpireTailnet, func() error { return s.expireTailnet(ctx, inc.NodeName, uint64(inc.KeyID)) }},
+		{StepExpireTailnet, func() error { return s.expireTailnet(ctx, id, inc.NodeName, uint64(inc.KeyID)) }},
 		{StepDeleteToken, func() error { return s.deleteToken(ctx, id) }},
 	} {
 		if done[step.name] {
@@ -286,14 +299,40 @@ func (s *Store) deleteNode(ctx context.Context, name string) error {
 
 // expireTailnet goes by the key the incarnation enrolled with: the hostname a
 // node reports is its own say, so it neither proves a node is this
-// incarnation's nor that it is not. Only with no key id recorded does it fall
-// back to the hostname, where a missing node counts as done.
-func (s *Store) expireTailnet(ctx context.Context, name string, keyID uint64) error {
+// incarnation's nor that it is not. It is two-phase. The key is revoked once,
+// and the revoke recorded. Every attempt then expires the nodes listed for the
+// key, but returns nil, so the step is done, only when it started TailnetSettle
+// after the revoke: a registration that beat the revoke may be listed late.
+// Only with no key id recorded does it fall back to the hostname, where a
+// missing node counts as done.
+func (s *Store) expireTailnet(ctx context.Context, id, name string, keyID uint64) error {
 	if s.cfg.Tailnet == nil {
 		return errNotWired
 	}
 	if keyID != 0 {
-		return s.cfg.Tailnet.ExpireByKey(ctx, keyID)
+		var revokedAt time.Time
+		err := s.db.GetContext(ctx, &revokedAt,
+			"SELECT done_at FROM retire_steps WHERE incarnation_id = ? AND step = ?", id, StepRevokeKey)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			if err := s.cfg.Tailnet.RevokeKey(ctx, keyID); err != nil {
+				return err
+			}
+			revokedAt = s.now()
+			if err := markDone(ctx, s.db, id, StepRevokeKey, revokedAt); err != nil {
+				return fmt.Errorf("recording %s: %w", StepRevokeKey, err)
+			}
+		case err != nil:
+			return err
+		}
+		start := s.now()
+		if err := s.cfg.Tailnet.ExpireNodesByKey(ctx, keyID); err != nil {
+			return err
+		}
+		if start.Before(revokedAt.Add(TailnetSettle)) {
+			return fmt.Errorf("%w until %s", errSettling, revokedAt.Add(TailnetSettle).Format(time.RFC3339))
+		}
+		return nil
 	}
 	log.Error().Str("node", name).
 		Msg("No tailnet key recorded for this incarnation. Expiring by hostname, which the node itself reports")

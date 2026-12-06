@@ -182,23 +182,41 @@ func (t *Tailnet) NodeKeyID(ctx context.Context, reusable bool, tags []string, t
 	return made.Key, made.ID, nil
 }
 
-// ExpireByKey revokes the pre-auth key with id keyID, so it can register no
-// node from now on, then expires every node that registered with it, whatever
-// hostname the node reports. A key that no longer exists, and a key no node
-// ever registered with, are not errors.
+// ExpireByKey is RevokeKey, then ExpireNodesByKey.
 func (t *Tailnet) ExpireByKey(ctx context.Context, keyID uint64) error {
+	if err := t.RevokeKey(ctx, keyID); err != nil {
+		return err
+	}
+	return t.ExpireNodesByKey(ctx, keyID)
+}
+
+// RevokeKey revokes the pre-auth key with id keyID, so it can register no node
+// from now on. A key that no longer exists is not an error.
+//
+// A registration with the key that has not committed when RevokeKey answers is
+// refused. One that has committed may still be missing from the node list for a
+// moment: Headscale commits a new node, then adds it to its NodeStore. Callers
+// that need every node of the key gone must call ExpireNodesByKey again after a
+// while, as enrol's retirement does.
+func (t *Tailnet) RevokeKey(ctx context.Context, keyID uint64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-
-	st := t.app.GetState()
-	// Revoking first closes the race with a registration: one that has not
-	// committed when the revoke answers is refused.
-	err := st.RevokePreAuthKey(keyID)
+	err := t.app.GetState().RevokePreAuthKey(keyID)
 	if err != nil && !errors.Is(err, hsdb.ErrPreAuthKeyNotFound) {
 		return fmt.Errorf("revoking tailnet key %d: %w", keyID, err)
 	}
+	return nil
+}
 
+// ExpireNodesByKey expires every listed node that registered with the pre-auth
+// key keyID and is not expired yet, whatever hostname it reports. No such node
+// is not an error.
+func (t *Tailnet) ExpireNodesByKey(ctx context.Context, keyID uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	st := t.app.GetState()
 	now := time.Now()
 	for _, nv := range st.ListNodes().All() {
 		id := nv.AuthKeyID()
@@ -211,7 +229,6 @@ func (t *Tailnet) ExpireByKey(ctx context.Context, keyID uint64) error {
 		}
 		t.app.Change(ch)
 	}
-
 	return nil
 }
 
