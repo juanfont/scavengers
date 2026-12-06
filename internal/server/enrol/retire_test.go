@@ -1,29 +1,40 @@
 package enrol
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/juanfont/scavengers/internal/joinproto"
 	"github.com/juanfont/scavengers/internal/server/tailnet"
+	"github.com/rs/zerolog"
 )
 
 // fakeCleanup records the names it is called with and fails with err while set.
+// While block is set, each call waits for it to close first.
 type fakeCleanup struct {
 	mu    sync.Mutex
 	calls []string
 	err   error
+	block chan struct{}
 }
 
 func (f *fakeCleanup) call(name string) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.calls = append(f.calls, name)
+	block := f.block
+	f.mu.Unlock()
+	if block != nil {
+		<-block
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.err
 }
 
@@ -47,6 +58,10 @@ type tailnetExpirer struct{ *fakeCleanup }
 
 func (e tailnetExpirer) ExpireNode(_ context.Context, hostname string) error { return e.call(hostname) }
 
+func (e tailnetExpirer) ExpireByKey(_ context.Context, keyID uint64) error {
+	return e.call(fmt.Sprintf("key:%d", keyID))
+}
+
 type tokenDeleter struct{ *fakeCleanup }
 
 func (d tokenDeleter) DeleteBootstrapToken(_ context.Context, id string) error { return d.call(id) }
@@ -60,13 +75,14 @@ type retireState struct {
 	Released    *time.Time `db:"released_at"`
 	IncarnID    string     `db:"id"`
 	MachineID   string     `db:"machine_id"`
+	KeyID       int64      `db:"tailnet_key_id"`
 	StepsByName map[string]bool
 }
 
 func (h *harness) retireState(t *testing.T, node string) retireState {
 	t.Helper()
 	var st retireState
-	if err := h.db.DB().Get(&st, `SELECT id, machine_id, state, bootstrap_token_id, created_at, tombstoned_at, released_at
+	if err := h.db.DB().Get(&st, `SELECT id, machine_id, state, bootstrap_token_id, tailnet_key_id, created_at, tombstoned_at, released_at
 		FROM incarnations WHERE node_name = ?`, node); err != nil {
 		t.Fatal(err)
 	}
@@ -79,6 +95,16 @@ func (h *harness) retireState(t *testing.T, node string) retireState {
 		st.StepsByName[s] = true
 	}
 	return st
+}
+
+// keyCall is how the fake tailnet records an ExpireByKey of node's key.
+func (h *harness) keyCall(t *testing.T, node string) string {
+	t.Helper()
+	id := h.retireState(t, node).KeyID
+	if id == 0 {
+		t.Fatalf("%s has no tailnet key id", node)
+	}
+	return fmt.Sprintf("key:%d", id)
 }
 
 func wantCalls(t *testing.T, what string, f *fakeCleanup, want ...string) {
@@ -137,7 +163,7 @@ func TestRetireSteps(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantCalls(t, "node delete", h.nodes, resp.NodeName)
-	wantCalls(t, "tailnet expire", h.tailnet, resp.NodeName, resp.NodeName)
+	wantCalls(t, "tailnet expire", h.tailnet, h.keyCall(t, resp.NodeName), h.keyCall(t, resp.NodeName))
 	wantCalls(t, "token delete", h.tokens, tokID, tokID)
 	st = h.retireState(t, resp.NodeName)
 	if !st.Tombstoned.Equal(tombstoned) {
@@ -157,13 +183,37 @@ func TestRetireSteps(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantCalls(t, "node delete", h.nodes, resp.NodeName)
-	wantCalls(t, "tailnet expire", h.tailnet, resp.NodeName, resp.NodeName)
+	wantCalls(t, "tailnet expire", h.tailnet, h.keyCall(t, resp.NodeName), h.keyCall(t, resp.NodeName))
 	wantCalls(t, "token delete", h.tokens, tokID, tokID)
 }
 
-// A tailnet node that is already gone counts as expired. An incarnation without a
-// bootstrap token left skips the delete.
-func TestRetireGoneCountsAsDone(t *testing.T) {
+// The tailnet step goes by the key the incarnation enrolled with.
+func TestRetireExpiresByKey(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	m, _ := h.machine(t)
+	if _, err := h.enrolNew(t, m.ID); err != nil { // key 1, on another incarnation
+		t.Fatal(err)
+	}
+	other, _ := h.machine(t)
+	resp, err := h.enrolNew(t, other.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := h.retireState(t, resp.NodeName)
+	if st.KeyID != 2 {
+		t.Fatalf("tailnet key id %d, want 2", st.KeyID)
+	}
+	if err := h.store.Retire(ctx, st.IncarnID); err != nil {
+		t.Fatal(err)
+	}
+	wantCalls(t, "tailnet expire", h.tailnet, "key:2")
+}
+
+// With no key id recorded, the step falls back to the hostname, and there a node
+// that is already gone counts as expired. An incarnation without a bootstrap
+// token left skips the delete.
+func TestRetireHostnameFallback(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
 	m, _ := h.machine(t)
@@ -175,13 +225,31 @@ func TestRetireGoneCountsAsDone(t *testing.T) {
 	if err := h.store.ClearBootstrapToken(ctx, st.IncarnID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := h.db.DB().Exec("UPDATE incarnations SET tailnet_key_id = 0 WHERE id = ?", st.IncarnID); err != nil {
+		t.Fatal(err)
+	}
 	h.tailnet.setErr(fmt.Errorf("%w: %s", tailnet.ErrNodeNotFound, resp.NodeName))
 	if err := h.store.Retire(ctx, st.IncarnID); err != nil {
 		t.Fatal(err)
 	}
+	wantCalls(t, "tailnet expire", h.tailnet, resp.NodeName)
 	wantCalls(t, "token delete", h.tokens)
 	if st := h.retireState(t, resp.NodeName); st.Released == nil {
 		t.Fatalf("%+v, want released", st)
+	}
+}
+
+// ErrNodeNotFound means nothing for a key: the step fails and is retried.
+func TestRetireKeyErrorRetried(t *testing.T) {
+	h := newHarness(t)
+	m, _ := h.machine(t)
+	resp, err := h.enrolNew(t, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.tailnet.setErr(fmt.Errorf("%w: %s", tailnet.ErrNodeNotFound, resp.NodeName))
+	if err := h.store.Retire(context.Background(), h.retireState(t, resp.NodeName).IncarnID); !errors.Is(err, ErrCleanupPending) {
+		t.Fatalf("retire: %v, want ErrCleanupPending", err)
 	}
 }
 
@@ -200,7 +268,7 @@ func TestRetireStepFailureHoldsRange(t *testing.T) {
 	if err := h.store.Retire(ctx, st.IncarnID); !errors.Is(err, ErrCleanupPending) {
 		t.Fatalf("retire: %v, want ErrCleanupPending", err)
 	}
-	wantCalls(t, "tailnet expire", h.tailnet, resp.NodeName)
+	wantCalls(t, "tailnet expire", h.tailnet, h.keyCall(t, resp.NodeName))
 	wantCalls(t, "token delete", h.tokens, st.TokenID)
 	if got := h.retireState(t, resp.NodeName); got.Released != nil || got.StepsByName[StepReleaseRange] {
 		t.Fatalf("%+v released with the node delete pending", got)
@@ -227,7 +295,7 @@ func TestRetireNotWired(t *testing.T) {
 }
 
 // Enrolling again tombstones the machine's pending or active incarnation in the
-// same transaction, and its cleanup runs after the commit.
+// same transaction. Its cleanup is left to the Retirer.
 func TestReEnrolRetiresPrevious(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
@@ -251,34 +319,136 @@ func TestReEnrolRetiresPrevious(t *testing.T) {
 	if old.State != StateRetired || old.Tombstoned == nil || !old.Tombstoned.Equal(cur.CreatedAt) {
 		t.Fatalf("first incarnation %+v, want retired at the second's creation %v", old, cur.CreatedAt)
 	}
-	if old.Released == nil || old.TokenID != "" {
-		t.Fatalf("first incarnation %+v, want cleaned and released", old)
+	if old.Released != nil || len(old.StepsByName) != 0 {
+		t.Fatalf("first incarnation %+v cleaned before enrol returned", old)
 	}
 	if cur.State != StatePending || cur.Tombstoned != nil || cur.TokenID == "" {
 		t.Fatalf("second incarnation %+v, want pending and untouched", cur)
 	}
-	wantCalls(t, "node delete", h.nodes, first.NodeName)
-	wantCalls(t, "tailnet expire", h.tailnet, first.NodeName)
-	wantCalls(t, "token delete", h.tokens, firstTok)
 
-	// A failing cleanup does not fail the enrolment; the sweep finishes it.
-	h.nodes.setErr(errors.New("k3s down"))
-	third, err := h.enrolNew(t, m.ID)
-	if err != nil {
-		t.Fatalf("enrol with cleanup failing: %v", err)
-	}
-	if st := h.retireState(t, second.NodeName); st.State != StateRetired || st.Released != nil {
-		t.Fatalf("second incarnation %+v, want retired and held", st)
-	}
-	h.nodes.setErr(nil)
 	if err := (&Retirer{Store: h.store}).Sweep(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if st := h.retireState(t, second.NodeName); st.Released == nil {
-		t.Fatalf("second incarnation %+v, want released after the sweep", st)
+	if st := h.retireState(t, first.NodeName); st.Released == nil || st.TokenID != "" {
+		t.Fatalf("first incarnation %+v, want cleaned and released", st)
 	}
-	if st := h.retireState(t, third.NodeName); st.State != StatePending {
-		t.Fatalf("third incarnation %+v, want pending", st)
+	wantCalls(t, "node delete", h.nodes, first.NodeName)
+	wantCalls(t, "tailnet expire", h.tailnet, h.keyCall(t, first.NodeName))
+	wantCalls(t, "token delete", h.tokens, firstTok)
+	if st := h.retireState(t, second.NodeName); st.State != StatePending {
+		t.Fatalf("second incarnation %+v, want pending", st)
+	}
+}
+
+// Enrol returns while the cleanup of the install it replaced is stuck: the
+// Retirer, woken by the enrolment, does that work.
+func TestReEnrolDoesNotWaitForCleanup(t *testing.T) {
+	h := newHarness(t)
+	m, _ := h.machine(t)
+	first, err := h.enrolNew(t, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := make(chan struct{})
+	h.nodes.mu.Lock()
+	h.nodes.block = block
+	h.nodes.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		(&Retirer{Store: h.store, Interval: time.Hour}).Run(ctx)
+	}()
+	unblock := sync.OnceFunc(func() { close(block) })
+	defer func() {
+		unblock()
+		cancel()
+		<-done
+	}()
+
+	enrolled := make(chan error, 1)
+	go func() {
+		_, err := h.enrolNew(t, m.ID)
+		enrolled <- err
+	}()
+	select {
+	case err := <-enrolled:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("enrol waited for the cleanup of the install it replaced")
+	}
+
+	// The kick reached the Retirer, which is stuck in the node delete.
+	deadline := time.Now().Add(5 * time.Second)
+	for !slices.Contains(h.nodes.got(), first.NodeName) {
+		if time.Now().After(deadline) {
+			t.Fatal("the Retirer was not woken by the enrolment")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	unblock()
+	for h.retireState(t, first.NodeName).Released == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("the replaced install was not released")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestRetirerDefaultsAndLogs(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	// A zero or negative interval means the default, not a ticker panic.
+	for _, iv := range []time.Duration{0, -time.Second} {
+		ctx, cancel := context.WithCancel(ctx)
+		cancel()
+		(&Retirer{Store: h.store, Interval: iv}).Run(ctx)
+	}
+
+	m, _ := h.machine(t)
+	resp, err := h.enrolNew(t, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.nodes.setErr(errors.New("k3s down"))
+	if err := h.store.Retire(ctx, h.retireState(t, resp.NodeName).IncarnID); !errors.Is(err, ErrCleanupPending) {
+		t.Fatal(err)
+	}
+
+	// Headscale's test init sets the global level to error; this test reads warnings.
+	prev := zerolog.GlobalLevel()
+	zerolog.SetGlobalLevel(zerolog.TraceLevel)
+	t.Cleanup(func() { zerolog.SetGlobalLevel(prev) })
+	var buf bytes.Buffer
+	logger := zerolog.New(&buf)
+	r := &Retirer{Store: h.store, Logger: &logger}
+	lines := func() int { return strings.Count(buf.String(), "\n") }
+	r.sweepAndLog(ctx)
+	r.sweepAndLog(ctx)
+	if n := lines(); n != 1 {
+		t.Fatalf("%d log lines for one stuck error, want 1:\n%s", n, buf.String())
+	}
+	h.nodes.setErr(errors.New("apiserver refused"))
+	r.sweepAndLog(ctx)
+	if n := lines(); n != 2 {
+		t.Fatalf("%d log lines after the error changed, want 2:\n%s", n, buf.String())
+	}
+	h.nodes.setErr(nil)
+	r.sweepAndLog(ctx)
+	h.nodes.setErr(errors.New("k3s down"))
+	m2, _ := h.machine(t)
+	resp2, err := h.enrolNew(t, m2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.store.Retire(ctx, h.retireState(t, resp2.NodeName).IncarnID)
+	r.sweepAndLog(ctx)
+	if n := lines(); n != 3 {
+		t.Fatalf("%d log lines, want 3 once another incarnation gets stuck:\n%s", n, buf.String())
 	}
 }
 

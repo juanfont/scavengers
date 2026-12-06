@@ -122,6 +122,9 @@ CREATE TABLE IF NOT EXISTS incarnations (
     pod_cidr TEXT NOT NULL,
     hostname TEXT NOT NULL DEFAULT '',
     bootstrap_token_id TEXT NOT NULL DEFAULT '',
+    -- Headscale id of the pre-auth key minted at enrolment; 0 when none is
+    -- recorded. Retirement revokes it and expires every node it registered.
+    tailnet_key_id INTEGER NOT NULL DEFAULT 0,
     state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'active', 'retired')),
     created_at DATETIME NOT NULL,
     approved_at DATETIME,

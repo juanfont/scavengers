@@ -29,14 +29,15 @@ type keyCall struct {
 	ttl      time.Duration
 }
 
-func (f *fakeKeys) NodeKey(_ context.Context, reusable bool, tags []string, ttl time.Duration) (string, error) {
+// NodeKeyID mints key n with id n, counting from 1.
+func (f *fakeKeys) NodeKeyID(_ context.Context, reusable bool, tags []string, ttl time.Duration) (string, uint64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.err != nil {
-		return "", f.err
+		return "", 0, f.err
 	}
 	f.calls = append(f.calls, keyCall{reusable, tags, ttl})
-	return fmt.Sprintf("hskey-auth-%d", len(f.calls)), nil
+	return fmt.Sprintf("hskey-auth-%d", len(f.calls)), uint64(len(f.calls)), nil
 }
 
 type fakeBoot struct {

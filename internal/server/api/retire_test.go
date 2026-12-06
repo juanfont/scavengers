@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -21,8 +22,14 @@ func (e *testEnv) leave(t *testing.T, body any, signer ed25519.PrivateKey, path 
 	if err != nil {
 		t.Fatal(err)
 	}
+	return e.leaveRaw(t, raw, signer, path, at, "192.0.2.1:1")
+}
+
+// leaveRaw posts raw bytes to /api/leave from remote, signed as leave does.
+func (e *testEnv) leaveRaw(t *testing.T, raw []byte, signer ed25519.PrivateKey, path string, at time.Time, remote string) *httptest.ResponseRecorder {
+	t.Helper()
 	r := httptest.NewRequest(http.MethodPost, "/api/leave", bytes.NewReader(raw))
-	r.RemoteAddr = "192.0.2.1:1"
+	r.RemoteAddr = remote
 	if signer != nil {
 		for k, v := range joinproto.Sign(signer, http.MethodPost, path, raw, at) {
 			r.Header[k] = v
@@ -74,6 +81,10 @@ func TestLeaveNeedsSignature(t *testing.T) {
 		"another node's name":     e.leave(t, joinproto.LeaveRequest{NodeName: other.NodeName}, priv, "/api/leave", now),
 		"unknown node":            e.leave(t, joinproto.LeaveRequest{NodeName: "scav-nobody-1"}, priv, "/api/leave", now),
 		"nothing named":           e.leave(t, joinproto.LeaveRequest{}, priv, "/api/leave", now),
+		"empty body":              e.leaveRaw(t, nil, priv, "/api/leave", now, "192.0.2.2:1"),
+		"empty body, unsigned":    e.leaveRaw(t, nil, nil, "/api/leave", now, "192.0.2.2:1"),
+		"malformed body":          e.leaveRaw(t, []byte("{"), priv, "/api/leave", now, "192.0.2.2:1"),
+		"not an object":           e.leaveRaw(t, []byte(`"x"`), priv, "/api/leave", now, "192.0.2.2:1"),
 	}
 	want := cases["unsigned"].Body.String()
 	for name, rec := range cases {
@@ -112,9 +123,45 @@ func TestLeaveNeedsSignature(t *testing.T) {
 		t.Fatalf("audit entry %+v", entry)
 	}
 
-	// Leaving twice is fine.
+	// Leaving twice is fine, and writes no second audit row.
 	if rec := e.leave(t, body, priv, "/api/leave", now); rec.Code != http.StatusOK {
 		t.Fatalf("second leave = %d %q", rec.Code, rec.Body.String())
+	}
+	var n int
+	if err := e.db.DB().Get(&n, "SELECT COUNT(*) FROM audit_log WHERE action = 'incarnation.leave'"); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("%d leave audit rows, want 1", n)
+	}
+}
+
+// /api/leave has the enrol endpoint's limit: 10 a minute per address or IPv6 /64.
+func TestLeaveRateLimit(t *testing.T) {
+	e := newTestEnv(t)
+	priv := newPriv(t)
+	raw := []byte(`{"node_name":"scav-nobody-1"}`)
+	for i := range 10 {
+		if rec := e.leaveRaw(t, raw, priv, "/api/leave", time.Now(), "192.0.2.7:1"); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("request %d = %d", i, rec.Code)
+		}
+	}
+	if rec := e.leaveRaw(t, raw, priv, "/api/leave", time.Now(), "192.0.2.7:1"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("11th request = %d, want 429", rec.Code)
+	}
+	for i := range 10 {
+		remote := fmt.Sprintf("[2001:db8:1:2::%x]:1", i+1)
+		if rec := e.leaveRaw(t, raw, priv, "/api/leave", time.Now(), remote); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("v6 request %d = %d", i, rec.Code)
+		}
+	}
+	if rec := e.leaveRaw(t, raw, priv, "/api/leave", time.Now(), "[2001:db8:1:2:ffff::1]:1"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("11th request from the /64 = %d, want 429", rec.Code)
+	}
+	// Leaving does not spend the address's enrol budget.
+	req, signer := signedReq(t, "scav_nope")
+	if rec := e.enrol(t, req, signer, "192.0.2.7:1"); rec.Code != http.StatusForbidden {
+		t.Fatalf("enrol after the leave budget is spent = %d, want 403", rec.Code)
 	}
 }
 

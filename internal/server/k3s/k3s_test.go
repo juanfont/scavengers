@@ -26,6 +26,7 @@ import (
 	"github.com/juanfont/scavengers/internal/joinproto"
 	"github.com/juanfont/scavengers/internal/server/database"
 	"github.com/juanfont/scavengers/internal/server/enrol"
+	"github.com/juanfont/scavengers/internal/server/tailnet"
 )
 
 const caHash = "K10f3c2a7c0ffee"
@@ -68,12 +69,6 @@ func (f *fakeRunner) deleted() []string {
 	return ids
 }
 
-type fakeKeys struct{}
-
-func (fakeKeys) NodeKey(context.Context, bool, []string, time.Duration) (string, error) {
-	return "hskey-auth-x", nil
-}
-
 type harness struct {
 	path    string
 	db      *database.Database
@@ -84,23 +79,95 @@ type harness struct {
 	tailnet *fakeTailnet
 }
 
-// fakeTailnet stands in for the tailnet: it remembers which nodes are expired.
+// fakeTailnet stands in for Headscale: it mints single use keys, lets a node
+// register with an unused, unrevoked key under any hostname, and expires nodes.
 type fakeTailnet struct {
-	mu      sync.Mutex
-	expired map[string]bool
+	mu    sync.Mutex
+	n     uint64
+	keys  map[string]*fakeKey
+	nodes []*fakeTSNode
+}
+
+type fakeKey struct {
+	id            uint64
+	used, revoked bool
+}
+
+type fakeTSNode struct {
+	hostname string
+	keyID    uint64
+	expired  bool
+}
+
+func (f *fakeTailnet) NodeKeyID(context.Context, bool, []string, time.Duration) (string, uint64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.n++
+	key := fmt.Sprintf("hskey-auth-%d", f.n)
+	f.keys[key] = &fakeKey{id: f.n}
+	return key, f.n, nil
+}
+
+// register is a node joining the tailnet with key, reporting hostname.
+func (f *fakeTailnet) register(key, hostname string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	k, ok := f.keys[key]
+	switch {
+	case !ok:
+		return errors.New("unknown key")
+	case k.revoked:
+		return errors.New("key revoked")
+	case k.used:
+		return errors.New("key used")
+	}
+	k.used = true
+	f.nodes = append(f.nodes, &fakeTSNode{hostname: hostname, keyID: k.id})
+	return nil
+}
+
+func (f *fakeTailnet) ExpireByKey(_ context.Context, keyID uint64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, k := range f.keys {
+		if k.id == keyID {
+			k.revoked = true
+		}
+	}
+	for _, n := range f.nodes {
+		if n.keyID == keyID {
+			n.expired = true
+		}
+	}
+	return nil
 }
 
 func (f *fakeTailnet) ExpireNode(_ context.Context, hostname string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.expired[hostname] = true
+	found := false
+	for _, n := range f.nodes {
+		if n.hostname == hostname {
+			n.expired, found = true, true
+		}
+	}
+	if !found {
+		return fmt.Errorf("%w: %s", tailnet.ErrNodeNotFound, hostname)
+	}
 	return nil
 }
 
-func (f *fakeTailnet) isExpired(hostname string) bool {
+// live reports whether a node that registered with key is on the tailnet.
+func (f *fakeTailnet) live(key string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.expired[hostname]
+	k := f.keys[key]
+	for _, n := range f.nodes {
+		if k != nil && n.keyID == k.id && !n.expired {
+			return true
+		}
+	}
+	return false
 }
 
 func newHarness(t *testing.T) *harness {
@@ -109,7 +176,7 @@ func newHarness(t *testing.T) *harness {
 		path:    filepath.Join(t.TempDir(), "test.db"),
 		runner:  &fakeRunner{},
 		client:  fake.NewClientset(),
-		tailnet: &fakeTailnet{expired: map[string]bool{}},
+		tailnet: &fakeTailnet{keys: map[string]*fakeKey{}},
 	}
 	h.tokens = &Tokens{Runner: h.runner}
 	h.open(t)
@@ -126,7 +193,7 @@ func (h *harness) open(t *testing.T) {
 	t.Cleanup(func() { db.Close() })
 	h.db = db
 	h.store = enrol.New(db.DB(), enrol.Config{
-		Keys:            fakeKeys{},
+		Keys:            h.tailnet,
 		Bootstrap:       h.tokens,
 		ServerTailnetIP: "100.64.0.1",
 		Nodes:           &Nodes{Client: h.client},
@@ -635,13 +702,22 @@ func (h *harness) gone(name string) func() bool {
 }
 
 // TestRetiredReconnect is Review Focus 4: a retired install reconnects. Retiring
-// deletes its Node and expires its tailnet node; when a Node with the retired name
-// shows up again, the binder deletes it, it gets no label, and the tailnet node
-// stays expired.
+// deletes its Node and expires its tailnet node, found by the key it enrolled
+// with though it reports another hostname. When a Node with the retired name
+// shows up again, the binder deletes it, it gets no label, its key registers
+// nothing, and its tailnet node stays expired. Another install that reports the
+// retired name as its hostname stays on the tailnet.
 func TestRetiredReconnect(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
 	resp := h.enrolled(t)
+	if err := h.tailnet.register(resp.TailnetKey, "gpu-box"); err != nil {
+		t.Fatal(err)
+	}
+	other := h.enrolled(t)
+	if err := h.tailnet.register(other.TailnetKey, resp.NodeName); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := h.store.Approve(ctx, resp.MachineID); err != nil {
 		t.Fatal(err)
 	}
@@ -655,25 +731,49 @@ func TestRetiredReconnect(t *testing.T) {
 	if !h.gone(resp.NodeName)() {
 		t.Fatal("retire left the node behind")
 	}
-	if !h.tailnet.isExpired(resp.NodeName) {
+	if h.tailnet.live(resp.TailnetKey) {
 		t.Fatal("retire left the tailnet node live")
 	}
+	if !h.tailnet.live(other.TailnetKey) {
+		t.Fatal("retire expired another install that reports the retired name")
+	}
 
-	// It comes back, as a kubelet that still has its credentials would.
+	// It comes back, as a kubelet that still has its credentials would, and
+	// tries the tailnet again.
 	h.client.ClearActions()
 	h.addNode(t, resp.NodeName)
+	if err := h.tailnet.register(resp.TailnetKey, "gpu-box"); err == nil {
+		t.Fatal("the retired install registered on the tailnet again")
+	}
 	eventually(t, "the returning node to be deleted", h.gone(resp.NodeName))
 	for _, a := range h.client.Actions() {
 		if a.GetVerb() == "patch" {
 			t.Fatalf("returning node was patched: %v", a)
 		}
 	}
-	if !h.tailnet.isExpired(resp.NodeName) {
+	if h.tailnet.live(resp.TailnetKey) {
 		t.Fatal("tailnet node live again")
 	}
 	inc, err := h.store.IncarnationByNode(ctx, resp.NodeName)
 	if err != nil || inc.State != enrol.StateRetired {
 		t.Fatalf("incarnation %+v %v, want retired", inc, err)
+	}
+}
+
+// An install retired before its agent reached the tailnet cannot get on later
+// with the key it was given.
+func TestRetiredUnusedKeyStaysOut(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	resp := h.enrolled(t)
+	if err := h.store.Retire(ctx, h.incarnationID(t, resp.NodeName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.tailnet.register(resp.TailnetKey, resp.NodeName); err == nil {
+		t.Fatal("an unused key registered after retirement")
+	}
+	if h.tailnet.live(resp.TailnetKey) {
+		t.Fatal("the retired install is on the tailnet")
 	}
 }
 

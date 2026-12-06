@@ -25,8 +25,8 @@ import (
 
 type stubKeys struct{}
 
-func (stubKeys) NodeKey(context.Context, bool, []string, time.Duration) (string, error) {
-	return "hskey-auth-x", nil
+func (stubKeys) NodeKeyID(context.Context, bool, []string, time.Duration) (string, uint64, error) {
+	return "hskey-auth-x", 7, nil
 }
 
 type stubBoot struct{}

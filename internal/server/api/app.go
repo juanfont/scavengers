@@ -34,6 +34,7 @@ type App struct {
 	taskClient        *tasks.Client
 	enrol             *enrol.Store
 	enrolLimiter      *rateLimiter
+	leaveLimiter      *rateLimiter
 	onApprove         func()
 
 	logger zerolog.Logger
@@ -94,6 +95,7 @@ func NewApp(ctx context.Context, config *types.Config, database *database.Databa
 		taskClient:   taskClient,
 		enrol:        enrolStore,
 		enrolLimiter: newRateLimiter(enrolRateLimit, time.Minute, enrolRateKeys),
+		leaveLimiter: newRateLimiter(enrolRateLimit, time.Minute, enrolRateKeys),
 		logger:       log.Logger,
 	}
 
@@ -203,7 +205,7 @@ func (a *App) registerRoutes() {
 		a.sessionMiddleware.RequireAuth(a.RetireMachineHandler)).Methods("POST")
 	a.router.HandleFunc("/api/enrol", a.EnrolHandler).Methods("POST")
 	// /api/leave needs no session either: it must be signed by the key of the
-	// incarnation it names.
+	// incarnation it names, and it is rate limited like /api/enrol.
 	a.router.HandleFunc("/api/leave", a.LeaveHandler).Methods("POST")
 
 	// Add your application-specific routes here

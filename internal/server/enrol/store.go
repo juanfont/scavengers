@@ -20,7 +20,6 @@ import (
 	"github.com/jmoiron/sqlx"
 	"github.com/juanfont/scavengers/internal/joinproto"
 	"github.com/juanfont/scavengers/internal/server/tailnet"
-	"github.com/rs/zerolog/log"
 )
 
 const (
@@ -53,9 +52,10 @@ var (
 	b32        = base32.StdEncoding.WithPadding(base32.NoPadding)
 )
 
-// NodeKeys mints tailnet preauth keys. tailnet.Tailnet implements it.
+// NodeKeys mints tailnet preauth keys and returns each with its Headscale id.
+// tailnet.Tailnet implements it.
 type NodeKeys interface {
-	NodeKey(ctx context.Context, reusable bool, tags []string, ttl time.Duration) (string, error)
+	NodeKeyID(ctx context.Context, reusable bool, tags []string, ttl time.Duration) (key string, id uint64, err error)
 }
 
 // BootstrapTokens mints k3s bootstrap tokens and returns the token and its id.
@@ -83,6 +83,8 @@ type Config struct {
 type Store struct {
 	db  *sqlx.DB
 	cfg Config
+	// kick wakes the Retirer when an enrolment retired an earlier install.
+	kick chan struct{}
 }
 
 // Machine is a machine an owner registered.
@@ -98,7 +100,7 @@ func New(db *sqlx.DB, cfg Config) *Store {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Store{db: db, cfg: cfg}
+	return &Store{db: db, cfg: cfg, kick: make(chan struct{}, 1)}
 }
 
 func (s *Store) now() time.Time { return s.cfg.Now().UTC() }
@@ -244,9 +246,8 @@ func (s *Store) tokenMachine(ctx context.Context, q sqlx.QueryerContext, hash st
 
 // Enrol trades a join token for what the machine needs to join, and records a
 // pending incarnation. The machine's earlier pending or active incarnation, if
-// any, is retired in the same transaction, and its cleanup runs once the
-// transaction commits. A cleanup that fails does not fail the enrolment; the
-// Retirer's sweep finishes it.
+// any, is retired in the same transaction. Its cleanup is left to the Retirer,
+// which the enrolment wakes, so the reply does not wait on k3s or the tailnet.
 //
 // The token is checked first, then the tailnet key and the bootstrap token are
 // minted, then one transaction consumes the token, takes a pod range and inserts
@@ -279,7 +280,7 @@ func (s *Store) Enrol(ctx context.Context, req joinproto.EnrolRequest) (*joinpro
 		return nil, err
 	}
 
-	key, err := s.cfg.Keys.NodeKey(ctx, false, []string{tailnet.TagNode}, TailnetKeyTTL)
+	key, keyID, err := s.cfg.Keys.NodeKeyID(ctx, false, []string{tailnet.TagNode}, TailnetKeyTTL)
 	if err != nil {
 		return nil, fmt.Errorf("minting tailnet key: %w", err)
 	}
@@ -335,18 +336,16 @@ func (s *Store) Enrol(ctx context.Context, req joinproto.EnrolRequest) (*joinpro
 
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO incarnations
-				(id, machine_id, seq, node_name, public_key, pod_cidr, hostname, bootstrap_token_id, state, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
-			uuid.NewString(), machineID, seq, resp.NodeName, req.PublicKey, cidr, req.Hostname, k3sTokenID, now)
+				(id, machine_id, seq, node_name, public_key, pod_cidr, hostname, bootstrap_token_id, tailnet_key_id, state, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+			uuid.NewString(), machineID, seq, resp.NodeName, req.PublicKey, cidr, req.Hostname, k3sTokenID, int64(keyID), now)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	for _, r := range replaced {
-		if err := s.cleanup(ctx, r.ID); err != nil {
-			log.Warn().Err(err).Str("node", r.NodeName).Msg("Cleaning up the install a new enrolment replaced. The sweep retries it")
-		}
+	if len(replaced) > 0 {
+		s.Kick()
 	}
 	return resp, nil
 }

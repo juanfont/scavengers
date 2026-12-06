@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"io"
@@ -20,51 +21,67 @@ import (
 const leaveRefused = "not signed by a known incarnation"
 
 // LeaveHandler serves POST /api/leave. It needs no session: the request must be
-// signed by the key of the incarnation it names. A valid leave retires that
-// incarnation and answers 200, even while some cleanup step is still pending; the
-// Retirer retries those.
+// signed by the key of the incarnation it names. Each client address, or IPv6
+// /64, gets 10 requests a minute, counted apart from enrolments. Anything not let
+// through, malformed bodies included, gets the same 401. A valid leave retires
+// that incarnation and answers 200, even while some cleanup step is still
+// pending; the Retirer retries those. Leaving again answers 200 and changes
+// nothing.
 func (a *App) LeaveHandler(w http.ResponseWriter, r *http.Request) {
+	ip := clientip.FromRequest(r)
+	if !a.leaveLimiter.allow(rateKey(ip)) {
+		http.Error(w, "too many requests", http.StatusTooManyRequests)
+		return
+	}
+	refuse := func() { http.Error(w, leaveRefused, http.StatusUnauthorized) }
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxEnrolBody))
 	if err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+		refuse()
 		return
 	}
 	var req joinproto.LeaveRequest
 	if err := json.Unmarshal(body, &req); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+		refuse()
 		return
 	}
-	id, node, key, err := a.enrol.IncarnationKey(r.Context(), req.IncarnationID, req.NodeName)
+	target, err := a.enrol.LeaveTarget(r.Context(), req.IncarnationID, req.NodeName)
 	if err != nil && !errors.Is(err, enrol.ErrNotFound) {
 		a.logger.Error().Err(err).Msg("Looking up a leaving incarnation")
 		http.Error(w, "could not leave", http.StatusInternalServerError)
 		return
 	}
-	if err != nil || joinproto.Verify(key, r.Header, r.Method, r.URL.EscapedPath(), body, time.Now()) != nil {
-		http.Error(w, leaveRefused, http.StatusUnauthorized)
+	if err != nil || joinproto.Verify(ed25519.PublicKey(target.PublicKey), r.Header, r.Method, r.URL.EscapedPath(), body, time.Now()) != nil {
+		refuse()
+		return
+	}
+	ok := map[string]string{"node_name": target.NodeName, "state": enrol.StateRetired}
+	if target.State == enrol.StateRetired {
+		// Already gone: the Retirer finishes any cleanup left.
+		a.enrol.Kick()
+		writeJSON(w, http.StatusOK, ok)
 		return
 	}
 
-	err = a.enrol.Retire(r.Context(), id)
+	err = a.enrol.Retire(r.Context(), target.ID)
 	switch {
 	case err == nil:
 	case errors.Is(err, enrol.ErrCleanupPending):
-		a.logger.Warn().Err(err).Str("node", node).Msg("Incarnation left. Cleanup is retried")
+		a.logger.Warn().Err(err).Str("node", target.NodeName).Msg("Incarnation left. Cleanup is retried")
 	default:
-		a.logger.Error().Err(err).Str("node", node).Msg("Retiring a leaving incarnation")
+		a.logger.Error().Err(err).Str("node", target.NodeName).Msg("Retiring a leaving incarnation")
 		http.Error(w, "could not leave", http.StatusInternalServerError)
 		return
 	}
 
 	// No user acts here; the incarnation's key signed the request.
-	entry := types.NewAuditLog(nil, "incarnation.leave", "incarnation", node).
-		WithChanges(map[string]interface{}{"incarnation_id": id, "node_name": node, "state": enrol.StateRetired}).
-		WithIPAddress(clientip.FromRequest(r)).
+	entry := types.NewAuditLog(nil, "incarnation.leave", "incarnation", target.NodeName).
+		WithChanges(map[string]interface{}{"incarnation_id": target.ID, "node_name": target.NodeName, "state": enrol.StateRetired}).
+		WithIPAddress(ip).
 		WithUserAgent(r.UserAgent())
 	if err := a.db.CreateAuditLog(r.Context(), entry); err != nil {
 		a.logger.Error().Err(err).Msg("Writing audit log")
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"node_name": node, "state": enrol.StateRetired})
+	writeJSON(w, http.StatusOK, ok)
 }
 
 type retireMachineResponse struct {

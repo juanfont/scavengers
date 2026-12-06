@@ -30,8 +30,10 @@
 // scav leave posts a LeaveRequest as JSON to POST /api/leave, signed as above
 // with the incarnation key it names. The server retires that incarnation and
 // answers 200, even while its cleanup is still being retried. Leaving twice is
-// fine. An unknown incarnation, or a request not signed by its key, gets 401 and
-// the body "not signed by a known incarnation". The cases cannot be told apart.
+// fine. An unknown incarnation, a request not signed by its key, and a body that
+// is not a LeaveRequest all get 401 and the body "not signed by a known
+// incarnation". The cases cannot be told apart. Each address, or IPv6 /64, may
+// leave 10 times a minute; past that it gets 429.
 package joinproto
 
 // APIAddress is where every agent reaches the k3s API server.

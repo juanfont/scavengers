@@ -143,14 +143,21 @@ func (t *Tailnet) Close() error {
 // single use unless reusable, and expires after ttl. Every tag must be one
 // the policy owns.
 func (t *Tailnet) NodeKey(ctx context.Context, reusable bool, tags []string, ttl time.Duration) (string, error) {
+	key, _, err := t.NodeKeyID(ctx, reusable, tags, ttl)
+	return key, err
+}
+
+// NodeKeyID is NodeKey, and also returns the key's Headscale id. Nodes that
+// register with the key carry that id, which ExpireByKey uses.
+func (t *Tailnet) NodeKeyID(ctx context.Context, reusable bool, tags []string, ttl time.Duration) (string, uint64, error) {
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if len(tags) == 0 {
-		return "", errors.New("node key needs at least one tag")
+		return "", 0, errors.New("node key needs at least one tag")
 	}
 	if ttl <= 0 {
-		return "", errors.New("node key needs a positive ttl")
+		return "", 0, errors.New("node key needs a positive ttl")
 	}
 
 	exp := time.Now().Add(ttl)
@@ -169,10 +176,43 @@ func (t *Tailnet) NodeKey(ctx context.Context, reusable bool, tags []string, ttl
 		return nil
 	})
 	if err != nil {
-		return "", fmt.Errorf("minting node key: %w", err)
+		return "", 0, fmt.Errorf("minting node key: %w", err)
 	}
 
-	return made.Key, nil
+	return made.Key, made.ID, nil
+}
+
+// ExpireByKey revokes the pre-auth key with id keyID, so it can register no
+// node from now on, then expires every node that registered with it, whatever
+// hostname the node reports. A key that no longer exists, and a key no node
+// ever registered with, are not errors.
+func (t *Tailnet) ExpireByKey(ctx context.Context, keyID uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	st := t.app.GetState()
+	// Revoking first closes the race with a registration: one that has not
+	// committed when the revoke answers is refused.
+	err := st.RevokePreAuthKey(keyID)
+	if err != nil && !errors.Is(err, hsdb.ErrPreAuthKeyNotFound) {
+		return fmt.Errorf("revoking tailnet key %d: %w", keyID, err)
+	}
+
+	now := time.Now()
+	for _, nv := range st.ListNodes().All() {
+		id := nv.AuthKeyID()
+		if !id.Valid() || id.Get() != keyID || nv.IsExpired() {
+			continue
+		}
+		_, ch, err := st.ExpireNodeAt(nv.ID(), now)
+		if err != nil {
+			return fmt.Errorf("expiring tailnet node %s of key %d: %w", nv.Hostname(), keyID, err)
+		}
+		t.app.Change(ch)
+	}
+
+	return nil
 }
 
 // ExpireNode expires every tailnet node with hostname, which logs it out:

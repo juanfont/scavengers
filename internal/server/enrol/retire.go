@@ -2,7 +2,6 @@ package enrol
 
 import (
 	"context"
-	"crypto/ed25519"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -19,7 +18,8 @@ import (
 const (
 	// StepDeleteNode deletes the incarnation's k3s Node.
 	StepDeleteNode = "delete_node"
-	// StepExpireTailnet expires its tailnet node.
+	// StepExpireTailnet revokes the tailnet key it enrolled with and expires
+	// every tailnet node that registered with that key.
 	StepExpireTailnet = "expire_tailnet"
 	// StepDeleteToken deletes the k3s bootstrap token it still has, if any.
 	StepDeleteToken = "delete_token"
@@ -46,10 +46,16 @@ type NodeDeleter interface {
 	DeleteNode(ctx context.Context, name string) error
 }
 
-// TailnetExpirer expires the tailnet node with hostname, and returns an error
-// wrapping tailnet.ErrNodeNotFound when there is none. tailnet.Tailnet implements
-// it.
+// TailnetExpirer cuts a retired incarnation off the tailnet. tailnet.Tailnet
+// implements it.
 type TailnetExpirer interface {
+	// ExpireByKey revokes the pre-auth key keyID, then expires every node that
+	// registered with it. A key that is gone, or that no node used, is not an
+	// error.
+	ExpireByKey(ctx context.Context, keyID uint64) error
+	// ExpireNode expires the nodes reporting hostname, and returns an error
+	// wrapping tailnet.ErrNodeNotFound when there is none. It is the fallback
+	// for an incarnation with no key id recorded.
 	ExpireNode(ctx context.Context, hostname string) error
 }
 
@@ -59,7 +65,10 @@ type TokenDeleter interface {
 	DeleteBootstrapToken(ctx context.Context, id string) error
 }
 
-var _ TailnetExpirer = (*tailnet.Tailnet)(nil)
+var (
+	_ TailnetExpirer = (*tailnet.Tailnet)(nil)
+	_ NodeKeys       = (*tailnet.Tailnet)(nil)
+)
 
 type tombstoned struct {
 	ID       string `db:"id"`
@@ -155,33 +164,37 @@ func (s *Store) RetireMachine(ctx context.Context, machineID string) ([]string, 
 	return names, errors.Join(errs...)
 }
 
-// IncarnationKey returns the id, node name and public key of the incarnation named
-// by id, node name, or both, whatever its state. When both are given they must
-// name the same incarnation. ErrNotFound means none does.
-func (s *Store) IncarnationKey(ctx context.Context, incarnationID, nodeName string) (id, node string, key ed25519.PublicKey, err error) {
-	var row struct {
-		ID        string `db:"id"`
-		NodeName  string `db:"node_name"`
-		PublicKey []byte `db:"public_key"`
-	}
+// LeaveTarget is what the leave handler needs to know about an incarnation.
+type LeaveTarget struct {
+	ID        string `db:"id"`
+	NodeName  string `db:"node_name"`
+	State     string `db:"state"`
+	PublicKey []byte `db:"public_key"`
+}
+
+// LeaveTarget returns the incarnation named by id, node name, or both, whatever
+// its state. When both are given they must name the same incarnation.
+// ErrNotFound means none does.
+func (s *Store) LeaveTarget(ctx context.Context, incarnationID, nodeName string) (LeaveTarget, error) {
+	const q = "SELECT id, node_name, state, public_key FROM incarnations WHERE "
+	var (
+		t   LeaveTarget
+		err error
+	)
 	switch {
 	case incarnationID != "" && nodeName != "":
-		err = s.db.GetContext(ctx, &row,
-			"SELECT id, node_name, public_key FROM incarnations WHERE id = ? AND node_name = ?", incarnationID, nodeName)
+		err = s.db.GetContext(ctx, &t, q+"id = ? AND node_name = ?", incarnationID, nodeName)
 	case incarnationID != "":
-		err = s.db.GetContext(ctx, &row, "SELECT id, node_name, public_key FROM incarnations WHERE id = ?", incarnationID)
+		err = s.db.GetContext(ctx, &t, q+"id = ?", incarnationID)
 	case nodeName != "":
-		err = s.db.GetContext(ctx, &row, "SELECT id, node_name, public_key FROM incarnations WHERE node_name = ?", nodeName)
+		err = s.db.GetContext(ctx, &t, q+"node_name = ?", nodeName)
 	default:
-		return "", "", nil, ErrNotFound
+		return LeaveTarget{}, ErrNotFound
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", nil, ErrNotFound
+		return LeaveTarget{}, ErrNotFound
 	}
-	if err != nil {
-		return "", "", nil, err
-	}
-	return row.ID, row.NodeName, ed25519.PublicKey(row.PublicKey), nil
+	return t, err
 }
 
 // cleanup runs the steps of a retired incarnation that are not yet done. Steps
@@ -191,9 +204,11 @@ func (s *Store) cleanup(ctx context.Context, id string) error {
 	var inc struct {
 		NodeName   string       `db:"node_name"`
 		State      string       `db:"state"`
+		KeyID      int64        `db:"tailnet_key_id"`
 		ReleasedAt sql.NullTime `db:"released_at"`
 	}
-	err := s.db.GetContext(ctx, &inc, "SELECT node_name, state, released_at FROM incarnations WHERE id = ?", id)
+	err := s.db.GetContext(ctx, &inc,
+		"SELECT node_name, state, tailnet_key_id, released_at FROM incarnations WHERE id = ?", id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -222,7 +237,7 @@ func (s *Store) cleanup(ctx context.Context, id string) error {
 		run  func() error
 	}{
 		{StepDeleteNode, func() error { return s.deleteNode(ctx, inc.NodeName) }},
-		{StepExpireTailnet, func() error { return s.expireTailnet(ctx, inc.NodeName) }},
+		{StepExpireTailnet, func() error { return s.expireTailnet(ctx, inc.NodeName, uint64(inc.KeyID)) }},
 		{StepDeleteToken, func() error { return s.deleteToken(ctx, id) }},
 	} {
 		if done[step.name] {
@@ -269,10 +284,19 @@ func (s *Store) deleteNode(ctx context.Context, name string) error {
 	return s.cfg.Nodes.DeleteNode(ctx, name)
 }
 
-func (s *Store) expireTailnet(ctx context.Context, name string) error {
+// expireTailnet goes by the key the incarnation enrolled with: the hostname a
+// node reports is its own say, so it neither proves a node is this
+// incarnation's nor that it is not. Only with no key id recorded does it fall
+// back to the hostname, where a missing node counts as done.
+func (s *Store) expireTailnet(ctx context.Context, name string, keyID uint64) error {
 	if s.cfg.Tailnet == nil {
 		return errNotWired
 	}
+	if keyID != 0 {
+		return s.cfg.Tailnet.ExpireByKey(ctx, keyID)
+	}
+	log.Error().Str("node", name).
+		Msg("No tailnet key recorded for this incarnation. Expiring by hostname, which the node itself reports")
 	err := s.cfg.Tailnet.ExpireNode(ctx, name)
 	if errors.Is(err, tailnet.ErrNodeNotFound) {
 		return nil
@@ -301,8 +325,9 @@ func (s *Store) deleteToken(ctx context.Context, id string) error {
 	return err
 }
 
-// sweep retries the cleanup of every retired incarnation not yet released.
-func (s *Store) sweep(ctx context.Context) error {
+// sweep retries the cleanup of every retired incarnation not yet released, and
+// calls each with every incarnation's outcome.
+func (s *Store) sweep(ctx context.Context, each func(id string, err error)) error {
 	var ids []string
 	if err := s.db.SelectContext(ctx, &ids,
 		"SELECT id FROM incarnations WHERE state = 'retired' AND released_at IS NULL ORDER BY tombstoned_at, id"); err != nil {
@@ -313,46 +338,97 @@ func (s *Store) sweep(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := s.cleanup(ctx, id); err != nil {
+		err := s.cleanup(ctx, id)
+		if each != nil {
+			each(id, err)
+		}
+		if err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
+// Kick wakes the Retirer for a sweep now. It never blocks.
+func (s *Store) Kick() {
+	select {
+	case s.kick <- struct{}{}:
+	default:
+	}
+}
+
 // Retirer retries unfinished retirements in the background.
 type Retirer struct {
 	Store *Store
-	// Interval is how often Run sweeps, SweepInterval when zero.
+	// Interval is how often Run sweeps; SweepInterval when zero or less.
 	Interval time.Duration
 	Logger   *zerolog.Logger
+
+	stuck map[string]string // incarnation id to the last error logged for it
 }
 
 // Sweep runs the cleanup steps not yet done of every retired incarnation that is
 // not released. Its error joins those of each incarnation.
-func (r *Retirer) Sweep(ctx context.Context) error { return r.Store.sweep(ctx) }
+func (r *Retirer) Sweep(ctx context.Context) error { return r.Store.sweep(ctx, nil) }
 
-// Run sweeps at once and then every Interval until ctx is done.
-func (r *Retirer) Run(ctx context.Context) {
+func (r *Retirer) logger() zerolog.Logger {
 	logger := log.Logger
 	if r.Logger != nil {
 		logger = *r.Logger
 	}
-	logger = logger.With().Str("component", "retirer").Logger()
+	return logger.With().Str("component", "retirer").Logger()
+}
+
+// sweepAndLog sweeps and logs each stuck incarnation's error only when it differs
+// from the one last logged for it.
+func (r *Retirer) sweepAndLog(ctx context.Context) {
+	logger := r.logger()
+	if r.stuck == nil {
+		r.stuck = map[string]string{}
+	}
+	seen := map[string]bool{}
+	err := r.Store.sweep(ctx, func(id string, err error) {
+		if err == nil {
+			return
+		}
+		seen[id] = true
+		if msg := err.Error(); r.stuck[id] != msg {
+			r.stuck[id] = msg
+			logger.Warn().Err(err).Str("incarnation", id).Msg("Retirement cleanup failed. Retrying")
+		}
+	})
+	if ctx.Err() != nil {
+		return
+	}
+	for id := range r.stuck {
+		if !seen[id] {
+			delete(r.stuck, id)
+		}
+	}
+	if err != nil && len(seen) == 0 {
+		logger.Warn().Err(err).Msg("Listing retirements to retry")
+	}
+}
+
+// Run sweeps at once, then every Interval and whenever an enrolment retires an
+// earlier install, until ctx is done.
+func (r *Retirer) Run(ctx context.Context) {
 	interval := r.Interval
-	if interval == 0 {
+	if interval <= 0 {
 		interval = SweepInterval
 	}
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
-		if err := r.Sweep(ctx); err != nil && ctx.Err() == nil {
-			logger.Warn().Err(err).Msg("Retrying retirement cleanup")
+		if ctx.Err() != nil {
+			return
 		}
+		r.sweepAndLog(ctx)
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		case <-r.Store.kick:
 		}
 	}
 }
