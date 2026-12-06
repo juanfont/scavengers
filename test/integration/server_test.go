@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -161,6 +163,95 @@ func tcpProbe(ip string, port int) string {
 func podFetch(url string) error {
 	_, err := SrvKubectl("-n", tenantNS, "exec", tenantPod, "--", "wget", "-q", "-T", "3", "-O-", url)
 	return err
+}
+
+// probeDial reports whether the probe container opens a TCP connection to
+// ip:port within 3 seconds.
+func probeDial(ip string, port int) bool {
+	_, err := Exec(probeName, "nc", "-z", "-w", "3", ip, strconv.Itoa(port))
+	return err == nil
+}
+
+// TestAPIServerOffTheNetwork checks that the server host keeps the API server
+// off the network. It dials from a neighbour on the server's network that the
+// harness does not fence. A retired machine keeps valid client certificates,
+// so the tailnet must be its only way to the API server.
+func TestAPIServerOffTheNetwork(t *testing.T) {
+	tp := beginServer(t)
+	defer tp.done(t)
+
+	clusterIP, err := SrvKubectl("get", "service", "kubernetes", "-o", "jsonpath={.spec.clusterIP}")
+	must(t, err)
+	_ = exec.Command("docker", "rm", "-f", probeName).Run()
+	if out, err := exec.Command("docker", "run", "-d", "--name", probeName, "--cap-add", "NET_ADMIN",
+		"--network", wanNet, "busybox:1.37", "sleep", "3600").CombinedOutput(); err != nil {
+		t.Fatalf("docker run %s: %v\n%s", probeName, err, out)
+	}
+	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", probeName).Run() })
+	// A neighbour can route any address through the server. Linux takes a
+	// packet for a local address on any interface, and kube-proxy rewrites
+	// the cluster IP to 198.18.0.1:6443 whatever interface it came in on.
+	for _, dst := range []string{"198.18.0.1/32", clusterIP + "/32"} {
+		_, err := Exec(probeName, "ip", "route", "add", dst, "via", tp.srvIP)
+		must(t, err)
+	}
+
+	if !probeDial(tp.srvIP, portalPort) {
+		t.Fatalf("positive control: the portal at %s:%d does not answer", tp.srvIP, portalPort)
+	}
+	if !probeDial("198.18.0.1", portalPort) {
+		t.Fatalf("positive control: the portal does not answer at 198.18.0.1:%d routed through the server", portalPort)
+	}
+	for _, a := range []struct {
+		ip   string
+		port int
+	}{{tp.srvIP, 6443}, {tp.srvIP, 6444}, {"198.18.0.1", 6443}, {clusterIP, 443}} {
+		if probeDial(a.ip, a.port) {
+			t.Errorf("a neighbour reaches the API server at %s:%d", a.ip, a.port)
+		}
+	}
+
+	// k3s listens on 6443 only on loopback and the virtual address.
+	ln, err := Exec(srvName, "netstat", "-ltn")
+	must(t, err)
+	for _, l := range strings.Split(ln, "\n") {
+		f := strings.Fields(l)
+		if len(f) < 4 || !strings.HasSuffix(f[3], ":6443") {
+			continue
+		}
+		switch strings.TrimSuffix(f[3], ":6443") {
+		case "127.0.0.1", "::1", "198.18.0.1":
+		default:
+			t.Errorf("k3s listens on %s", f[3])
+		}
+	}
+
+	// The host itself and a pod on the server node still reach it.
+	if _, err := Exec(srvName, "kubectl", "get", "--raw", "/readyz"); err != nil {
+		t.Errorf("kubectl on the server: %v", err)
+	}
+	if out, _ := Exec(srvName, "wget", "-T", "3", "-q", "-O-", "http://127.0.0.1:6443/"); !strings.Contains(out, "400") {
+		t.Errorf("no answer at 127.0.0.1:6443 on the server: %q", out)
+	}
+	must(t, SrvKubectlApply(fmt.Sprintf(`apiVersion: v1
+kind: Pod
+metadata: {name: apiprobe, namespace: %s}
+spec:
+  nodeName: %s
+  terminationGracePeriodSeconds: 1
+  containers:
+  - name: main
+    image: busybox:1.37
+    imagePullPolicy: IfNotPresent
+    command: ["sh", "-c", "while true; do sleep 1; done"]
+`, tenantNS, srvName)))
+	defer func() { _, _ = SrvKubectl("-n", tenantNS, "delete", "pod", "apiprobe", "--wait=false") }()
+	_, err = SrvKubectl("-n", tenantNS, "wait", "--for=condition=Ready", "pod/apiprobe", "--timeout=2m")
+	must(t, err)
+	out, _ := SrvKubectl("-n", tenantNS, "exec", "apiprobe", "--", "wget", "-T", "3", "-q", "-O-", "http://"+clusterIP+":443/")
+	if !strings.Contains(out, "400") {
+		t.Errorf("a pod on the server node gets no answer from the kubernetes service at %s:443: %q", clusterIP, out)
+	}
 }
 
 func TestJoinApproveRun(t *testing.T) {

@@ -747,18 +747,22 @@ func percentile(d []time.Duration, p float64) time.Duration {
 //	                   and scav agent, which runs the k3s agent
 //	scav-it-donorhs    the donor's own Headscale, stock binary
 //	scav-it-donorpeer  a peer on the donor's tailnet with an HTTP server
+//	scav-it-probe      busybox on scav-it-wan with no fence, started by
+//	                   TestAPIServerOffTheNetwork
 //
 // scav-it-srv and scav-it-agent share scav-it-wan. The agent and the donor's
 // containers share scav-it-donor. The agent drops all TCP to the server's
 // address except the portal and Headscale's two ports, so the API server is
 // reached only through Scav's tailnet. UDP stays open for WireGuard, STUN
-// and DERP's STUN.
+// and DERP's STUN. The server's own firewall, which keeps 6443
+// off the network, is checked from scav-it-probe.
 const (
 	srvName       = "scav-it-srv"
 	oidcName      = "scav-it-oidc"
 	agentName     = "scav-it-agent"
 	donorHSName   = "scav-it-donorhs"
 	donorPeerName = "scav-it-donorpeer"
+	probeName     = "scav-it-probe"
 	wanNet        = "scav-it-wan"
 	donorNet      = "scav-it-donor"
 
@@ -963,7 +967,7 @@ func teardownServer() {
 	if os.Getenv("SCAV_IT_KEEP") != "" {
 		return
 	}
-	for _, c := range []string{agentName, donorPeerName, donorHSName, oidcName, srvName} {
+	for _, c := range []string{probeName, agentName, donorPeerName, donorHSName, oidcName, srvName} {
 		_ = exec.Command("docker", "rm", "-f", c).Run()
 	}
 	for _, n := range []string{wanNet, donorNet} {
@@ -980,7 +984,7 @@ func (t *Topology) write(rel, content string, mode os.FileMode) error {
 }
 
 func (t *Topology) start(netbin string) error {
-	for _, c := range []string{agentName, donorPeerName, donorHSName, oidcName, srvName} {
+	for _, c := range []string{probeName, agentName, donorPeerName, donorHSName, oidcName, srvName} {
 		_ = exec.Command("docker", "rm", "-f", c).Run()
 	}
 	for _, n := range []string{wanNet, donorNet} {
