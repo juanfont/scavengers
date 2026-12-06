@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/juanfont/scavengers/internal/agent/join"
+	"github.com/juanfont/scavengers/internal/joinproto"
 )
 
 // The server tests run in this order on one topology, each building on the
@@ -22,6 +23,7 @@ const (
 	labelMachine  = "node-restriction.kubernetes.io/scav-machine"
 	labelGPUClass = "node-restriction.kubernetes.io/scav-gpu-class"
 	tenantPod     = "tenant"
+	pinnedPod     = "pinned"
 	// oldState is where TestLeave keeps a copy of what join wrote, for
 	// TestRetiredReconnect to bring back.
 	oldState = "/var/lib/scav-it-old-state.tar"
@@ -82,7 +84,37 @@ type nodeJSON struct {
 	} `json:"metadata"`
 	Spec struct {
 		PodCIDR string `json:"podCIDR"`
+		Taints  []struct {
+			Key, Value, Effect string
+		} `json:"taints"`
 	} `json:"spec"`
+}
+
+// tainted reports whether the node carries the pending taint.
+func (n nodeJSON) tainted() bool {
+	for _, t := range n.Spec.Taints {
+		if t.Key == joinproto.PendingTaint && t.Effect == "NoSchedule" {
+			return true
+		}
+	}
+	return false
+}
+
+// tenantManifest is the tenant pod, placed on the machine by its label.
+func (tp *Topology) tenantManifest() string {
+	return fmt.Sprintf(`apiVersion: v1
+kind: Pod
+metadata: {name: %s, namespace: %s}
+spec:
+  nodeSelector: {%s: %q}
+  dnsPolicy: Default
+  terminationGracePeriodSeconds: 1
+  containers:
+  - name: main
+    image: busybox:1.37
+    imagePullPolicy: IfNotPresent
+    command: ["sh", "-c", "echo hello-from-scav; while true; do sleep 1; done"]
+`, tenantPod, tenantNS, labelMachine, tp.machineID)
 }
 
 // getNode returns the Node, or ok false when it does not exist.
@@ -182,29 +214,50 @@ func TestJoinApproveRun(t *testing.T) {
 	if l := scavLabels(n); len(l) != 0 || n.Spec.PodCIDR != "" {
 		t.Fatalf("before approval: labels %v, pod range %q, want none", l, n.Spec.PodCIDR)
 	}
+	if !n.tainted() {
+		t.Fatalf("before approval: taints %+v, want the pending taint", n.Spec.Taints)
+	}
 	if out, err := bootstrapAuth(tp.bootstrapSecret); err != nil {
 		t.Fatalf("positive control: the bootstrap token does not authenticate before approval: %v %s", err, out)
 	}
 
+	must(t, SrvKubectlApply(tp.tenantManifest()))
+	// A pod pinned to the node by name, with no placement label to wait for,
+	// is kept off it by the pending taint alone.
 	must(t, SrvKubectlApply(fmt.Sprintf(`apiVersion: v1
 kind: Pod
 metadata: {name: %s, namespace: %s}
 spec:
-  nodeSelector: {%s: %q}
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+        - matchFields: [{key: metadata.name, operator: In, values: [%s]}]
   dnsPolicy: Default
   terminationGracePeriodSeconds: 1
   containers:
   - name: main
     image: busybox:1.37
     imagePullPolicy: IfNotPresent
-    command: ["sh", "-c", "echo hello-from-scav; while true; do sleep 1; done"]
-`, tenantPod, tenantNS, labelMachine, tp.machineID)))
+    command: ["sh", "-c", "while true; do sleep 1; done"]
+`, pinnedPod, tenantNS, tp.nodeName)))
 	time.Sleep(10 * time.Second)
 	phase, err := SrvKubectl("-n", tenantNS, "get", "pod", tenantPod, "-o", "jsonpath={.status.phase} {.spec.nodeName}")
 	must(t, err)
 	if strings.TrimSpace(phase) != "Pending" {
 		t.Fatalf("before approval the pod is %q, want Pending and unscheduled", phase)
 	}
+	phase, err = SrvKubectl("-n", tenantNS, "get", "pod", pinnedPod, "-o", "jsonpath={.status.phase} {.spec.nodeName}")
+	must(t, err)
+	why, err := SrvKubectl("-n", tenantNS, "get", "pod", pinnedPod, "-o", `jsonpath={.status.conditions[?(@.type=="PodScheduled")].message}`)
+	must(t, err)
+	// The scheduler does not name the taint. The pending taint is the node's
+	// only one, so it is the one that keeps the pod off.
+	n, _ = getNode(t, tp.nodeName)
+	if strings.TrimSpace(phase) != "Pending" || !strings.Contains(why, "untolerated taint") || len(n.Spec.Taints) != 1 || !n.tainted() {
+		t.Fatalf("before approval the pinned pod is %q, %q, node taints %+v, want Pending for the pending taint alone", phase, why, n.Spec.Taints)
+	}
+	t.Logf("pinned pod before approval: %s", why)
 
 	out, err = func() (string, error) { o, _, err := ScavServer("enrolment", "approve", tp.machineID); return o, err }()
 	must(t, err)
@@ -219,6 +272,12 @@ spec:
 		t.Fatalf("labels %v and pod range %q after approval, want %v and a range", scavLabels(n), n.Spec.PodCIDR, want)
 	}
 	t.Logf("labelled %v after approval, pod range %s", time.Since(start).Round(time.Millisecond), n.Spec.PodCIDR)
+	if err := waitFor(time.Minute, time.Second, func() bool {
+		n, _ = getNode(t, tp.nodeName)
+		return !n.tainted()
+	}); err != nil {
+		t.Fatalf("pending taint still on the node after approval: %+v", n.Spec.Taints)
+	}
 	cidr, err := netip.ParsePrefix(n.Spec.PodCIDR)
 	if err != nil || cidr.Bits() != 24 || !netip.MustParsePrefix("10.40.0.0/13").Contains(cidr.Addr()) {
 		t.Fatalf("pod range %q is not a /24 in 10.40.0.0/13", n.Spec.PodCIDR)
@@ -236,6 +295,17 @@ spec:
 	}); err != nil {
 		desc, _ := SrvKubectl("-n", tenantNS, "describe", "pod", tenantPod)
 		t.Fatalf("pod is %q, want Running on %s:\n%s", phase, tp.nodeName, desc)
+	}
+	if err := waitFor(2*time.Minute, time.Second, func() bool {
+		out, err := SrvKubectl("-n", tenantNS, "get", "pod", pinnedPod, "-o", "jsonpath={.status.phase} {.spec.nodeName}")
+		phase = out
+		return err == nil && out == "Running "+tp.nodeName
+	}); err != nil {
+		t.Fatalf("pinned pod is %q after approval, want Running on %s", phase, tp.nodeName)
+	}
+	// The later tests count one tenant.
+	if _, err := SrvKubectl("-n", tenantNS, "delete", "pod", pinnedPod, "--grace-period=0", "--force", "--wait"); err != nil {
+		t.Fatal(err)
 	}
 	podIP, err := SrvKubectl("-n", tenantNS, "get", "pod", tenantPod, "-o", "jsonpath={.status.podIP}")
 	must(t, err)
@@ -362,14 +432,40 @@ func TestLeave(t *testing.T) {
 	tp := beginServer(t, "TestJoinApproveRun")
 	defer tp.done(t)
 
-	if _, err := SrvKubectl("-n", tenantNS, "delete", "pod", "--all", "--grace-period=0", "--force"); err != nil {
+	// A tenant runs when the owner stops the agent. Stopping it stops k3s,
+	// and the tenant's container lives on. leave must kill it.
+	// scav release would start a 10 minute cooldown. A missing state file
+	// starts the agent lending, as the agent tests' Release does.
+	must(t, StopJoinedAgent())
+	if _, err := AgentExec("rm", "-f", stateFile); err != nil {
 		t.Fatal(err)
 	}
-	if err := waitFor(time.Minute, time.Second, func() bool {
-		cs, err := AgentExec("crictl", "ps", "-a", "-q", "--label", "io.kubernetes.pod.namespace="+tenantNS)
-		return err == nil && strings.TrimSpace(cs) == ""
+	must(t, StartJoinedAgent())
+	if err := waitFor(30*time.Second, 500*time.Millisecond, func() bool {
+		out, err := AgentExec(scavBin, "status")
+		return err == nil && strings.Contains(out, "lending")
 	}); err != nil {
-		t.Fatalf("tenant containers still on the machine: %v", err)
+		out, _ := AgentExec(scavBin, "status")
+		t.Fatalf("agent not lending after the restart: %s", out)
+	}
+	if _, err := SrvKubectl("-n", tenantNS, "delete", "pod", "--all", "--grace-period=0", "--force", "--wait"); err != nil {
+		t.Fatal(err)
+	}
+	must(t, SrvKubectlApply(tp.tenantManifest()))
+	var ids []string
+	if err := waitFor(3*time.Minute, time.Second, func() bool {
+		ids, _ = agentTenants()
+		return len(ids) == 1
+	}); err != nil {
+		desc, _ := SrvKubectl("-n", tenantNS, "describe", "pod", tenantPod)
+		t.Fatalf("tenant not running on the machine: %v\n%s", ids, desc)
+	}
+	pidOut, err := AgentExec("crictl", "inspect", "--output", "go-template", "--template", "{{.info.pid}}", ids[0])
+	must(t, err)
+	pid := strings.TrimSpace(pidOut)
+	alive := func() bool {
+		out, err := AgentSh("grep '^State:' /proc/" + pid + "/status 2>/dev/null || echo gone")
+		return err == nil && !strings.Contains(out, "gone") && !strings.Contains(out, "Z")
 	}
 
 	manifest, err := AgentExec("cat", "/var/lib/scav/install.json")
@@ -382,20 +478,42 @@ func TestLeave(t *testing.T) {
 	must(t, json.Unmarshal([]byte(manifest), &m))
 
 	must(t, StopJoinedAgent())
+	if !alive() {
+		t.Fatalf("positive control: the tenant's process %s died with the agent, so leave has nothing to kill", pid)
+	}
+	t.Logf("tenant process %s still running with the agent stopped", pid)
 	// TestRetiredReconnect brings this back after the retirement.
 	if _, err := AgentSh("tar -cf " + oldState + " /var/lib/scav /etc/scav /etc/cni/net.d/10-scav-island.conflist " +
 		"/var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d/scav-gate.toml"); err != nil {
 		t.Fatal(err)
 	}
 
-	// The agent wrote its hold state when it reclaimed. join never wrote it,
-	// so leave keeps it and says so.
+	// join never wrote the agent's hold state, so when the agent has written
+	// it leave keeps it and says so. The GPU here is the agent's fake, which
+	// leave cannot open, so it checks the cgroups only and says so.
+	_, err = AgentExec("test", "-f", stateFile)
+	hadState := err == nil
 	out, warn, err := Exec2(agentName, scavBin, "leave")
 	must(t, err)
-	if want := "left. Kept /var/lib/scav/state.json, the agent's own state. Remove it if you won't run scav again.\n"; out != want {
+	want := ""
+	if hadState {
+		want = "kept /var/lib/scav/state.json, the agent's own state. Remove it if you won't run scav again\n"
+	}
+	want += "kept /var/lib/rancher/k3s, the cni0 bridge and k3s's iptables chains. Remove them by hand if you won't run k3s again\n" +
+		"left, removed what join wrote\n"
+	if out != want {
 		t.Fatalf("scav leave said %q, %q, want %q", out, warn, want)
 	}
 	t.Logf("scav leave warned: %q", warn)
+	if !strings.Contains(warn, "killed the borrowed containers still running\n") || !strings.Contains(warn, "GPU not checked, ") {
+		t.Fatalf("scav leave did not say it killed the tenant and left the GPU unchecked: %q", warn)
+	}
+	if alive() {
+		t.Fatalf("the tenant's process %s is still running after leave", pid)
+	}
+	if ev, err := AgentExec("cat", "/sys/fs/cgroup/kubepods/cgroup.events"); err != nil || !strings.Contains(ev, "populated 0") {
+		t.Fatalf("kubepods after leave: %q, %v", ev, err)
+	}
 	if strings.Contains(warn, "could not tell the server") {
 		t.Fatalf("leave did not reach the server: %q", warn)
 	}
