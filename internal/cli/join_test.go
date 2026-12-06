@@ -1,0 +1,135 @@
+package cli
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/juanfont/scavengers/internal/agent/join"
+	"github.com/juanfont/scavengers/internal/joinproto"
+)
+
+// joinMachine points join and leave at a temp root and a test server.
+func joinMachine(t *testing.T) (root string, srv *httptest.Server, refuse *atomic.Bool) {
+	t.Helper()
+	root = t.TempDir()
+	cg := filepath.Join(root, "sys/fs/cgroup")
+	if err := os.MkdirAll(cg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cg, "cgroup.controllers"), []byte("cpu\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	k3s := filepath.Join(t.TempDir(), "k3s")
+	if err := os.WriteFile(k3s, []byte("#!/bin/sh\necho 'k3s version "+join.K3sVersion+" (abc)'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	refuse = new(atomic.Bool)
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if refuse.Load() {
+			http.Error(w, "join token not valid", http.StatusForbidden)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/enrol":
+			json.NewEncoder(w).Encode(joinproto.EnrolResponse{
+				MachineID: "m1", NodeName: "scav-m1-1", PodCIDR: "10.40.1.0/24",
+				TailnetKey: "tskey", ServerTailnetIP: "100.64.0.1", K3sToken: "K10tok",
+				APIAddress: joinproto.APIAddress,
+			})
+		case "/api/leave":
+			w.Write([]byte(`{}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	old := joinOptions
+	joinOptions = func(o *join.Options) {
+		o.Root, o.K3s, o.Client = root, k3s, srv.Client()
+	}
+	t.Cleanup(func() { joinOptions = old })
+	t.Setenv(EnvOwnerSocket, "/run/scav/agent.sock")
+	return root, srv, refuse
+}
+
+func withStdin(t *testing.T, s string) {
+	t.Helper()
+	old := stdin
+	stdin = strings.NewReader(s)
+	t.Cleanup(func() { stdin = old })
+}
+
+func TestJoinAndLeave(t *testing.T) {
+	root, srv, _ := joinMachine(t)
+	withStdin(t, "scav_SECRETTOKEN\n")
+	code, out, errOut := run("join", "--server", srv.URL)
+	if code != 0 || out != "joined as scav-m1-1, waiting for approval\n" {
+		t.Fatalf("join exit %d, out %q, err %q", code, out, errOut)
+	}
+	if strings.Contains(out+errOut, "SECRET") {
+		t.Fatalf("token printed: %q %q", out, errOut)
+	}
+	if _, err := os.Stat(filepath.Join(root, join.StatePath)); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut = run("leave")
+	if code != 0 || out != "left, the machine is back to how it was\n" {
+		t.Fatalf("leave exit %d, out %q, err %q", code, out, errOut)
+	}
+	if strings.ContainsAny(out+errOut, "–—") {
+		t.Fatalf("dash in %q %q", out, errOut)
+	}
+}
+
+func TestJoinFailsHalfway(t *testing.T) {
+	_, srv, refuse := joinMachine(t)
+	refuse.Store(true)
+	withStdin(t, "scav_SECRETTOKEN\n")
+	code, out, errOut := run("join", "--server", srv.URL)
+	if code != 1 || out != "" {
+		t.Fatalf("exit %d, out %q", code, out)
+	}
+	if !strings.HasPrefix(errOut, "join failed: ") || !strings.Contains(errOut, "join token not valid") ||
+		!strings.Contains(errOut, join.IdentityPath) || !strings.Contains(errOut, "scav leave") {
+		t.Fatalf("err %q", errOut)
+	}
+}
+
+func TestLeaveKeptFile(t *testing.T) {
+	root, srv, _ := joinMachine(t)
+	withStdin(t, "scav_TOKEN\n")
+	if code, _, errOut := run("join", "--server", srv.URL); code != 0 {
+		t.Fatalf("join: %s", errOut)
+	}
+	if err := os.WriteFile(filepath.Join(root, join.CNIConfPath), []byte("mine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := run("leave")
+	if code != 0 || !strings.Contains(out, "kept "+join.CNIConfPath+", it changed after join\n") ||
+		!strings.HasSuffix(out, "left, except what is listed above\n") {
+		t.Fatalf("exit %d, out %q, err %q", code, out, errOut)
+	}
+}
+
+func TestLeaveNotJoined(t *testing.T) {
+	joinMachine(t)
+	code, _, errOut := run("leave")
+	if code != 1 || !strings.Contains(errOut, "has not joined") {
+		t.Fatalf("exit %d, err %q", code, errOut)
+	}
+}
+
+func TestJoinUsage(t *testing.T) {
+	joinMachine(t)
+	for _, args := range [][]string{{"join"}, {"join", "--server"}, {"join", "--server", "https://x", "extra"}, {"leave", "now"}} {
+		if code, _, _ := run(args...); code != 2 {
+			t.Errorf("%v: exit %d, want 2", args, code)
+		}
+	}
+}

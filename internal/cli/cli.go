@@ -1,5 +1,6 @@
 // Package cli is the owner's side of scav: status, pause, resume, reclaim,
-// exec and release, talking to the agent over the owner socket.
+// exec and release, talking to the agent over the owner socket, and join and
+// leave, which add the machine to a cluster and take it out.
 package cli
 
 import (
@@ -30,6 +31,9 @@ const usage = `usage:
   scav reclaim --wait         take the machine back and wait until it is yours
   scav exec -- CMD [ARGS...]  take the machine, run CMD, then give it back
   scav release                give the machine back, lending again in 10 minutes
+  scav join --server URL [--k3s PATH] [--hook PATH]
+                              join a cluster (root), the token is read from stdin
+  scav leave                  leave the cluster and remove what join wrote (root)
   scav agent [flags]          run the agent (root)
   scav hook                   OCI hook, reads the container state on stdin
 `
@@ -41,6 +45,10 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	}
 	cmd, rest := args[0], args[1:]
 	switch cmd {
+	case "join":
+		return joinCmd(rest, stdout, stderr)
+	case "leave":
+		return leaveCmd(rest, stdout, stderr)
 	case "status", "pause", "resume", "release":
 		if len(rest) != 0 {
 			return badUsage(stderr)
