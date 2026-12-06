@@ -20,6 +20,9 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
+	"github.com/gorilla/mux"
+	"github.com/juanfont/scavengers/internal/server/clientip"
+	"github.com/juanfont/scavengers/internal/server/middleware"
 	"github.com/juanfont/scavengers/internal/server/types"
 	"github.com/rs/zerolog"
 	authv1 "k8s.io/api/authentication/v1"
@@ -79,16 +82,48 @@ var testTeams = func() []types.Team {
 	return []types.Team{{Name: "team-a", Group: "idp-a"}, {Name: "team-b", Group: "idp-b"}}
 }
 
-func newProxy(t *testing.T, up *upstream, ids map[string]Identity) *httptest.Server {
+func newHandler(t *testing.T, up *upstream, ids map[string]Identity) http.Handler {
 	t.Helper()
 	u, err := url.Parse(up.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(New(u, http.DefaultTransport, fakeVerifier{ids}, staticToken("sa-token"), testTeams, zerolog.Nop()))
+	return New(u, http.DefaultTransport, fakeVerifier{ids}, staticToken("sa-token"), testTeams, zerolog.Nop())
+}
+
+func newProxy(t *testing.T, up *upstream, ids map[string]Identity) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(newHandler(t, up, ids))
 	t.Cleanup(srv.Close)
 	return srv
 }
+
+// newRoutedProxy mounts the proxy the way the portal does, behind the router's
+// middleware and in front of a catch-all frontend.
+func newRoutedProxy(t *testing.T, up *upstream, ids map[string]Identity) *httptest.Server {
+	t.Helper()
+	ip, err := clientip.NewClientIP(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := mux.NewRouter()
+	router.Use(ip.Middleware)
+	router.Use(middleware.Metrics())
+	router.Use(middleware.Logging(zerolog.Nop()))
+	router.Use(middleware.Recovery())
+	router.Use(middleware.NoFrames())
+	router.PathPrefix(Prefix + "/").Handler(newHandler(t, up, ids))
+	router.PathPrefix("/").HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "frontend", http.StatusTeapot)
+	})
+	srv := httptest.NewServer(router)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+type mounts map[string]func(*testing.T, *upstream, map[string]Identity) *httptest.Server
+
+var allMounts = mounts{"direct": newProxy, "routed": newRoutedProxy}
 
 func get(t *testing.T, url string, hdr map[string]string) (*http.Response, string) {
 	t.Helper()
@@ -234,6 +269,12 @@ func TestProxyUpstreamDown(t *testing.T) {
 }
 
 func TestProxyUpgrade(t *testing.T) {
+	for name, mount := range allMounts {
+		t.Run(name, func(t *testing.T) { testUpgrade(t, mount) })
+	}
+}
+
+func testUpgrade(t *testing.T, mount func(*testing.T, *upstream, map[string]Identity) *httptest.Server) {
 	up := newUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, rw, err := http.NewResponseController(w).Hijack()
 		if err != nil {
@@ -247,7 +288,7 @@ func TestProxyUpgrade(t *testing.T) {
 		fmt.Fprint(rw, "echo "+line)
 		rw.Flush()
 	}))
-	srv := newProxy(t, up, alice)
+	srv := mount(t, up, alice)
 
 	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
 	if err != nil {
@@ -272,6 +313,12 @@ func TestProxyUpgrade(t *testing.T) {
 }
 
 func TestProxyStreamsChunks(t *testing.T) {
+	for name, mount := range allMounts {
+		t.Run(name, func(t *testing.T) { testStreams(t, mount) })
+	}
+}
+
+func testStreams(t *testing.T, mount func(*testing.T, *upstream, map[string]Identity) *httptest.Server) {
 	release := make(chan struct{})
 	up := newUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Write([]byte("one\n"))
@@ -279,7 +326,7 @@ func TestProxyStreamsChunks(t *testing.T) {
 		<-release
 		w.Write([]byte("two\n"))
 	}))
-	srv := newProxy(t, up, alice)
+	srv := mount(t, up, alice)
 	req, _ := http.NewRequest("GET", srv.URL+"/k8s/log", nil)
 	req.Header.Set("Authorization", "Bearer alice")
 	res, err := http.DefaultClient.Do(req)
@@ -431,5 +478,55 @@ func TestSATokenSourceErrorNotCached(t *testing.T) {
 	fail = false
 	if tok, err := ts.Token(context.Background()); err != nil || tok != "good" {
 		t.Fatalf("%q %v", tok, err)
+	}
+}
+
+func TestProxyRefusesConnectionNamingIdentityHeaders(t *testing.T) {
+	up := newUpstream(t, ok200())
+	srv := newProxy(t, up, alice)
+	for _, conn := range []string{
+		"Impersonate-User, Impersonate-Group, Authorization",
+		"close, impersonate-group",
+		"Authorization",
+		"cookie",
+		"Impersonate-Extra-Scopes",
+	} {
+		res, body := get(t, srv.URL+"/k8s/api", map[string]string{"Authorization": "Bearer alice", "Connection": conn})
+		if res.StatusCode != 400 || !strings.Contains(body, `"kind":"Status"`) {
+			t.Errorf("%q: %d %s", conn, res.StatusCode, body)
+		}
+	}
+	if _, _, hits := up.last(); hits != 0 {
+		t.Fatalf("upstream called %d times", hits)
+	}
+}
+
+func TestProxyKeepsIdentityWithUnrelatedConnectionHeader(t *testing.T) {
+	up := newUpstream(t, ok200())
+	srv := newProxy(t, up, alice)
+	res, _ := get(t, srv.URL+"/k8s/api", map[string]string{"Authorization": "Bearer alice", "Connection": "X-Foo", "X-Foo": "1"})
+	if res.StatusCode != 200 {
+		t.Fatalf("status %d", res.StatusCode)
+	}
+	hdr, _, _ := up.last()
+	if hdr.Get("Authorization") != "Bearer sa-token" || hdr.Get("Impersonate-User") != "oidc:alice@x" ||
+		strings.Join(hdr.Values("Impersonate-Group"), ",") != "scav:team-a" {
+		t.Fatalf("headers %v", hdr)
+	}
+	if hdr.Get("X-Foo") != "" {
+		t.Error("hop-by-hop header forwarded")
+	}
+}
+
+func TestProxyEmptyGroupMapsToNoTeam(t *testing.T) {
+	up := newUpstream(t, ok200())
+	u, _ := url.Parse(up.URL)
+	teams := func() []types.Team { return []types.Team{{Name: "oops", Group: ""}} }
+	srv := httptest.NewServer(New(u, http.DefaultTransport,
+		fakeVerifier{map[string]Identity{"e": {Email: "e@x", Groups: []string{""}}}}, staticToken("sa"), teams, zerolog.Nop()))
+	t.Cleanup(srv.Close)
+	res, body := get(t, srv.URL+"/k8s/api", map[string]string{"Authorization": "Bearer e"})
+	if res.StatusCode != 403 || !strings.Contains(body, "not in any scav team") {
+		t.Fatalf("%d %s", res.StatusCode, body)
 	}
 }

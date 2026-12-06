@@ -129,6 +129,28 @@ func New(upstream *url.URL, rt http.RoundTripper, v Verifier, ts TokenSource, te
 				pr.Out.URL.Path = "/"
 			}
 			pr.Out.Host = upstream.Host
+
+			// Identity is set here, on the outgoing request, because the
+			// reverse proxy drops every header the client's Connection header
+			// names before Rewrite runs. Nothing set earlier would survive.
+			c, _ := pr.In.Context().Value(callKey{}).(call)
+			for h := range pr.Out.Header {
+				if strings.HasPrefix(strings.ToLower(h), "impersonate-") {
+					pr.Out.Header.Del(h)
+				}
+			}
+			pr.Out.Header.Del("Cookie")
+			pr.Out.Header.Set("Authorization", "Bearer "+c.saToken)
+			pr.Out.Header.Set("Impersonate-User", "oidc:"+c.email)
+			for _, t := range c.teams {
+				pr.Out.Header.Add("Impersonate-Group", "scav:"+t)
+			}
+		},
+		ModifyResponse: func(res *http.Response) error {
+			c, _ := res.Request.Context().Value(callKey{}).(call)
+			p.log.Debug().Str("method", res.Request.Method).Str("path", res.Request.URL.Path).
+				Str("user", c.email).Int("status", res.StatusCode).Msg("proxy")
+			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			p.log.Warn().Err(err).Str("path", r.URL.Path).Msg("API server unreachable")
@@ -137,6 +159,15 @@ func New(upstream *url.URL, rt http.RoundTripper, v Verifier, ts TokenSource, te
 	}
 	return p
 }
+
+// call is what the handler verified about a request, for Rewrite.
+type call struct {
+	email   string
+	teams   []string
+	saToken string
+}
+
+type callKey struct{}
 
 type proxy struct {
 	verifier Verifier
@@ -161,6 +192,9 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var teams []string
 	for _, t := range p.teams() {
+		if t.Group == "" {
+			continue
+		}
 		for _, g := range id.Groups {
 			if g == t.Group {
 				teams = append(teams, t.Name)
@@ -181,21 +215,20 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Nothing the client sent about who it is reaches the API server.
-	for h := range r.Header {
-		if strings.HasPrefix(strings.ToLower(h), "impersonate-") {
-			r.Header.Del(h)
+	// A Connection header that names an identity header would make the
+	// reverse proxy drop it. Refuse the request rather than guess.
+	for _, v := range r.Header.Values("Connection") {
+		for _, name := range strings.Split(v, ",") {
+			n := strings.ToLower(strings.TrimSpace(name))
+			if n == "authorization" || n == "cookie" || strings.HasPrefix(n, "impersonate-") {
+				writeStatus(w, http.StatusBadRequest, "BadRequest", "Connection must not name an identity header")
+				return
+			}
 		}
 	}
-	r.Header.Del("Cookie")
-	r.Header.Set("Authorization", "Bearer "+sa)
-	r.Header.Set("Impersonate-User", "oidc:"+id.Email)
-	for _, t := range teams {
-		r.Header.Add("Impersonate-Group", "scav:"+t)
-	}
 
-	p.log.Debug().Str("method", r.Method).Str("path", r.URL.Path).Str("user", id.Email).Msg("proxy")
-	p.rp.ServeHTTP(w, r)
+	ctx := context.WithValue(r.Context(), callKey{}, call{email: id.Email, teams: teams, saToken: sa})
+	p.rp.ServeHTTP(w, r.WithContext(ctx))
 }
 
 func bearer(r *http.Request) (string, bool) {

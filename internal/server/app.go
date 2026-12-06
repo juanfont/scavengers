@@ -353,6 +353,7 @@ func (a *App) mountProxy(ctx context.Context, router *mux.Router) error {
 	// the system roots, so it cannot reach a k3s API server.
 	rt := a.deps.ProxyTransport
 	if rt == nil {
+		log.Warn().Msg("No API server transport for the proxy. Using the system roots")
 		rt = http.DefaultTransport
 	}
 	upstream := &url.URL{Scheme: "https", Host: a.config.K3s.APIUpstream}
