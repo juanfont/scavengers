@@ -4,7 +4,7 @@ Scavengers shares idle GPUs inside an organisation. Machines join one Kubernetes
 
 It runs on workstations and servers people already have. An organisation runs one small server, and joining a machine takes one command.
 
-Scavengers is early. What exists today is the agent that runs on each machine. The server, the controller and the join flow are next. Nothing here is ready for production.
+Scavengers is early. What exists today is the agent that runs on each machine, the server and the join flow. The controller is next. Nothing here is ready for production.
 
 ## The promise
 
@@ -31,7 +31,8 @@ One tested combination per release. Preflight will reject anything else once the
 | cgroups | v2 only |
 | GPUs | NVIDIA compute cards that don't drive a display |
 | Kueue | v0.21.0 (for the controller, not yet built) |
-| Headscale | v0.29.8 (embedded in the server, not yet built) |
+| Headscale | v0.29.8 (embedded in the server) |
+| Tailscale | v1.106.4 |
 
 ## How the agent works
 
@@ -40,6 +41,65 @@ One tested combination per release. Preflight will reject anything else once the
 - Reclaim is gate, settle, kill, verify. Kill goes through containerd and falls back to `cgroup.kill` when containerd is unreachable. Verify asks NVML which processes hold each card.
 - An owner job started without telling Scavengers is noticed within a poll and reclaimed the same way.
 - The agent holds no Kubernetes credential.
+
+## Running the server
+
+`scav-server` is the portal, the machine registry and an embedded Headscale. It needs a k3s server on the same host.
+
+Copy `config.example.yml` to `config.yml` and fill it in. The keys that matter:
+
+- `listen_addr`, `advertise_url` and `portal.tls_cert`, `portal.tls_key`. With both portal keys set the portal serves HTTPS. `scav join` speaks only HTTPS, so without them put a TLS proxy in front and point `advertise_url` at it.
+- `oidc.*` for sign-in, and `session.authentication_key` and `session.encryption_key`.
+- `tailnet.*` for Headscale. It listens on its own port, `tailnet.listen_addr`, and agents reach it at `tailnet.server_url`. It needs a real TLS certificate, `tailnet.tls_cert` and `tailnet.tls_key`, for that address.
+- `k3s.binary`, `k3s.kubeconfig` and `k3s.api_upstream` say how the server talks to k3s.
+
+Run k3s with the flags listed in `config.example.yml`. The server, not k3s, hands each node its pod range from `10.40.0.0/13`.
+
+```
+scav-server serve -c config.yml
+```
+
+`just dev` runs the server and the Vite dev server together. `just build` builds the frontend and the binary.
+
+## The first admin
+
+Sign in once through the portal, then from the server:
+
+```
+scav-server make-admin you@example.com -c config.yml
+```
+
+`scav-server list-admins` and `scav-server remove-admin` do the rest.
+
+## Adding a machine
+
+An admin adds a machine in the portal, or from the server:
+
+```
+scav-server machine add --owner alice@example.com --class rtx4090-24g -c config.yml
+```
+
+It prints a one-time join token.
+
+## Joining a machine
+
+On the machine, as root:
+
+```
+echo "$TOKEN" | scav join --server https://scav.example.com:8080
+```
+
+Add `--ca ca.pem` when the server's certificate comes from a private CA. `scav` must be installed at `/opt/scav/bin/scav`, because the base runtime spec points the gate hook there. Build it with cgo so it has NVML.
+
+Join writes the machine's identity, the containerd drop-in, the base runtime spec, the island CNI config and the k3s agent config. Then start the agent with `scav agent`, which supervises k3s. The node registers without tenant labels. An admin approves it in the portal, or on the server:
+
+```
+scav-server enrolment approve <machine id> -c config.yml
+```
+
+After approval the node gets its labels and can lend. To take a machine out, run `scav leave` as root. It tells the server, which deletes the node and expires the tailnet node, then removes what join wrote.
+
+Run the agent under systemd with `KillMode=process`. Otherwise restarting `scav` kills k3s's containers.
 
 ## Building
 
@@ -83,9 +143,13 @@ SCAV_IT_IMAGES=/path/to/images go test -tags integration -timeout 40m ./test/int
 
 | Path | What |
 | --- | --- |
-| `cmd/scav` | the binary: agent, hook and owner commands |
+| `cmd/scav` | the binary: agent, hook, join, leave and owner commands |
+| `cmd/scav-server` | the server binary |
 | `internal/agent` | the agent's packages |
-| `internal/cli` | owner commands |
+| `internal/cli` | owner commands, join and leave |
+| `internal/server` | the portal, enrolment, embedded Headscale and k3s glue |
+| `internal/joinproto` | the join and leave protocol |
+| `web` | the portal frontend |
 | `deploy/k3s` | containerd drop-in and base runtime spec for the gate hook |
 | `test/integration` | k3s-in-Docker harness and acceptance tests |
 | `spike/` | experiments that settled design risks, with their findings |

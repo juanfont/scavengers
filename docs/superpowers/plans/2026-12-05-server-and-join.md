@@ -231,3 +231,20 @@ test/integration/server_test.go  server and agent containers end to end
 - [ ] **Step 1:** README: how to run `scav-server`, create the first admin, add a machine and join it. AGENTS.md: the server layout and the version pinning rule for Headscale and Tailscale.
 - [ ] **Step 2:** Run `go build ./... && go vet ./... && go test -race ./...` and expect PASS.
 - [ ] **Step 3:** Commit `docs: server and join`.
+
+### Task 12: Continuous integration on GitHub Actions
+
+**Files:**
+- Create: `.github/workflows/ci.yml`, `.github/workflows/integration.yml`
+- Modify: `test/integration/harness.go` (image source fallback), `test/integration/README.md`, `AGENTS.md` (one line on CI)
+
+**Interfaces:**
+- Produces: CI that runs on GitHub-hosted `ubuntu-24.04` runners, no secrets needed.
+  - `ci.yml`, on push to any branch and on pull_request: Go 1.27.4 via actions/setup-go (go-version-file: go.mod), module cache; `go build ./...`, `go vet ./...`, `go vet -tags integration ./test/integration/`, `go test -race ./...`, `CGO_ENABLED=0 go build ./cmd/scav ./cmd/scav-server`; Node 22 via actions/setup-node with npm cache on web/package-lock.json; `npm ci && npm run build && npm test` in web/, then `git diff --exit-code web/dist/.gitkeep` style check that the placeholder survives. gofmt check (`test -z "$(gofmt -l . | grep -v '^web/node_modules/')"`).
+  - `integration.yml`, on pull_request, nightly schedule (cron 03:17 UTC) and workflow_dispatch: one job per suite (agent: `-run 'Test(Exec|Unannounced|Reclaim|Start|Agent|Sidecar|Owner)'`, server: the server tests' names), each `go test -tags integration -v -timeout 60m ./test/integration/ -run ...`, with `concurrency` so a new push cancels the old run. On failure, upload the harness's container logs (`docker logs` of scav-it-* containers and the agent/server logs inside them) as an artifact.
+- Harness: when `SCAV_IT_IMAGES` is unset, use the k3s image's default registry pulls instead of mounting an air-gap dir (runners have internet), and load busybox:1.37 from the registry. Keep the air-gap path working when the variable is set. Skip with a clear message only when Docker is missing.
+
+- [ ] **Step 1:** Make the harness image source work both ways; run the agent integration suite locally with SCAV_IT_IMAGES set (air-gapped host) to prove nothing broke. The pull path can only be proven in Actions.
+- [ ] **Step 2:** Write both workflows. Validate them with `actionlint` if available (`go run github.com/rhysd/actionlint/cmd/actionlint@latest`), else carefully by hand.
+- [ ] **Step 3:** Document in test/integration/README.md and one line in AGENTS.md: unit CI on every push, integration on PRs and nightly, GPU acceptance tests not in CI.
+- [ ] **Step 4:** Commit `ci: unit tests on push, integration suites on PRs and nightly`. Do not push; the controller reports and the user decides when to push.

@@ -5,9 +5,13 @@ set positional-arguments
 default:
     @just --list
 
-# Run Vite and the Go server together via the juango CLI
+# Run the Go server and Vite together, Vite proxies /api to :8080
 dev:
-    juango dev
+    #!/usr/bin/env bash
+    set -euo pipefail
+    go run ./cmd/scav-server serve -c config.yml &
+    trap 'kill $(jobs -p) 2>/dev/null' EXIT
+    cd web && npm run dev
 
 # Build the frontend and the server binary
 build:

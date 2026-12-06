@@ -69,11 +69,4 @@ kn-srv
 
 ## Running it
 
-```
-CGO_ENABLED=0 go build -o <netbin>/fwd ./spike/net/fwd
-spike/net/up.sh <netbin> <airgap-images-dir>
-spike/net/tests.sh
-spike/net/t-two-tun.sh <netbin>
-```
-
-`<netbin>` holds `headscale`, `tailscale`, `tailscaled` and `fwd`.
+The scripts and the forwarder were removed once `internal/agent/tailnet` and the end to end tests absorbed them. They are in git history before the commit `docs: server and join`.
