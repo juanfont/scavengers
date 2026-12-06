@@ -7,7 +7,7 @@ import (
 )
 
 // airgapFiles are what an images directory must hold.
-var airgapFiles = []string{"k3s-airgap-images-amd64.tar.zst", "busybox.tar"}
+var airgapFiles = []string{"k3s-airgap-images-amd64.tar.zst", "busybox.tar", "kueue.tar"}
 
 // netbinFiles are the stock binaries for the donor's own tailnet.
 var netbinFiles = []string{"headscale", "tailscale", "tailscaled"}

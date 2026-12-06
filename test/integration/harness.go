@@ -1018,9 +1018,10 @@ func (t *Topology) startServer() error {
 			issuer, issuer+"/auth", issuer+"/token", issuer+"/keys"),
 		"etc/config.yml": fmt.Sprintf(`listen_addr: "0.0.0.0:%[1]d"
 advertise_url: "https://%[2]s:%[1]d"
-classes: [rtx4090-24g]
+classes: [rtx4090-24g, fake-1g]
 teams:
   - name: team-a
+  - name: team-b
 database:
   path: /var/lib/scav-server/scav.db
 session:
@@ -1091,6 +1092,9 @@ k3s:
 	if _, err := SrvKubectl("create", "namespace", tenantNS); err != nil {
 		return err
 	}
+	if err := installKueue(); err != nil {
+		return err
+	}
 
 	logf("starting scav-server")
 	if _, err := run(nil, "docker", "exec", "-d", srvName, "sh", "-c",
@@ -1107,6 +1111,49 @@ k3s:
 	if out, _ := Exec(srvName, "cat", serverLog); !strings.Contains(out, "Portal listening") {
 		return fmt.Errorf("scav-server did not start:\n%s", out)
 	}
+	return nil
+}
+
+// kueueManifest is the Kueue install manifest, relative to the repo root.
+const kueueManifest = "deploy/kueue/kueue-v0.21.0.yaml"
+
+// installKueue applies the Kueue manifest on the server, keeps its pod on the
+// server node and waits until its webhook admits a LocalQueue. The air-gapped
+// run has the image from kueue.tar; otherwise the node pulls it.
+func installKueue() error {
+	start := time.Now()
+	logf("installing Kueue")
+	f, err := os.Open(filepath.Join(repoRoot(), kueueManifest))
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := run(f, "docker", "exec", "-i", srvName, "kubectl", "apply", "--server-side", "-f", "-"); err != nil {
+		return err
+	}
+	// Tenant pods run on the machine once it lends. Kueue stays on the server,
+	// where the API server reaches its webhook.
+	if _, err := SrvKubectl("-n", "kueue-system", "patch", "deployment", "kueue-controller-manager", "--type=merge",
+		"-p", `{"spec":{"template":{"spec":{"nodeSelector":{"kubernetes.io/hostname":"`+srvName+`"}}}}}`); err != nil {
+		return err
+	}
+	if _, err := SrvKubectl("-n", "kueue-system", "rollout", "status", "deployment/kueue-controller-manager", "--timeout=5m"); err != nil {
+		return err
+	}
+	probe := fmt.Sprintf(`apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata: {name: webhook-probe, namespace: %s}
+spec: {clusterQueue: webhook-probe}
+`, tenantNS)
+	var last error
+	if err := waitFor(3*time.Minute, 2*time.Second, func() bool {
+		_, last = run(strings.NewReader(probe), "docker", "exec", "-i", srvName,
+			"kubectl", "create", "--dry-run=server", "-f", "-")
+		return last == nil
+	}); err != nil {
+		return fmt.Errorf("the Kueue webhook does not answer: %v", last)
+	}
+	logf("Kueue ready after %v", time.Since(start).Round(time.Millisecond))
 	return nil
 }
 
@@ -1324,9 +1371,12 @@ func ScavJoin(token string) (string, error) {
 
 // StartJoinedAgent starts scav agent on the joined machine and waits until it
 // answers on its owner socket.
-func StartJoinedAgent() error {
+func StartJoinedAgent() error { return startJoinedAgentWith(joinedAgentArgs) }
+
+// startJoinedAgentWith starts the agent on the joined machine with args.
+func startJoinedAgentWith(args []string) error {
 	cmd := fmt.Sprintf("mkdir -p /run/scav; echo $$ > %s; exec %s >> %s 2>&1",
-		agentPIDFile, strings.Join(joinedAgentArgs, " "), agentLog)
+		agentPIDFile, strings.Join(args, " "), agentLog)
 	if _, err := run(nil, "docker", "exec", "-d", agentName, "sh", "-c", cmd); err != nil {
 		return err
 	}

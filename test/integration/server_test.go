@@ -37,14 +37,9 @@ const (
 // dumps the agent's and the server's logs if the test fails.
 func beginServer(t *testing.T, needs ...string) *Topology {
 	t.Helper()
-	if skipReason != "" {
-		t.Skip(skipReason)
-	}
-	skip, err := startTopology()
-	if skip != "" {
-		t.Skip(skip)
-	}
-	must(t, err)
+	tp := beginTopology(t)
+	// The controller tests run first, on the same machine.
+	must(t, tp.ctrlLeave())
 	for _, s := range needs {
 		if !topo.stage[s] {
 			t.Fatalf("needs %s, which did not pass. Run the server tests together, in order", s)
@@ -56,6 +51,25 @@ func beginServer(t *testing.T, needs ...string) *Topology {
 			t.Logf("scav-server log, last lines:\n%s", ServerLogTail(60))
 		}
 	})
+	return tp
+}
+
+// beginTopology skips when the server topology cannot run and starts it.
+func beginTopology(t *testing.T) *Topology {
+	t.Helper()
+	if skipReason != "" {
+		t.Skip(skipReason)
+	}
+	skip, err := startTopology()
+	if skip != "" {
+		t.Skip(skip)
+	}
+	must(t, err)
+	// The donor's Tailscale as it was before Scav touched the machine, for
+	// TestOwnTailscaleUntouched. The controller tests join it first.
+	if len(topo.tailscaleSnapshots) == 0 {
+		topo.snapshotDonor(t, "before join")
+	}
 	return topo
 }
 
@@ -171,7 +185,6 @@ func TestJoinApproveRun(t *testing.T) {
 	tp := beginServer(t)
 	defer tp.done(t)
 
-	tp.snapshotDonor(t, "before join")
 	// The machine reaches the server's portal over TCP, but not its API
 	// server: that goes only through Scav's tailnet.
 	if out := tcpProbe(tp.srvIP, portalPort); !strings.Contains(out, "400") {
@@ -181,7 +194,7 @@ func TestJoinApproveRun(t *testing.T) {
 		t.Fatalf("the machine reaches the API server at %s:6443 directly: %q", tp.srvIP, out)
 	}
 
-	stdout, stderr, err := ScavServer("machine", "add", "--owner", machineOwner, "--class", machineClass)
+	stdout, stderr, err := ScavServer("machine", "add", "--owner", machineOwner, "--class", machineClass, "--team", tenantNS)
 	must(t, err)
 	m := addedRE.FindStringSubmatch(stderr)
 	if m == nil {

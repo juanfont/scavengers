@@ -3,14 +3,15 @@
 These run the real `scav` binary on one k3s node in Docker, with the fake
 GPU (`--gpu=fake-mirror`), and check acceptance tests 1 to 7 of the agent.
 The server tests (`server_test.go`) run `scav-server` and `scav join` on
-their own k3s nodes. The images come from a local directory when
+their own k3s nodes. The controller tests (`controller_test.go`) use the same
+nodes, with Kueue, to check quota, taints, holds and reconcile. The images come from a local directory when
 `SCAV_IT_IMAGES` is set, and from the registries when it is not.
 
 ## In CI
 
 `.github/workflows/ci.yml` runs build, vet, unit tests and the frontend on
-every push. `.github/workflows/integration.yml` runs the agent and server
-suites on pull requests, nightly at 03:17 UTC and on demand. It sets no
+every push. `.github/workflows/integration.yml` runs the agent, server and
+controller suites on pull requests, nightly at 03:17 UTC and on demand. It sets no
 `SCAV_IT_IMAGES`, so the nodes pull their images, and it downloads the
 stock tailnet binaries with pinned checksums into `SCAV_IT_NETBIN`. On
 failure it uploads the container logs. The GPU acceptance tests are not in
@@ -28,6 +29,8 @@ CI.
     k3s release page
     (`https://github.com/k3s-io/k3s/releases/download/v1.37.3%2Bk3s1/k3s-airgap-images-amd64.tar.zst`).
   - `busybox.tar`, from `docker pull busybox:1.37 && docker save busybox:1.37 -o busybox.tar`.
+  - `kueue.tar`, from `docker pull registry.k8s.io/kueue/kueue:v0.21.0 &&
+    docker save registry.k8s.io/kueue/kueue:v0.21.0 -o kueue.tar`.
 - For the server tests, the image `busybox:1.37` on the host, and the
   stock `headscale` v0.29.8, `tailscale` and `tailscaled` v1.106.4 binaries
   for the machine's own tailnet, in `SCAV_IT_NETBIN` or in `netbin` inside
@@ -84,6 +87,24 @@ They run in order on one topology and each needs the ones before it:
   the portal and Headscale's ports, so the API server is reached only
   through Scav's tailnet.
 - `scav-it-donorhs` and `scav-it-donorpeer` are the donor's own tailnet.
+- Kueue runs on `scav-it-srv`, from `deploy/kueue/kueue-v0.21.0.yaml`. The
+  harness waits until its webhook admits a LocalQueue before scav-server
+  starts. The server's config has teams `team-a` and `team-b` and classes
+  `rtx4090-24g` and `fake-1g`.
+
+## The controller tests
+
+They run before the server tests, on the same machine. The first one adds
+it to `team-a` with class `fake-1g`, joins it and approves it, and runs the
+agent with `--report-interval=1s --cooldown=5s --unreconciled-after=20s`.
+The kubelet does not know the fake card, so the harness gives the node one
+`nvidia.com/gpu` through a status patch, and again whenever the kubelet
+zeroes it on registering. That is a test-only step and it is logged. Each
+test starts from the machine lending with no tenants. The first server test
+makes the machine leave and then removes what leave keeps and a new node
+cannot reuse: `/var/lib/scav`, k3s's agent certificates, the node password,
+the CNI state and the `cni0` bridge. The server tests then join it afresh.
+The donor's Tailscale is recorded before the controller tests join.
 
 Logs are in `/var/log/scav-server.log` on the server and
 `/var/log/scav-agent.log` on the machine.

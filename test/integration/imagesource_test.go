@@ -24,7 +24,7 @@ func TestImageSourceUnsetPulls(t *testing.T) {
 }
 
 func TestImageSourceSetMounts(t *testing.T) {
-	src, err := chooseImageSource("/im", existsIn("/im/k3s-airgap-images-amd64.tar.zst", "/im/busybox.tar"))
+	src, err := chooseImageSource("/im", existsIn("/im/k3s-airgap-images-amd64.tar.zst", "/im/busybox.tar", "/im/kueue.tar"))
 	if err != nil {
 		t.Fatal(err)
 	}
