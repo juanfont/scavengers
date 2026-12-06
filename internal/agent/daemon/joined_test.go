@@ -1,0 +1,340 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/juanfont/scavengers/internal/agent/api"
+	"github.com/juanfont/scavengers/internal/agent/dnat"
+	"github.com/juanfont/scavengers/internal/agent/join"
+	"github.com/juanfont/scavengers/internal/agent/state"
+	"github.com/juanfont/scavengers/internal/agent/tailnet"
+	"github.com/juanfont/scavengers/internal/joinproto"
+)
+
+// fakeNode stands in for the tsnet node: it dials up, an echo server, for
+// every address, and records what it dialed.
+type fakeNode struct {
+	cfg    tailnet.Config
+	up     string
+	mu     sync.Mutex
+	dialed []string
+	closed bool
+}
+
+func (n *fakeNode) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	n.mu.Lock()
+	n.dialed = append(n.dialed, addr)
+	n.mu.Unlock()
+	var d net.Dialer
+	return d.DialContext(ctx, network, n.up)
+}
+
+func (n *fakeNode) Close() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.closed = true
+	return nil
+}
+
+// nodes replaces startNode for the test and returns the nodes started.
+func nodes(t *testing.T) func() []*fakeNode {
+	t.Helper()
+	up := echoServer(t)
+	var mu sync.Mutex
+	var started []*fakeNode
+	old := startNode
+	startNode = func(_ context.Context, c tailnet.Config) node {
+		mu.Lock()
+		defer mu.Unlock()
+		n := &fakeNode{cfg: c, up: up}
+		started = append(started, n)
+		return n
+	}
+	t.Cleanup(func() { startNode = old })
+	return func() []*fakeNode {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(started)
+	}
+}
+
+func echoServer(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	must(t, err)
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				io.Copy(c, c)
+			}()
+		}
+	}()
+	return l.Addr().String()
+}
+
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	must(t, err)
+	defer l.Close()
+	return l.Addr().String()
+}
+
+// joined sets the fixture up as a joined machine: join.json next to the
+// state, a fake iptables, a k3s that records its arguments in a file and
+// runs until SIGTERM, and a free forwarder port. It returns the fake
+// iptables and the k3s record file.
+func (f *fixture) joined() (*dnat.Fake, string) {
+	f.t.Helper()
+	dir := filepath.Dir(f.cfg.StatePath)
+	must(f.t, os.MkdirAll(dir, 0o700))
+	st := join.State{
+		EnrolResponse: joinproto.EnrolResponse{
+			MachineID: "m1", NodeName: "scav-m1-1", PodCIDR: "10.40.1.0/24",
+			TailnetKey: "tskey-1", ServerTailnetIP: "100.64.0.1", K3sToken: "K10tok",
+			APIAddress: joinproto.APIAddress, ControlURL: "https://hs.example.com",
+		},
+		ServerURL: "https://scav.example.com",
+	}
+	must(f.t, st.Save(filepath.Join(dir, "join.json")))
+	record := filepath.Join(f.t.TempDir(), "k3s-record")
+	f.cfg.K3s = script(f.t, `echo "$@" >> `+record+`
+trap 'echo term >> `+record+`; exit 0' TERM
+while :; do sleep 0.05; done`)
+	ipt := dnat.NewFake()
+	f.cfg.Iptables = ipt
+	f.cfg.ForwardAddr = freeAddr(f.t)
+	f.cfg.DNATInterval = 50 * time.Millisecond
+	return ipt, record
+}
+
+// run starts the agent and waits for its owner socket. stop ends it and
+// returns Run's error.
+func (f *fixture) run() (stop func() error) {
+	f.t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, f.cfg) }()
+	stopped := false
+	var err error
+	stop = func() error {
+		if stopped {
+			return err
+		}
+		stopped = true
+		cancel()
+		select {
+		case err = <-done:
+		case <-time.After(15 * time.Second):
+			err = errors.New("Run did not return")
+		}
+		return err
+	}
+	f.t.Cleanup(func() { stop() })
+	eventually(f.t, "the owner socket", func() bool {
+		c, err := net.Dial("unix", f.cfg.OwnerSocket)
+		if err == nil {
+			c.Close()
+		}
+		return err == nil
+	})
+	return stop
+}
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestNoJoinNoTailnet checks an agent without join.json starts no tailnet
+// node, touches no iptables rule, runs no k3s and opens no forwarder port.
+func TestNoJoinNoTailnet(t *testing.T) {
+	started := nodes(t)
+	f := newFixture(t)
+	ipt := dnat.NewFake()
+	f.cfg.Iptables = ipt
+	record := filepath.Join(t.TempDir(), "k3s-record")
+	f.cfg.K3s = script(t, `echo "$@" >> `+record)
+	f.cfg.ForwardAddr = freeAddr(t)
+	f.cfg.DNATInterval = 20 * time.Millisecond
+	f.start()
+	f.waitPhase(state.Lending)
+	time.Sleep(200 * time.Millisecond)
+
+	if n := len(started()); n != 0 {
+		t.Errorf("%d tailnet nodes started", n)
+	}
+	if c := ipt.Calls(); len(c) != 0 {
+		t.Errorf("iptables called: %q", c)
+	}
+	if _, err := os.Stat(record); !os.IsNotExist(err) {
+		t.Errorf("k3s ran: %v", err)
+	}
+	if c, err := net.Dial("tcp", f.cfg.ForwardAddr); err == nil {
+		c.Close()
+		t.Errorf("forwarder listening on %s", f.cfg.ForwardAddr)
+	}
+}
+
+// TestDNATInstalledAndRechecked runs a joined agent: the node starts with
+// join.json's settings, the forwarder carries a connection to the server's
+// tailnet address, the DNAT rule goes in and comes back when removed, k3s
+// starts with its config, and shutdown stops k3s and removes the rule.
+func TestDNATInstalledAndRechecked(t *testing.T) {
+	started := nodes(t)
+	f := newFixture(t)
+	ipt, record := f.joined()
+	stop := f.run()
+	f.waitPhase(state.Lending)
+
+	eventually(t, "the DNAT rule", ipt.Present)
+	ns := started()
+	if len(ns) != 1 {
+		t.Fatalf("%d nodes started, want 1", len(ns))
+	}
+	want := tailnet.Config{
+		Dir:        filepath.Join(filepath.Dir(f.cfg.StatePath), "tailnet"),
+		Hostname:   "scav-m1-1",
+		ControlURL: "https://hs.example.com",
+		AuthKey:    "tskey-1",
+	}
+	if c := ns[0].cfg; c.Dir != want.Dir || c.Hostname != want.Hostname || c.ControlURL != want.ControlURL || c.AuthKey != want.AuthKey || c.Port != 0 {
+		t.Fatalf("node config %+v, want %+v", c, want)
+	}
+
+	// The forwarder reaches the server's tailnet address.
+	c, err := net.Dial("tcp", f.cfg.ForwardAddr)
+	must(t, err)
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	c.Write([]byte("ping"))
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(c, buf); err != nil || string(buf) != "ping" {
+		t.Fatalf("through the forwarder: %q %v", buf, err)
+	}
+	c.Close()
+	ns[0].mu.Lock()
+	dialed := slices.Clone(ns[0].dialed)
+	ns[0].mu.Unlock()
+	if !slices.Equal(dialed, []string{"100.64.0.1:6443"}) {
+		t.Fatalf("dialed %v", dialed)
+	}
+
+	k3sConfig := filepath.Join(filepath.Dir(f.cfg.StatePath), "k3s-agent.yaml")
+	eventually(t, "k3s to start", func() bool {
+		b, _ := os.ReadFile(record)
+		return strings.Contains(string(b), "agent --config "+k3sConfig)
+	})
+
+	// Someone flushes the rule: it comes back.
+	ipt.Flush()
+	eventually(t, "the DNAT rule to come back", ipt.Present)
+	if n := ipt.Count(); n != 1 {
+		t.Fatalf("%d rules, want 1", n)
+	}
+
+	if err := stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if ipt.Present() {
+		t.Error("DNAT rule left after shutdown")
+	}
+	if b, _ := os.ReadFile(record); !strings.Contains(string(b), "term") {
+		t.Errorf("k3s not sent SIGTERM: %q", b)
+	}
+	ns[0].mu.Lock()
+	closed := ns[0].closed
+	ns[0].mu.Unlock()
+	if !closed {
+		t.Error("tailnet node not closed")
+	}
+}
+
+// TestDNATRuleNotOursStays checks a rule already in place when the agent
+// started, left by a crash, is used and left on shutdown.
+func TestDNATRuleNotOursStays(t *testing.T) {
+	nodes(t)
+	f := newFixture(t)
+	ipt, record := f.joined()
+	ipt.Insert()
+	stop := f.run()
+	eventually(t, "k3s to start", func() bool {
+		b, _ := os.ReadFile(record)
+		return strings.Contains(string(b), "agent")
+	})
+	time.Sleep(150 * time.Millisecond)
+	for _, c := range ipt.Calls() {
+		if strings.Contains(c, " -I ") {
+			t.Fatalf("inserted a rule already there: %q", c)
+		}
+	}
+	if err := stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !ipt.Present() {
+		t.Error("removed a rule the agent did not insert")
+	}
+}
+
+// TestJoinedFailuresLeaveGateAlone checks the gate and reclaim work as
+// before when everything a joined machine adds fails: iptables errors, the
+// forwarder port is taken and k3s is missing.
+func TestJoinedFailuresLeaveGateAlone(t *testing.T) {
+	nodes(t)
+	f := newFixture(t)
+	ipt, _ := f.joined()
+	ipt.SetErr(errors.New("iptables broke"))
+	f.cfg.K3s = filepath.Join(t.TempDir(), "no-k3s")
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	must(t, err)
+	defer taken.Close()
+	f.cfg.ForwardAddr = taken.Addr().String()
+
+	f.rt.add(tenantID)
+	f.start()
+	f.waitPhase(state.Lending)
+	rep := f.do(api.OpReclaim)
+	if !rep.OK {
+		t.Fatalf("reclaim = %+v", rep)
+	}
+	if !slices.Contains(f.rt.stopped(), tenantID) {
+		t.Fatal("tenant not stopped by reclaim")
+	}
+	f.waitPhase(state.OwnerHeld)
+}
+
+// TestCorruptJoinStateLeavesGateAlone checks an unreadable join.json starts
+// nothing joined and the agent runs as before.
+func TestCorruptJoinStateLeavesGateAlone(t *testing.T) {
+	started := nodes(t)
+	f := newFixture(t)
+	ipt, _ := f.joined()
+	must(t, os.WriteFile(filepath.Join(filepath.Dir(f.cfg.StatePath), "join.json"), []byte("{"), 0o600))
+	f.start()
+	f.waitPhase(state.Lending)
+	time.Sleep(150 * time.Millisecond)
+	if len(started()) != 0 || len(ipt.Calls()) != 0 {
+		t.Fatalf("joined parts started from a corrupt join.json")
+	}
+}

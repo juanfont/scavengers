@@ -71,6 +71,7 @@ func runAgent(args []string) int {
 	fakeExtra := fs.String("gpu-fake-extra", "", "with fake-mirror, a file of extra GPU processes, one \"pid usedBytes compute\" per line")
 	procRoot := fs.String("proc-root", "/proc", "proc root")
 	cgroupRoot := fs.String("cgroup-root", "/sys/fs/cgroup", "cgroup v2 root")
+	k3s := fs.String("k3s", "k3s", "k3s binary, run as the k3s agent once this machine has joined")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -107,6 +108,7 @@ func runAgent(args []string) int {
 		Exempt:      ex,
 		Runtime:     cri,
 		Cached:      cri.Cached,
+		K3s:         *k3s,
 	}
 	switch *gpuKind {
 	case "nvml":

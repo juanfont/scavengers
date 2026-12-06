@@ -42,7 +42,9 @@ Go 1.27.4 or newer. Pinned stack: k3s v1.37.3+k3s1, containerd 2.3.7, NRI v0.12,
 - `internal/agent/owner` detects owner jobs started outside Scavengers
 - `internal/agent/api` hook and owner sockets
 - `internal/agent/hook`, `internal/agent/nriplugin` the barrier and the second check
-- `internal/agent/daemon` wiring and startup order
+- `internal/agent/tailnet` the tsnet node and the forwarder to the API server
+- `internal/agent/dnat` the DNAT rule for the API server's virtual address
+- `internal/agent/daemon` wiring and startup order, and the supervised k3s agent
 - `internal/cli`, `cmd/scav` owner commands and the binary
 
 `spike/*/FINDINGS.md` record why the design is what it is (tun mode vs tsnet, NRI failing open, Kueue behaviour). Read them before changing those areas. Spike code is throwaway and not imported by anything.

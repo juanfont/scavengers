@@ -4,7 +4,10 @@
 //
 // Startup order matters. The gate is shut from the start, and tenants left
 // over from before a restart are killed and verified gone before either
-// socket accepts. The gate opens last, when Machine.Start is called.
+// socket accepts. The gate opens last, when Machine.Start is called. On a
+// machine that has joined, the tailnet node, the forwarder, the DNAT rule
+// and the k3s agent start just before that, and the gate never waits on
+// them.
 //
 // The runtime's tenant cache is what reclaim falls back on when containerd
 // is unreachable: it kills the cached cgroups. The reaper loop refreshes
@@ -38,6 +41,7 @@ import (
 	"time"
 
 	"github.com/juanfont/scavengers/internal/agent/api"
+	"github.com/juanfont/scavengers/internal/agent/dnat"
 	"github.com/juanfont/scavengers/internal/agent/exempt"
 	"github.com/juanfont/scavengers/internal/agent/gate"
 	"github.com/juanfont/scavengers/internal/agent/gpu"
@@ -84,6 +88,15 @@ type Config struct {
 	OwnerInterval, SettleInterval, ReapInterval, TickInterval, DriverInterval time.Duration
 	// Reclaim timeouts. Defaults: settle 10 s, verify 15 s.
 	SettleTimeout, VerifyTimeout time.Duration
+
+	// A joined machine. JoinPath is join.json, default join.json next to
+	// StatePath; without it none of the rest is used. TailnetDir defaults to
+	// tailnet next to StatePath, K3sConfig to k3s-agent.yaml next to it, K3s
+	// to k3s on PATH, ForwardAddr to 127.0.0.1:16443, Iptables to
+	// dnat.Exec, and DNATInterval, how often the rule is checked, to 30 s.
+	JoinPath, TailnetDir, K3s, K3sConfig, ForwardAddr string
+	Iptables                                          dnat.Iptables
+	DNATInterval                                      time.Duration
 }
 
 func (c Config) withDefaults() Config {
@@ -110,6 +123,21 @@ func (c Config) withDefaults() Config {
 	}
 	if c.Clock == nil {
 		c.Clock = time.Now
+	}
+	def(&c.DNATInterval, 30*time.Second)
+	dir := filepath.Dir(c.StatePath)
+	str := func(v *string, d string) {
+		if *v == "" {
+			*v = d
+		}
+	}
+	str(&c.JoinPath, filepath.Join(dir, "join.json"))
+	str(&c.TailnetDir, filepath.Join(dir, "tailnet"))
+	str(&c.K3sConfig, filepath.Join(dir, "k3s-agent.yaml"))
+	str(&c.K3s, "k3s")
+	str(&c.ForwardAddr, dnat.ForwardAddr)
+	if c.Iptables == nil {
+		c.Iptables = dnat.Exec{}
 	}
 	return c
 }
@@ -226,7 +254,16 @@ func Run(ctx context.Context, c Config) error {
 		wg.Go(func() { nriplugin.NewPlugin(g, c.Exempt).Run(ctx, c.NRISocket) })
 	}
 
-	// (7) Last: open the gate if the machine is lending.
+	// (7) A joined machine: the tailnet node and the forwarder, the DNAT
+	// rule, then the k3s agent. The gate does not wait on any of it, and
+	// k3s may start before the gate opens: the hook refuses tenants until
+	// then. Run stops it all before it returns.
+	if st, ok := loadJoin(c.JoinPath); ok {
+		j := startJoined(ctx, c, st)
+		wg.Go(func() { j.run(ctx) })
+	}
+
+	// (8) Last: open the gate if the machine is lending.
 	m.Start()
 	log.Printf("agent started: %s", m.Phase(false))
 
