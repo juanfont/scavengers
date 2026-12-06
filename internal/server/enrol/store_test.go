@@ -605,6 +605,43 @@ func TestMachines(t *testing.T) {
 	if len(all) != 2 {
 		t.Fatalf("Machines = %d, want 2", len(all))
 	}
+	if mine[0].State != "" || mine[0].NodeName != "" {
+		t.Fatalf("machine with no install shows state %q node %q", mine[0].State, mine[0].NodeName)
+	}
+}
+
+// The list shows the state and node name of each machine's newest install.
+func TestMachinesShowNewestInstall(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	m, _ := h.machine(t)
+	if _, err := h.enrolNew(t, m.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.Approve(ctx, m.ID); err != nil {
+		t.Fatal(err)
+	}
+	second, err := h.enrolNew(t, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms, err := h.store.MachinesOf(ctx, m.OwnerEmail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ms) != 1 || ms[0].NodeName != second.NodeName || ms[0].State != StatePending {
+		t.Fatalf("MachinesOf = %+v, want node %s pending", ms, second.NodeName)
+	}
+	if _, err := h.store.Approve(ctx, m.ID); err != nil {
+		t.Fatal(err)
+	}
+	all, err := h.store.Machines(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 1 || all[0].NodeName != second.NodeName || all[0].State != StateActive {
+		t.Fatalf("Machines = %+v, want node %s active", all, second.NodeName)
+	}
 }
 
 func TestApprove(t *testing.T) {

@@ -94,6 +94,10 @@ type Machine struct {
 	Class      string     `db:"class" json:"class"`
 	CreatedAt  time.Time  `db:"created_at" json:"created_at"`
 	RetiredAt  *time.Time `db:"retired_at" json:"retired_at,omitempty"`
+	// State and NodeName are those of the machine's newest install, empty when
+	// it has none. Only Machines and MachinesOf fill them.
+	State    string `db:"state" json:"state"`
+	NodeName string `db:"node_name" json:"node_name"`
 }
 
 func New(db *sqlx.DB, cfg Config) *Store {
@@ -204,10 +208,18 @@ func (s *Store) insertToken(ctx context.Context, tx *sqlx.Tx, machineID string) 
 	return token, nil
 }
 
+// machineSelect reads machines with the state and node name of each one's newest
+// incarnation.
+const machineSelect = `
+	SELECT m.id, m.owner_email, m.class, m.created_at, m.retired_at,
+		COALESCE(i.state, '') AS state, COALESCE(i.node_name, '') AS node_name
+	FROM machines m LEFT JOIN incarnations i ON i.machine_id = m.id
+		AND i.seq = (SELECT MAX(seq) FROM incarnations WHERE machine_id = m.id)`
+
 // Machines returns every machine, newest first.
 func (s *Store) Machines(ctx context.Context) ([]Machine, error) {
 	ms := []Machine{}
-	err := s.db.SelectContext(ctx, &ms, "SELECT * FROM machines ORDER BY created_at DESC, id")
+	err := s.db.SelectContext(ctx, &ms, machineSelect+" ORDER BY m.created_at DESC, m.id")
 	return ms, err
 }
 
@@ -215,7 +227,7 @@ func (s *Store) Machines(ctx context.Context) ([]Machine, error) {
 func (s *Store) MachinesOf(ctx context.Context, owner string) ([]Machine, error) {
 	ms := []Machine{}
 	err := s.db.SelectContext(ctx, &ms,
-		"SELECT * FROM machines WHERE owner_email = ? ORDER BY created_at DESC, id", owner)
+		machineSelect+" WHERE m.owner_email = ? ORDER BY m.created_at DESC, m.id", owner)
 	return ms, err
 }
 
