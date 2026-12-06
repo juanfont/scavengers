@@ -107,8 +107,9 @@ type Config struct {
 	IdentityPath   string
 	ReportInterval time.Duration
 	// UnreconciledAfter is how long a joined machine goes without an
-	// answer from the server before it sets unreconciled-work, default
-	// 5 min, the default not-ready toleration.
+	// answer from the server before it marks NeedsReconcile, default 5 min,
+	// the default not-ready toleration. The mark holds nothing and kills
+	// nothing.
 	UnreconciledAfter time.Duration
 
 	// Cooldown is the quiet time after the owner leaves, default

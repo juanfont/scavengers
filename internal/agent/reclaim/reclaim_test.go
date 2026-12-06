@@ -1103,3 +1103,42 @@ func TestOrphansFailOnGPUError(t *testing.T) {
 		t.Fatal("verified with an unreadable gpu")
 	}
 }
+
+// TestOrphansLeavesLateTenant checks a tenant first seen during verify is
+// left alone even though its pod is not in live: it may have been bound
+// after the server listed the live pods, and the gate is open.
+func TestOrphansLeavesLateTenant(t *testing.T) {
+	card := fake.New(gpu.Device{UUID: dev})
+	rt := newFakeRT(card)
+	p := &pids{}
+	cg := &cgroups{}
+	// The orphan's pid lingers on the card for 150 ms after its stop, so
+	// verify keeps looping.
+	rt.add("gone", time.Now().Add(-time.Second), 0)
+	rt.setUID("gone", "uid-gone")
+	p.set(11, "gone")
+	card.Add(dev, gpu.Process{PID: 11, Compute: true})
+	// The late tenant starts 50 ms in, with its pid on the card.
+	rt.add("late", time.Now().Add(50*time.Millisecond), 0)
+	rt.setUID("late", "uid-late")
+	p.set(13, "late")
+	cg.set(13, "/kubepods/podeeee-5555/late")
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		card.Add(dev, gpu.Process{PID: 13, Compute: true})
+		time.Sleep(100 * time.Millisecond)
+		card.Remove(11)
+	}()
+	d := orphanDeps(rt, card, p, cg)
+	d.Verify = time.Second
+	res := Orphans(context.Background(), d, map[string]bool{})
+	if res.Err != nil {
+		t.Fatalf("err = %v", res.Err)
+	}
+	if !slices.Equal(res.Killed, []string{"gone"}) {
+		t.Fatalf("killed %v, want only the orphan", res.Killed)
+	}
+	if slices.Contains(rt.stopped(), "late") || slices.Contains(cg.killedPaths(), "/kubepods/podeeee-5555/late") {
+		t.Fatalf("late tenant touched: stops %v, cgroups %v", rt.stopped(), cg.killedPaths())
+	}
+}

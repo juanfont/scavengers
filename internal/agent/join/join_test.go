@@ -1175,6 +1175,7 @@ func TestLeaveClearsServerState(t *testing.T) {
 			state.Pause: {Since: since},
 		},
 		NeedsReconcile: true,
+		LastExchange:   since,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1185,7 +1186,7 @@ func TestLeaveClearsServerState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := st.Holds[state.Admin]; ok || st.NeedsReconcile {
+	if _, ok := st.Holds[state.Admin]; ok || st.NeedsReconcile || !st.LastExchange.IsZero() {
 		t.Fatalf("server state kept: %+v", st)
 	}
 	for _, r := range []state.Reason{state.Owner, state.Pause} {

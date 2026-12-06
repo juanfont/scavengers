@@ -416,3 +416,53 @@ func TestReclaimedDuringWait(t *testing.T) {
 	wg.Wait()
 	r.Wait()
 }
+
+// TestOlderAnswerNotDelivered checks an answer to an older post, here a
+// reclaimed post the server was slow on, never replaces the answer to a
+// newer one.
+func TestOlderAnswerNotDelivered(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	r := New(Config{
+		Interval: time.Hour,
+		Snapshot: func() joinproto.Report { return joinproto.Report{} },
+		Post: func(ctx context.Context, body []byte) ([]byte, error) {
+			var rep joinproto.Report
+			if err := json.Unmarshal(body, &rep); err != nil {
+				return nil, err
+			}
+			if rep.Seq == 1 {
+				close(entered)
+				<-release
+				return json.Marshal(joinproto.ReportAnswer{AdminNote: "old"})
+			}
+			return json.Marshal(joinproto.ReportAnswer{AdminNote: "new"})
+		},
+	})
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.send(context.Background())
+		done <- err
+	}()
+	<-entered
+	if _, err := r.send(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case a := <-r.Answers():
+		if a.AdminNote != "new" {
+			t.Fatalf("answer %q, want new", a.AdminNote)
+		}
+	default:
+		t.Fatal("no answer delivered")
+	}
+	select {
+	case a := <-r.Answers():
+		t.Fatalf("second answer %q", a.AdminNote)
+	default:
+	}
+}

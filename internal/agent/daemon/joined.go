@@ -232,8 +232,14 @@ func (j *joined) stop() {
 
 // answers acts on the server's answers until the daemon stops, and checks
 // every tick that the server has answered recently. A nil ch, when the
-// machine cannot report, still sets unreconciled-work once the silence is
+// machine cannot report, still marks NeedsReconcile once the silence is
 // long enough.
+//
+// It runs one thing at a time. A Reconcile, or a reclaim for a new admin
+// hold, delays the next answer and silence check by up to the verify
+// timeout, 15 s by default. That is fine. The reporter keeps only the
+// latest answer, so nothing piles up. The silence check counts minutes.
+// And nothing on the reclaim path or the gate waits on this loop.
 func (d *daemon) answers(ch <-chan joinproto.ReportAnswer) {
 	t := time.NewTicker(d.cfg.TickInterval)
 	defer t.Stop()

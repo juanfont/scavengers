@@ -69,6 +69,10 @@ type Reporter struct {
 	// one, so the reporter never blocks on a reader.
 	answersMu sync.Mutex
 	answers   chan joinproto.ReportAnswer
+	// answeredSeq is the Seq of the post whose answer was last delivered.
+	// An answer to an older post is dropped, so a slow post never
+	// overwrites what the server said later.
+	answeredSeq uint64
 
 	// failing is true while periodic posts fail, so the error is logged
 	// once per change.
@@ -250,14 +254,20 @@ func (r *Reporter) send(ctx context.Context) (joinproto.ReportAnswer, error) {
 	if err := json.Unmarshal(out, &ans); err != nil {
 		return joinproto.ReportAnswer{}, err
 	}
-	r.deliver(ans)
+	r.deliver(ans, rep.Seq)
 	return ans, nil
 }
 
-// deliver puts ans on the channel, replacing an unread answer.
-func (r *Reporter) deliver(ans joinproto.ReportAnswer) {
+// deliver puts ans, the answer to the post with seq, on the channel,
+// replacing an unread answer. It drops ans if an answer to a later post was
+// already delivered.
+func (r *Reporter) deliver(ans joinproto.ReportAnswer, seq uint64) {
 	r.answersMu.Lock()
 	defer r.answersMu.Unlock()
+	if seq <= r.answeredSeq {
+		return
+	}
+	r.answeredSeq = seq
 	select {
 	case <-r.answers:
 	default:

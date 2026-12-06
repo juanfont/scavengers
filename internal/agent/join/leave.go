@@ -105,9 +105,10 @@ func recoverState(ctx context.Context, o Options) error {
 	return nil
 }
 
-// clearServerState drops what the server put in the agent's state file: the
-// Admin hold and NeedsReconcile. Nothing would clear them once the machine
-// no longer talks to the server. Every other hold stays. A missing or
+// clearServerState drops what came from the server in the agent's state
+// file: the Admin hold, NeedsReconcile and LastExchange. Nothing would clear
+// the first two once the machine no longer talks to the server, and a later
+// join starts its silence count from the agent start. Every other hold stays. A missing or
 // corrupt file is left alone, since the agent holds the machine on a
 // corrupt one. Failing to save is a warning, and keeps both.
 func clearServerState(o Options) {
@@ -117,13 +118,14 @@ func clearServerState(o Options) {
 		return
 	}
 	_, admin := st.Holds[state.Admin]
-	if !admin && !st.NeedsReconcile {
+	if !admin && !st.NeedsReconcile && st.LastExchange.IsZero() {
 		return
 	}
 	delete(st.Holds, state.Admin)
 	st.NeedsReconcile = false
+	st.LastExchange = time.Time{}
 	if err := state.Save(path, st); err != nil {
-		fmt.Fprintf(o.Stderr, "could not clear the server's admin hold and reconcile flag in %s: %v\n", AgentStatePath, err)
+		fmt.Fprintf(o.Stderr, "could not clear the server's admin hold, reconcile flag and last exchange in %s: %v\n", AgentStatePath, err)
 	}
 }
 

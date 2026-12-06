@@ -94,7 +94,7 @@ func parseAgentFlags(args []string) (agentFlags, error) {
 	fs.StringVar(&o.k3s, "k3s", join.DefaultK3s, "k3s binary, run as the k3s agent once this machine has joined")
 	fs.DurationVar(&o.reportInterval, "report-interval", 5*time.Second, "time between reports to the server, once this machine has joined")
 	fs.DurationVar(&o.cooldown, "cooldown", machine.Cooldown, "quiet time after the owner leaves before lending again")
-	fs.DurationVar(&o.unreconciledAfter, "unreconciled-after", 5*time.Minute, "time without an answer from the server before the machine is held as unreconciled-work")
+	fs.DurationVar(&o.unreconciledAfter, "unreconciled-after", 5*time.Minute, "time without an answer from the server before the agent reconciles its pods with the next answer that lists them. Nothing is killed meanwhile")
 	if err := fs.Parse(args); err != nil {
 		return o, fmt.Errorf("%w: %w", errFlagParse, err)
 	}

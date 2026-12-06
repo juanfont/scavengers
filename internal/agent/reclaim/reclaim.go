@@ -404,9 +404,15 @@ func sleep(ctx context.Context, d time.Duration) bool {
 // namespaces out. Unlike Run it kills nothing else, and it needs the
 // runtime: without a tenant list it fails, since the pods to keep cannot be
 // told apart. Result.Phases has settle, kill, verify and total.
+//
+// The gate stays open meanwhile, so a pod bound after the server listed the
+// live pods may start. Only the containers picked at the start are killed:
+// the running orphans in the first list, and the tenants with a process on
+// the card in the first full look at it. A container first seen later is
+// left alone, live list or not.
 func Orphans(ctx context.Context, d Deps, live map[string]bool) Result {
 	r := newRun(d)
-	o := &orphanRun{run: r, live: live, uids: map[string]string{}, logged: map[string]bool{}}
+	o := &orphanRun{run: r, live: live, uids: map[string]string{}, targets: map[string]bool{}, logged: map[string]bool{}}
 	phases := map[string]time.Duration{}
 	start := time.Now()
 	done := func(err error) Result {
@@ -438,8 +444,14 @@ func Orphans(ctx context.Context, d Deps, live map[string]bool) Result {
 type orphanRun struct {
 	*run
 	live map[string]bool
-	// uids holds the pod UID of every running tenant seen, by container.
+	// uids holds the pod UID of every tenant in the first list, by
+	// container.
 	uids map[string]string
+	// targets holds the containers to kill. It only grows until captured.
+	targets map[string]bool
+	// captured is true once the card has been read in full, so every
+	// orphan with a process on it is a target.
+	captured bool
 	// logged holds the containers already logged as having no pod UID.
 	logged map[string]bool
 }
@@ -457,8 +469,9 @@ func (o *orphanRun) orphan(id, uid string) bool {
 	return !o.live[uid]
 }
 
-// pick returns the running tenants that are orphans, recording every pod
-// UID, filled in from the cgroup path where the runtime gave none.
+// pick returns the orphans among the first tenant list and makes them
+// targets, recording every pod UID, filled in from the cgroup path where
+// the runtime gave none.
 func (o *orphanRun) pick(cs []runtime.Container) []runtime.Container {
 	var out []runtime.Container
 	for _, c := range cs {
@@ -467,16 +480,18 @@ func (o *orphanRun) pick(cs []runtime.Container) []runtime.Container {
 		}
 		o.uids[c.ID] = c.PodUID
 		if o.orphan(c.ID, c.PodUID) {
+			o.targets[c.ID] = true
 			out = append(out, c)
 		}
 	}
 	return out
 }
 
-// verify loops until no orphan runs and no process of an orphan, running
-// or exited, is on the GPU. It stops again any orphan still running, and
-// kills the cgroup of any orphan process on the card. It gives up when
-// Verify elapses.
+// verify loops until no target runs and no process of a target is on the
+// GPU. It stops again any target still running, and kills the cgroup of
+// any target process on the card. Until the card has been read in full
+// once it also takes the tenants in any state, so an exited orphan with a
+// process on the card becomes a target. It gives up when Verify elapses.
 func (o *orphanRun) verify(ctx context.Context) error {
 	deadline := time.Now().Add(o.d.Verify)
 	for {
@@ -484,23 +499,20 @@ func (o *orphanRun) verify(ctx context.Context) error {
 		tenants, err := o.tenants(ctx, deadline)
 		if err != nil {
 			why = fmt.Errorf("list tenants: %w", err)
-		} else if left := o.pick(tenants); len(left) > 0 {
-			o.remember(left)
-			o.stopAll(ctx, left, deadline)
-			why = fmt.Errorf("container %.12s still running", left[0].ID)
-		}
-		cctx, cancel := callCtx(ctx, deadline)
-		ids, err := o.d.Runtime.TenantIDs(cctx)
-		cancel()
-		var w error
-		if err != nil {
-			w = fmt.Errorf("tenants unknown: %w", err)
 		} else {
-			for id := range o.uids {
-				ids[id] = true
+			var left []runtime.Container
+			for _, c := range tenants {
+				if o.targets[c.ID] {
+					left = append(left, c)
+				}
 			}
-			w = o.onCard(ids)
+			if len(left) > 0 {
+				o.remember(left)
+				o.stopAll(ctx, left, deadline)
+				why = fmt.Errorf("container %.12s still running", left[0].ID)
+			}
 		}
+		w := o.onCard(ctx, deadline)
 		if why == nil {
 			why = w
 		}
@@ -516,10 +528,24 @@ func (o *orphanRun) verify(ctx context.Context) error {
 	}
 }
 
-// onCard kills the cgroup of every process on the GPU that belongs to an
-// orphan among tenants, and returns why the card is not clean yet, or nil.
-// A GPU error, or no device at all, is never clean.
-func (o *orphanRun) onCard(tenants map[string]bool) error {
+// onCard kills the cgroup of every target process on the GPU and returns
+// why the card is not clean yet, or nil. Before the first full read it
+// first makes a target of every tenant in any state with a process on the
+// card whose pod is not live. A GPU or runtime error is never clean.
+func (o *orphanRun) onCard(ctx context.Context, deadline time.Time) error {
+	var tenants map[string]bool
+	if !o.captured {
+		cctx, cancel := callCtx(ctx, deadline)
+		ids, err := o.d.Runtime.TenantIDs(cctx)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("tenants unknown: %w", err)
+		}
+		tenants = ids
+		for id := range o.uids {
+			tenants[id] = true
+		}
+	}
 	devs, err := o.d.GPU.Devices()
 	if err != nil {
 		return fmt.Errorf("gpu devices: %w", err)
@@ -527,6 +553,13 @@ func (o *orphanRun) onCard(tenants map[string]bool) error {
 	if len(devs) == 0 {
 		return errors.New("gpu reports no devices")
 	}
+	type hit struct {
+		pid int
+		id  string
+		dev string
+	}
+	var hits []hit
+	full := true
 	var why error
 	for _, dev := range devs {
 		procs, err := o.d.GPU.Processes(dev.UUID)
@@ -539,32 +572,53 @@ func (o *orphanRun) onCard(tenants map[string]bool) error {
 			case err != nil && vanished(err):
 				continue
 			case err != nil:
+				full = false
 				if why == nil {
 					why = fmt.Errorf("pid %d on gpu %s: %w", p.PID, dev.UUID, err)
 				}
 				continue
-			case !ok || !tenants[id]:
-				continue // the owner's, or a container that is not a tenant
+			case !ok:
+				continue // the owner's
 			}
-			var path string
-			if o.d.CgroupOf != nil {
-				path, _ = o.d.CgroupOf(p.PID)
-			}
-			uid, known := o.uids[id]
-			if !known || uid == "" {
-				uid = runtime.PodUIDFromCgroup(path)
-			}
-			if !o.orphan(id, uid) {
+			hits = append(hits, hit{p.PID, id, dev.UUID})
+		}
+	}
+	if !o.captured {
+		for _, h := range hits {
+			if !tenants[h.id] || o.targets[h.id] {
 				continue
 			}
-			if path == "" {
-				path = o.paths[id]
+			uid, known := o.uids[h.id]
+			if !known || uid == "" {
+				uid = runtime.PodUIDFromCgroup(o.cgroupOf(h.pid))
 			}
-			o.killCgroup(id, path)
-			if why == nil {
-				why = fmt.Errorf("pid %d of container %.12s still on gpu %s, its pod is not bound here", p.PID, id, dev.UUID)
+			if o.orphan(h.id, uid) {
+				o.targets[h.id] = true
 			}
+		}
+		o.captured = full
+	}
+	for _, h := range hits {
+		if !o.targets[h.id] {
+			continue
+		}
+		path := o.cgroupOf(h.pid)
+		if path == "" {
+			path = o.paths[h.id]
+		}
+		o.killCgroup(h.id, path)
+		if why == nil {
+			why = fmt.Errorf("pid %d of container %.12s still on gpu %s, its pod is not bound here", h.pid, h.id, h.dev)
 		}
 	}
 	return why
+}
+
+// cgroupOf returns the cgroup path of pid, or "" if unknown.
+func (o *orphanRun) cgroupOf(pid int) string {
+	if o.d.CgroupOf == nil {
+		return ""
+	}
+	path, _ := o.d.CgroupOf(pid)
+	return path
 }
