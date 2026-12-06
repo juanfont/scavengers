@@ -895,14 +895,10 @@ func (tp *Topology) ctrlLeave() error {
 	}); err != nil {
 		return fmt.Errorf("node %s not deleted after leave", ctrl.node)
 	}
-	// leave keeps the agent's own state, k3s's data dir and the cni0 bridge.
-	// The server tests join as a new node. k3s's agent would sign in with the
-	// old node's client certificate, which the server refuses for another
-	// node name, and the bridge keeps the old pod range.
-	if _, err := AgentSh(`rm -rf /var/lib/scav /etc/rancher/node /var/lib/cni
-rm -f /var/lib/rancher/k3s/agent/*.crt /var/lib/rancher/k3s/agent/*.key /var/lib/rancher/k3s/agent/*.kubeconfig
-ip link delete cni0 2>/dev/null; true`); err != nil {
-		return err
+	// The server tests join this machine again, as a new node. That works
+	// only because leave removed k3s's node identity and the cni0 bridge.
+	if err := k3sCleaned(); err != nil {
+		return fmt.Errorf("after leave: %w", err)
 	}
 	ctrl.joined = false
 	return nil

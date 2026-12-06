@@ -500,10 +500,15 @@ func TestLeave(t *testing.T) {
 	}
 	t.Logf("tenant process %s still running with the agent stopped", pid)
 	// TestRetiredReconnect brings this back after the retirement.
+	// It keeps k3s's node identity too, which leave removes, as an owner who
+	// copied it away before leaving would.
 	if _, err := AgentSh("tar -cf " + oldState + " /var/lib/scav /etc/scav /etc/cni/net.d/10-scav-island.conflist " +
-		"/var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d/scav-gate.toml"); err != nil {
+		"/var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d/scav-gate.toml " + strings.Join(join.K3sIdentity, " ")); err != nil {
 		t.Fatal(err)
 	}
+	ls, err := AgentSh("ls -p /var/lib/rancher/k3s/agent /etc/rancher/node")
+	must(t, err)
+	t.Logf("k3s's agent dir and node dir before leave:\n%s", ls)
 
 	// join never wrote the agent's hold state, so when the agent has written
 	// it leave keeps it and says so. The GPU here is the agent's fake, which
@@ -516,7 +521,8 @@ func TestLeave(t *testing.T) {
 	if hadState {
 		want = "kept /var/lib/scav/state.json, the agent's own state. Remove it if you won't run scav again\n"
 	}
-	want += "kept /var/lib/rancher/k3s, the cni0 bridge and k3s's iptables chains. Remove them by hand if you won't run k3s again\n" +
+	want += "removed k3s's node identity and the cni0 bridge\n" +
+		"kept the rest of /var/lib/rancher/k3s and k3s's iptables chains. Remove them by hand if you won't run k3s again\n" +
 		"left, removed what join wrote\n"
 	if out != want {
 		t.Fatalf("scav leave said %q, %q, want %q", out, warn, want)
@@ -575,6 +581,13 @@ func TestLeave(t *testing.T) {
 	if _, err := AgentExec("ls", "-d", "/var/lib/scav/tailnet"); err == nil {
 		t.Errorf("/var/lib/scav/tailnet is still there after leave")
 	}
+	if err := k3sCleaned(); err != nil {
+		t.Errorf("after leave: %v", err)
+	}
+	// Images stay, so joining again pulls nothing.
+	if out, err := AgentSh("ls /var/lib/rancher/k3s/agent/containerd | grep -c ."); err != nil || strings.TrimSpace(out) == "0" {
+		t.Errorf("containerd's data gone after leave: %q, %v", out, err)
+	}
 	nat, err := AgentExec("iptables", "-t", "nat", "-S", "OUTPUT")
 	must(t, err)
 	if strings.Contains(nat, "198.18.0.1") {
@@ -582,6 +595,23 @@ func TestLeave(t *testing.T) {
 	}
 
 	tp.snapshotDonor(t, "after leave")
+}
+
+// k3sCleaned checks that k3s's node identity and the cni0 bridge are gone
+// from the machine. Any certificate, key or kubeconfig left in k3s's agent
+// dir counts, so a file k3s writes that join.K3sIdentity misses shows here.
+func k3sCleaned() error {
+	out, err := AgentSh(`cd /var/lib/rancher/k3s/agent && ls -d *.crt *.key *.kubeconfig 2>/dev/null
+ls -d /etc/rancher/node/password 2>/dev/null
+ls -d /sys/class/net/cni0 2>/dev/null
+true`)
+	if err != nil {
+		return err
+	}
+	if left := strings.TrimSpace(out); left != "" {
+		return fmt.Errorf("still there: %s", strings.Join(strings.Fields(left), ", "))
+	}
+	return nil
 }
 
 // waitTailnetExpired waits until the incarnation's tailnet node on Scav's
