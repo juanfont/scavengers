@@ -900,3 +900,23 @@ func TestOnTenantsPanicKeepsResult(t *testing.T) {
 		t.Fatalf("killed %v", got.Killed)
 	}
 }
+
+func TestOnTenantsPanicOnCachedPath(t *testing.T) {
+	card := fake.New(gpu.Device{UUID: dev})
+	rt := newFakeRT(card)
+	rt.setTenantsErr(errors.New("containerd: connection refused"))
+	var mu sync.Mutex
+	var killed []string
+	d := deps(shutGate(t), rt, card, &pids{})
+	d.Cached = func() []runtime.Container {
+		return []runtime.Container{{ID: "a", Namespace: "team", Pod: "p-a", Running: true, CgroupPath: "/kubepods/a"}}
+	}
+	d.Kill = func(p string) error { mu.Lock(); defer mu.Unlock(); killed = append(killed, p); return nil }
+	d.OnTenants = func([]runtime.Container) { panic("callback bug") }
+	r := Run(context.Background(), d)
+	mu.Lock()
+	defer mu.Unlock()
+	if r.Err != nil || !slices.Equal(killed, []string{"/kubepods/a"}) || !slices.Equal(r.CgroupKilled, []string{"a"}) {
+		t.Fatalf("err %v, cgroup kills %v, result %+v", r.Err, killed, r)
+	}
+}

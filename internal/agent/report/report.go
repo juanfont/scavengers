@@ -32,6 +32,10 @@ const (
 	PostTimeout = 2 * time.Second
 )
 
+// pendingRead, when set, is called by every send once it has read the
+// pending pods and taken its Seq. For tests.
+var pendingRead func(pending []joinproto.PodRef)
+
 // Config is what a Reporter needs.
 type Config struct {
 	// Interval is the time between periodic reports.
@@ -54,8 +58,12 @@ type Reporter struct {
 	pendingMu sync.Mutex
 	pending   map[string]pendingPod
 
-	// sends tracks the goroutines Reclaimed starts.
-	sends sync.WaitGroup
+	// sends tracks the goroutines Reclaimed starts until Wait is called.
+	// After that a send still runs, bounded by its window, but untracked,
+	// so no Add races Wait.
+	sendsMu  sync.Mutex
+	stopping bool
+	sends    sync.WaitGroup
 
 	// answers holds the latest answer only. A newer one replaces an unread
 	// one, so the reporter never blocks on a reader.
@@ -111,8 +119,14 @@ func (r *Reporter) Run(ctx context.Context) error {
 }
 
 // Wait waits for the posts Reclaimed started. Each ends within its 2 s
-// window when Post honours its context.
-func (r *Reporter) Wait() { r.sends.Wait() }
+// window when Post honours its context. Posts started after Wait is called
+// still run, and are not waited for.
+func (r *Reporter) Wait() {
+	r.sendsMu.Lock()
+	r.stopping = true
+	r.sendsMu.Unlock()
+	r.sends.Wait()
+}
 
 // Reclaimed reports pods a reclaim is about to kill. It returns at once and
 // posts on its own goroutine, up to three times within 2 s. Every other post
@@ -125,11 +139,18 @@ func (r *Reporter) Reclaimed(pods []joinproto.PodRef) {
 // ReclaimedFrom is Reclaimed with the pods worked out by pods, which runs
 // on the new goroutine and not the caller's.
 func (r *Reporter) ReclaimedFrom(pods func() []joinproto.PodRef) {
-	r.sends.Go(func() {
+	run := func() {
 		if ps := pods(); len(ps) > 0 {
 			r.sendReclaimed(ps)
 		}
-	})
+	}
+	r.sendsMu.Lock()
+	defer r.sendsMu.Unlock()
+	if r.stopping {
+		go run()
+		return
+	}
+	r.sends.Go(run)
 }
 
 // key names a pod by its UID, or by namespace and name without one.
@@ -176,10 +197,13 @@ func (r *Reporter) sendReclaimed(pods []joinproto.PodRef) {
 }
 
 // current returns the pending pods whose window has not ended, removing the
-// rest, and the earliest end among them.
-func (r *Reporter) current() ([]joinproto.PodRef, time.Time) {
+// rest, the earliest end among them, and the next Seq. The Seq is taken
+// under the same lock as the read, so a post with a higher Seq carries
+// every pod registered before it.
+func (r *Reporter) current() ([]joinproto.PodRef, time.Time, uint64) {
 	r.pendingMu.Lock()
 	defer r.pendingMu.Unlock()
+	seq := r.seq.Add(1)
 	now := time.Now()
 	out := []joinproto.PodRef{}
 	var first time.Time
@@ -194,7 +218,7 @@ func (r *Reporter) current() ([]joinproto.PodRef, time.Time) {
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return key(out[i]) < key(out[j]) })
-	return out, first
+	return out, first, seq
 }
 
 // send posts one report with the next Seq and the pending pods. A post that
@@ -205,13 +229,15 @@ func (r *Reporter) send(ctx context.Context) (joinproto.ReportAnswer, error) {
 		rep.Holds = []string{}
 	}
 	var until time.Time
-	rep.Reclaimed, until = r.current()
+	rep.Reclaimed, until, rep.Seq = r.current()
+	if pendingRead != nil {
+		pendingRead(rep.Reclaimed)
+	}
 	if !until.IsZero() {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, until)
 		defer cancel()
 	}
-	rep.Seq = r.seq.Add(1)
 	body, err := json.Marshal(rep)
 	if err != nil {
 		return joinproto.ReportAnswer{}, err
