@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"strings"
 	"sync"
@@ -528,5 +529,51 @@ func TestProxyEmptyGroupMapsToNoTeam(t *testing.T) {
 	res, body := get(t, srv.URL+"/k8s/api", map[string]string{"Authorization": "Bearer e"})
 	if res.StatusCode != 403 || !strings.Contains(body, "not in any scav team") {
 		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+}
+
+func TestRewriteFailsClosedWithoutIdentity(t *testing.T) {
+	up := newUpstream(t, ok200())
+	p := newHandler(t, up, alice).(*proxy)
+	req := httptest.NewRequest("GET", "/k8s/api", nil)
+	req.Header.Set("Authorization", "Bearer client")
+	rec := httptest.NewRecorder()
+	p.rp.ServeHTTP(rec, req)
+	if rec.Code != 502 || !strings.Contains(rec.Body.String(), `"kind":"Status"`) {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	if _, _, hits := up.last(); hits != 0 {
+		t.Fatal("upstream called")
+	}
+}
+
+func TestRewriteOverwritesClientIdentity(t *testing.T) {
+	up := newUpstream(t, ok200())
+	p := newHandler(t, up, alice).(*proxy)
+	in := httptest.NewRequest("GET", "/k8s/api", nil)
+	in = in.WithContext(context.WithValue(in.Context(), callKey{}, call{email: "alice@x", teams: []string{"team-a"}, saToken: "sa-token"}))
+	out := in.Clone(in.Context())
+	out.Header.Set("Authorization", "Bearer client")
+	out.Header.Set("Cookie", "session=1")
+	out.Header.Add("Impersonate-Group", "system:masters")
+	out.Header["impersonate-user"] = []string{"root"}
+	p.rp.Rewrite(&httputil.ProxyRequest{In: in, Out: out})
+
+	if got := out.Header.Values("Authorization"); len(got) != 1 || got[0] != "Bearer sa-token" {
+		t.Errorf("authorization %v", got)
+	}
+	if got := out.Header.Values("Impersonate-User"); len(got) != 1 || got[0] != "oidc:alice@x" {
+		t.Errorf("user %v", got)
+	}
+	if got := out.Header.Values("Impersonate-Group"); len(got) != 1 || got[0] != "scav:team-a" {
+		t.Errorf("groups %v", got)
+	}
+	if out.Header.Get("Cookie") != "" {
+		t.Error("cookie forwarded")
+	}
+	for k := range out.Header {
+		if strings.HasPrefix(strings.ToLower(k), "impersonate-") && k != "Impersonate-User" && k != "Impersonate-Group" {
+			t.Errorf("header %s left", k)
+		}
 	}
 }

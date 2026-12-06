@@ -133,10 +133,20 @@ func New(upstream *url.URL, rt http.RoundTripper, v Verifier, ts TokenSource, te
 			// Identity is set here, on the outgoing request, because the
 			// reverse proxy drops every header the client's Connection header
 			// names before Rewrite runs. Nothing set earlier would survive.
-			c, _ := pr.In.Context().Value(callKey{}).(call)
+			c, ok := pr.In.Context().Value(callKey{}).(call)
+			if !ok {
+				// Fail closed. A request with no verified identity is never
+				// sent. An unusable URL makes the transport fail and the error
+				// handler answer 502.
+				p.log.Error().Msg("proxy request has no verified identity")
+				pr.Out.Header = http.Header{}
+				pr.Out.URL.Scheme, pr.Out.URL.Host = "invalid", ""
+				return
+			}
+			// delete, not Header.Del, so keys that are not canonical go too.
 			for h := range pr.Out.Header {
 				if strings.HasPrefix(strings.ToLower(h), "impersonate-") {
-					pr.Out.Header.Del(h)
+					delete(pr.Out.Header, h)
 				}
 			}
 			pr.Out.Header.Del("Cookie")
