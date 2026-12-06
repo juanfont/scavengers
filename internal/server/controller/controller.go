@@ -87,6 +87,8 @@ type Controller struct {
 	RuntimeHandler string
 	// EgressCIDRs are the ranges tenant pods may reach besides DNS.
 	EgressCIDRs []netip.Prefix
+	// Slots is the CPU and memory of one GPU, by class. Tenant Jobs must fit.
+	Slots map[string]types.Slot
 	// HoldFunc says whether every team queue is held. Nil means never.
 	HoldFunc func(ctx context.Context) (bool, error)
 	// Now is time.Now when nil.
@@ -395,6 +397,7 @@ func (c *Controller) applyKueue(ctx context.Context, quota Quota, now time.Time)
 	}
 	d := KueueObjects(c.Teams, c.Classes, quota, c.hold)
 	d.Cluster, d.Namespaced = TenancyObjects(c.Teams, c.RuntimeHandler, c.EgressCIDRs)
+	d.Cluster = append(d.Cluster, PolicyObjects(c.Slots)...)
 	data, err := json.Marshal(d)
 	if err != nil {
 		return err

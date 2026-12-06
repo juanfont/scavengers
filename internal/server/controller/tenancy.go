@@ -31,7 +31,7 @@ var (
 	networkPolicyGVR      = schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"}
 )
 
-// gvrs maps the kinds TenancyObjects makes to their resources.
+// gvrs maps the kinds TenancyObjects and PolicyObjects make to their resources.
 var gvrs = map[string]schema.GroupVersionResource{
 	"ClusterRole":        clusterRoleGVR,
 	"ClusterRoleBinding": clusterRoleBindingGVR,
@@ -39,6 +39,11 @@ var gvrs = map[string]schema.GroupVersionResource{
 	"ServiceAccount":     serviceAccountGVR,
 	"RuntimeClass":       runtimeClassGVR,
 	"NetworkPolicy":      networkPolicyGVR,
+
+	"ValidatingAdmissionPolicy":        validatingPolicyGVR,
+	"ValidatingAdmissionPolicyBinding": validatingPolicyBindingGVR,
+	"MutatingAdmissionPolicy":          mutatingPolicyGVR,
+	"MutatingAdmissionPolicyBinding":   mutatingPolicyBindingGVR,
 }
 
 func strs(s ...string) []any {

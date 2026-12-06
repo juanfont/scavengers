@@ -192,6 +192,7 @@ func (a *App) Run(ctx context.Context) (err error) {
 		Classes:        a.config.Classes,
 		RuntimeHandler: a.config.K3s.RuntimeHandler,
 		EgressCIDRs:    a.config.Tenant.EgressCIDRs,
+		Slots:          a.config.Slots,
 		// The global hold lives in the database, so it outlasts a restart.
 		HoldFunc: store.GlobalHold,
 	}
