@@ -4,6 +4,8 @@ import { useBreadcrumb } from '../contexts/BreadcrumbContext'
 import { getApiClient } from '../lib/api'
 import type { Machine } from '../lib/types'
 import { AddMachine } from '../components/AddMachine'
+import { MachineActions } from '../components/MachineActions'
+import { JoinToken } from '../components/JoinToken'
 import {
   Table,
   TableBody,
@@ -12,10 +14,8 @@ import {
   TableHeader,
   TableRow,
 } from '../components/ui/table'
-import { Button } from '../components/ui/button'
 import { Badge } from '../components/ui/badge'
 import { Alert, AlertDescription } from '../components/ui/alert'
-import { toast } from 'sonner'
 import { Loader2 } from 'lucide-react'
 
 // stateLabel is what the list shows for a machine: its newest install's state,
@@ -36,7 +36,8 @@ export default function Machines() {
   const { isAdminMode } = useAdmin()
   const [machines, setMachines] = useState<Machine[] | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [approving, setApproving] = useState<string | null>(null)
+  // issued is a new join token for an existing machine, shown once.
+  const [issued, setIssued] = useState<{ id: string; token: string } | null>(null)
 
   const api = getApiClient()
 
@@ -59,19 +60,6 @@ export default function Machines() {
     load()
   }, [load, isAdminMode])
 
-  const approve = async (m: Machine) => {
-    setApproving(m.id)
-    try {
-      await api.approveMachine(m.id)
-      toast.success(`Approved ${m.node_name}`)
-      await load()
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Could not approve')
-    } finally {
-      setApproving(null)
-    }
-  }
-
   return (
     <div className="space-y-6">
       <h1 className="text-2xl font-bold">Machines</h1>
@@ -79,6 +67,16 @@ export default function Machines() {
       <div className="rounded-lg border bg-card p-6">
         <AddMachine create={(c) => api.createMachine(c)} onAdded={load} />
       </div>
+
+      {issued && (
+        <div className="rounded-lg border bg-card p-6 space-y-2">
+          <p className="text-sm">
+            New join token for <span className="font-mono">{issued.id}</span>. An install that joins with it replaces
+            the machine's current one.
+          </p>
+          <JoinToken token={issued.token} onDone={() => setIssued(null)} />
+        </div>
+      )}
 
       {error && (
         <Alert variant="destructive">
@@ -98,13 +96,13 @@ export default function Machines() {
                 {isAdminMode && <TableHead>Owner</TableHead>}
                 <TableHead>State</TableHead>
                 <TableHead>Node</TableHead>
-                {isAdminMode && <TableHead />}
+                <TableHead />
               </TableRow>
             </TableHeader>
             <TableBody>
               {machines?.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={isAdminMode ? 6 : 4} className="text-muted-foreground">
+                  <TableCell colSpan={isAdminMode ? 6 : 5} className="text-muted-foreground">
                     No machines yet.
                   </TableCell>
                 </TableRow>
@@ -118,16 +116,17 @@ export default function Machines() {
                     <StateBadge machine={m} />
                   </TableCell>
                   <TableCell className="font-mono">{m.node_name}</TableCell>
-                  {isAdminMode && (
-                    <TableCell className="text-right">
-                      {stateLabel(m) === 'pending' && (
-                        <Button size="sm" onClick={() => approve(m)} disabled={approving === m.id}>
-                          {approving === m.id && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                          Approve
-                        </Button>
-                      )}
-                    </TableCell>
-                  )}
+                  <TableCell className="text-right">
+                    <MachineActions
+                      machine={m}
+                      admin={isAdminMode}
+                      approve={(id) => api.approveMachine(id)}
+                      retire={(id) => api.retireMachine(id)}
+                      newToken={(id) => api.newJoinToken(id)}
+                      onToken={(id, token) => setIssued({ id, token })}
+                      onChanged={load}
+                    />
+                  </TableCell>
                 </TableRow>
               ))}
             </TableBody>

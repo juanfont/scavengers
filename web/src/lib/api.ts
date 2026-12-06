@@ -186,6 +186,20 @@ export class ApiClient {
     })
   }
 
+  async retireMachine(id: string): Promise<unknown> {
+    return this.request<unknown>(`/machines/${encodeURIComponent(id)}/retire`, {
+      method: "POST",
+    })
+  }
+
+  // newJoinToken returns a new join token for the machine, shown once.
+  async newJoinToken(id: string): Promise<string> {
+    const resp = await this.request<{ token: string }>(`/machines/${encodeURIComponent(id)}/token`, {
+      method: "POST",
+    })
+    return resp.token
+  }
+
   // Health
   async healthCheck(): Promise<{ status: string; database: string }> {
     return this.request<{ status: string; database: string }>("/health")

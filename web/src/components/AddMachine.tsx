@@ -4,7 +4,8 @@ import { Button } from './ui/button'
 import { Input } from './ui/input'
 import { Label } from './ui/label'
 import { Alert, AlertDescription } from './ui/alert'
-import { Copy, Loader2, Plus } from 'lucide-react'
+import { Loader2, Plus } from 'lucide-react'
+import { JoinToken } from './JoinToken'
 
 interface AddMachineProps {
   create: (machineClass: string) => Promise<CreateMachineResponse>
@@ -18,7 +19,6 @@ export function AddMachine({ create, onAdded }: AddMachineProps) {
   const [token, setToken] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [copied, setCopied] = useState(false)
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
@@ -28,7 +28,6 @@ export function AddMachine({ create, onAdded }: AddMachineProps) {
       const resp = await create(machineClass.trim())
       setToken(resp.token)
       setMachineClass('')
-      setCopied(false)
       onAdded()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not add the machine')
@@ -37,43 +36,8 @@ export function AddMachine({ create, onAdded }: AddMachineProps) {
     }
   }
 
-  const copy = async () => {
-    if (!token) return
-    try {
-      await navigator.clipboard.writeText(token)
-      setCopied(true)
-    } catch {
-      setError('Could not copy. Select the token and copy it by hand.')
-    }
-  }
-
   if (token) {
-    return (
-      <div className="space-y-2 max-w-xl">
-        <Label htmlFor="join-token">Join token</Label>
-        <div className="flex gap-2">
-          <code id="join-token" className="flex-1 select-all break-all rounded bg-muted px-3 py-2 font-mono text-sm">
-            {token}
-          </code>
-          <Button type="button" variant="outline" onClick={copy}>
-            <Copy className="mr-2 h-4 w-4" />
-            {copied ? 'Copied' : 'Copy'}
-          </Button>
-        </div>
-        <p className="text-sm text-muted-foreground">Shown once. Valid for 15 minutes.</p>
-        <p className="text-sm text-muted-foreground">
-          On the machine, run <code className="rounded bg-muted px-1">scav join</code> with this token.
-        </p>
-        {error && (
-          <Alert variant="destructive">
-            <AlertDescription>{error}</AlertDescription>
-          </Alert>
-        )}
-        <Button type="button" onClick={() => setToken(null)}>
-          Done
-        </Button>
-      </div>
-    )
+    return <JoinToken token={token} onDone={() => setToken(null)} />
   }
 
   return (
