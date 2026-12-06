@@ -148,6 +148,7 @@ func (a *App) Run(ctx context.Context) (err error) {
 		Keys:            tn,
 		Bootstrap:       tokens,
 		ServerTailnetIP: ip.String(),
+		ControlURL:      a.config.Tailnet.ServerURL,
 		Nodes:           &k3s.Nodes{Client: a.deps.Kube},
 		Tailnet:         tn,
 		Tokens:          tokens,

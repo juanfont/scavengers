@@ -95,6 +95,7 @@ func newHarness(t *testing.T) *harness {
 		Tailnet:         tailnetExpirer{h.tailnet, h.revokes},
 		Tokens:          tokenDeleter{h.tokens},
 		ServerTailnetIP: "100.64.0.1",
+		ControlURL:      "https://hs.example.com",
 		Now:             func() time.Time { return h.now },
 	})
 	return h
@@ -151,6 +152,7 @@ func TestEnrol(t *testing.T) {
 		ServerTailnetIP: "100.64.0.1",
 		K3sToken:        "abc001.secretsecret0000",
 		APIAddress:      "198.18.0.1:6443",
+		ControlURL:      "https://hs.example.com",
 	}
 	if *resp != want {
 		t.Fatalf("Enrol = %+v, want %+v", *resp, want)
@@ -720,5 +722,19 @@ func TestApproveRetiredMachine(t *testing.T) {
 	}
 	if _, err := h.store.Approve(context.Background(), m.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("approving on a retired machine: %v", err)
+	}
+}
+
+// TestControlURLInEnrol checks the enrol answer carries Headscale's public
+// URL, so the agent's tsnet node knows where control is.
+func TestControlURLInEnrol(t *testing.T) {
+	h := newHarness(t)
+	_, token := h.machine(t)
+	resp, err := h.store.Enrol(context.Background(), joinproto.EnrolRequest{Token: token, PublicKey: newKey(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.ControlURL != "https://hs.example.com" {
+		t.Fatalf("ControlURL %q, want https://hs.example.com", resp.ControlURL)
 	}
 }

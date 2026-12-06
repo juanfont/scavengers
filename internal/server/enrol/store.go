@@ -70,6 +70,9 @@ type Config struct {
 	Bootstrap BootstrapTokens
 	// ServerTailnetIP is the server node's tailnet address, from ServeAPI.
 	ServerTailnetIP string
+	// ControlURL is Headscale's public URL, config tailnet.server_url. Agents
+	// register their tailnet node there.
+	ControlURL string
 	// Nodes, Tailnet and Tokens run the cleanup of a retired incarnation. Until
 	// they are set, a retirement is recorded and its cleanup waits.
 	Nodes   NodeDeleter
@@ -308,6 +311,7 @@ func (s *Store) Enrol(ctx context.Context, req joinproto.EnrolRequest) (*joinpro
 		ServerTailnetIP: s.cfg.ServerTailnetIP,
 		K3sToken:        k3sToken,
 		APIAddress:      joinproto.APIAddress,
+		ControlURL:      s.cfg.ControlURL,
 	}
 	err = s.withTx(ctx, func(tx *sqlx.Tx) error {
 		if _, err := s.tokenMachine(ctx, tx, hash); err != nil {

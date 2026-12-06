@@ -46,7 +46,7 @@ func TestScavJoinAndLeave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.MachineID != c.Machine.ID || st.NodeName != "scav-"+c.Machine.ID+"-1" {
+	if st.MachineID != c.Machine.ID || st.NodeName != "scav-"+c.Machine.ID+"-1" || st.ControlURL != "https://hs.example.com" {
 		t.Fatalf("state = %+v", st)
 	}
 	if got := e.state(t, st.NodeName); got != enrol.StatePending {

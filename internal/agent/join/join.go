@@ -586,6 +586,9 @@ func checkResponse(r joinproto.EnrolResponse) error {
 	if _, err := netip.ParseAddr(r.ServerTailnetIP); err != nil {
 		return fmt.Errorf("server tailnet address %q", r.ServerTailnetIP)
 	}
+	if u, err := url.Parse(r.ControlURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return fmt.Errorf("control URL %q", r.ControlURL)
+	}
 	if checkToken(r.K3sToken) != nil {
 		return errors.New("k3s token")
 	}

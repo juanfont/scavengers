@@ -59,7 +59,7 @@ func newTestEnv(t *testing.T) *testEnv {
 		},
 		OIDC: types.OIDCConfig{Issuer: fakeIssuer(t), ClientID: "id", ClientSecret: "secret"},
 	}
-	store := enrol.New(db.DB(), enrol.Config{Keys: stubKeys{}, Bootstrap: stubBoot{}, ServerTailnetIP: "100.64.0.1"})
+	store := enrol.New(db.DB(), enrol.Config{Keys: stubKeys{}, Bootstrap: stubBoot{}, ServerTailnetIP: "100.64.0.1", ControlURL: "https://hs.example.com"})
 	router := mux.NewRouter()
 	app, err := NewApp(context.Background(), cfg, db, nil, store, router)
 	if err != nil {
@@ -184,7 +184,8 @@ func TestEnrolEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	if resp.NodeName != "scav-"+c.Machine.ID+"-1" || resp.APIAddress != "198.18.0.1:6443" ||
-		resp.ServerTailnetIP != "100.64.0.1" || resp.TailnetKey == "" || resp.K3sToken == "" {
+		resp.ServerTailnetIP != "100.64.0.1" || resp.TailnetKey == "" || resp.K3sToken == "" ||
+		resp.ControlURL != "https://hs.example.com" {
 		t.Fatalf("enrol response %+v", resp)
 	}
 

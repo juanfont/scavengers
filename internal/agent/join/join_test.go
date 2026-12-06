@@ -38,6 +38,9 @@ type enrolServer struct {
 	refuse bool
 	seq    int
 	bad    []string
+	// control, when controlSet, replaces the control URL in the enrol answer.
+	control    string
+	controlSet bool
 }
 
 func newEnrolServer(t *testing.T) *enrolServer {
@@ -46,6 +49,15 @@ func newEnrolServer(t *testing.T) *enrolServer {
 	s.Server = httptest.NewTLSServer(http.HandlerFunc(s.serve))
 	t.Cleanup(s.Close)
 	return s
+}
+
+// controlURL is what the server answers as Headscale's URL. Default
+// https://hs.example.com.
+func (s *enrolServer) controlURL() string {
+	if s.controlSet {
+		return s.control
+	}
+	return "https://hs.example.com"
 }
 
 func (s *enrolServer) fail(format string, args ...any) {
@@ -93,6 +105,7 @@ func (s *enrolServer) serve(w http.ResponseWriter, r *http.Request) {
 			ServerTailnetIP: "100.64.0.1",
 			K3sToken:        fmt.Sprintf("K10abc::server:tok%d", s.seq),
 			APIAddress:      joinproto.APIAddress,
+			ControlURL:      s.controlURL(),
 		})
 	case r.Method == http.MethodPost && r.URL.Path == "/api/leave":
 		var req joinproto.LeaveRequest
@@ -885,5 +898,37 @@ func TestLeaveAfterHalfJoinWarns(t *testing.T) {
 	}
 	if !strings.Contains(warn.String(), "may or may not") || !strings.Contains(warn.String(), "if one shows up") {
 		t.Errorf("warning = %q", warn.String())
+	}
+}
+
+// TestControlURLInEnrol checks join stores the control URL the server sent,
+// and refuses an answer without a usable one.
+func TestControlURLInEnrol(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, _ := options(t, root, srv)
+	st, err := Join(context.Background(), o, token("scav_TOKEN1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ControlURL != "https://hs.example.com" {
+		t.Fatalf("returned ControlURL %q", st.ControlURL)
+	}
+	saved, err := Load(filepath.Join(root, StatePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.ControlURL != "https://hs.example.com" {
+		t.Fatalf("join.json ControlURL %q", saved.ControlURL)
+	}
+
+	for _, bad := range []string{"", "hs.example.com", "ftp://hs.example.com", "https://"} {
+		root := newRoot(t)
+		srv := newEnrolServer(t)
+		srv.control, srv.controlSet = bad, true
+		o, _ := options(t, root, srv)
+		if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err == nil || !strings.Contains(err.Error(), "control") {
+			t.Errorf("control URL %q: err = %v", bad, err)
+		}
 	}
 }
