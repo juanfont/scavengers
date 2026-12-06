@@ -397,6 +397,10 @@ func sleep(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+// ErrNoTenantList is Orphans' error when it could not list the tenants. It
+// killed nothing then.
+var ErrNoTenantList = errors.New("list tenants")
+
 // Orphans kills every tenant container whose pod UID is not in live, and
 // verifies that no process of such a container is left on the GPU, exited
 // containers included. A container with no pod UID cannot be matched and
@@ -410,10 +414,6 @@ func sleep(ctx context.Context, d time.Duration) bool {
 // the running orphans in the first list, and the tenants with a process on
 // the card in the first full look at it. A container first seen later is
 // left alone, live list or not.
-// ErrNoTenantList is Orphans' error when it could not list the tenants. It
-// killed nothing then.
-var ErrNoTenantList = errors.New("list tenants")
-
 func Orphans(ctx context.Context, d Deps, live map[string]bool) Result {
 	r := newRun(d)
 	o := &orphanRun{run: r, live: live, uids: map[string]string{}, targets: map[string]bool{}, logged: map[string]bool{}}

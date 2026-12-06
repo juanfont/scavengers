@@ -271,10 +271,15 @@ func (d *daemon) onAnswer(a joinproto.ReportAnswer) {
 	for _, uid := range a.LivePods {
 		live[uid] = true
 	}
-	if err := d.m.Reconcile(d.ctx, live); err != nil {
-		if d.ctx.Err() == nil {
-			log.Printf("reconcile failed: %v", err)
-		}
+	err := d.m.Reconcile(d.ctx, live)
+	retry := errors.Is(err, machine.ErrNothingKilled)
+	if err != nil && d.ctx.Err() == nil && !(retry && d.retrying) {
+		// Containerd down for good fails every answer the same way. Say it
+		// once per streak.
+		log.Printf("reconcile failed: %v", err)
+	}
+	d.retrying = retry
+	if err != nil {
 		return
 	}
 	log.Printf("reconcile: done, %d pods bound here", len(live))

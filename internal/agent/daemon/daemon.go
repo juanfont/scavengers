@@ -171,6 +171,9 @@ type daemon struct {
 	m    *machine.Machine
 	rt   runtime.Runtime
 	deps reclaim.Deps
+	// retrying is set while reconciles fail before killing anything. Only
+	// the answers goroutine uses it.
+	retrying bool
 
 	// reclaimMu serialises reclaims. reclaiming is true while one runs.
 	reclaimMu  sync.Mutex

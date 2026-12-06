@@ -1,10 +1,12 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -647,11 +649,16 @@ func TestReconcileRuntimeDownRetries(t *testing.T) {
 	clock.Add(time.Hour)
 	eventually(t, "NeedsReconcile on disk", func() bool { return f.loadState().NeedsReconcile })
 
+	logs := captureLog(t)
 	srv.set(joinproto.ReportAnswer{LivePods: []string{}}, nil)
 	time.Sleep(time.Second)
 	st := f.loadState()
 	if len(st.Holds) != 0 || !st.NeedsReconcile {
 		t.Fatalf("with the runtime down: holds %v, flag %v, want no hold and the flag", st.Holds, st.NeedsReconcile)
+	}
+	// Many answers came, and the failure is logged once for the streak.
+	if n := strings.Count(logs.String(), "reconcile failed"); n != 1 {
+		t.Fatalf("reconcile failed logged %d times with the runtime down, want once:\n%s", n, logs.String())
 	}
 	if rep := f.do(api.OpStatus); rep.Phase != string(state.Lending) {
 		t.Fatalf("phase %s with the runtime down, want lending", rep.Phase)
@@ -694,4 +701,31 @@ func TestReconcileVerifyFailedQuarantines(t *testing.T) {
 	if !st.NeedsReconcile {
 		t.Fatal("flag cleared after a failed verify")
 	}
+}
+
+// lockedBuffer is a log destination safe for the daemon's goroutines.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// captureLog sends the standard logger to a buffer until the test ends.
+func captureLog(t *testing.T) *lockedBuffer {
+	buf := &lockedBuffer{}
+	prev := log.Writer()
+	log.SetOutput(io.MultiWriter(prev, buf))
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return buf
 }
