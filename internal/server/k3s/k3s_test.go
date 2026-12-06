@@ -1,0 +1,486 @@
+package k3s
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/juanfont/scavengers/internal/joinproto"
+	"github.com/juanfont/scavengers/internal/server/database"
+	"github.com/juanfont/scavengers/internal/server/enrol"
+)
+
+const caHash = "K10f3c2a7c0ffee"
+
+// fakeRunner stands in for the k3s binary.
+type fakeRunner struct {
+	mu        sync.Mutex
+	calls     [][]string
+	n         int
+	createOut string // when set, what "token create" prints
+	deleteErr error
+}
+
+func (f *fakeRunner) Run(_ context.Context, args ...string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, args)
+	switch {
+	case len(args) >= 2 && args[0] == "token" && args[1] == "create":
+		if f.createOut != "" {
+			return []byte(f.createOut), nil
+		}
+		f.n++
+		return fmt.Appendf(nil, "%s::tok%03d.0123456789abcdef\n", caHash, f.n), nil
+	case len(args) == 3 && args[0] == "token" && args[1] == "delete":
+		return nil, f.deleteErr
+	}
+	return nil, fmt.Errorf("unexpected k3s call %v", args)
+}
+
+func (f *fakeRunner) deleted() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var ids []string
+	for _, c := range f.calls {
+		if len(c) == 3 && c[0] == "token" && c[1] == "delete" {
+			ids = append(ids, c[2])
+		}
+	}
+	return ids
+}
+
+type fakeKeys struct{}
+
+func (fakeKeys) NodeKey(context.Context, bool, []string, time.Duration) (string, error) {
+	return "hskey-auth-x", nil
+}
+
+type harness struct {
+	path   string
+	db     *database.Database
+	store  *enrol.Store
+	runner *fakeRunner
+	tokens *Tokens
+	client *fake.Clientset
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	h := &harness{
+		path:   filepath.Join(t.TempDir(), "test.db"),
+		runner: &fakeRunner{},
+		client: fake.NewClientset(),
+	}
+	h.tokens = &Tokens{Runner: h.runner}
+	h.open(t)
+	return h
+}
+
+// open opens the database at h.path with a fresh store, as a restarted server would.
+func (h *harness) open(t *testing.T) {
+	t.Helper()
+	db, err := database.New(h.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	h.db = db
+	h.store = enrol.New(db.DB(), enrol.Config{Keys: fakeKeys{}, Bootstrap: h.tokens, ServerTailnetIP: "100.64.0.1"})
+}
+
+// enrolled registers a machine and enrols it, returning the response.
+func (h *harness) enrolled(t *testing.T) *joinproto.EnrolResponse {
+	t.Helper()
+	ctx := context.Background()
+	_, token, err := h.store.CreateMachine(ctx, "owner@example.com", "rtx4090-24g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := h.store.Enrol(ctx, joinproto.EnrolRequest{Token: token, PublicKey: pub, Hostname: "gpu-box"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+func (h *harness) addNode(t *testing.T, name string) {
+	t.Helper()
+	_, err := h.client.CoreV1().Nodes().Create(context.Background(),
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{"kubernetes.io/hostname": name}}},
+		metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (h *harness) node(t *testing.T, name string) *corev1.Node {
+	t.Helper()
+	n, err := h.client.CoreV1().Nodes().Get(context.Background(), name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func (h *harness) tokenID(t *testing.T, node string) string {
+	t.Helper()
+	var id string
+	if err := h.db.DB().Get(&id, "SELECT bootstrap_token_id FROM incarnations WHERE node_name = ?", node); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// reconciles counts reconcile passes per node name.
+type reconciles struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+func (r *reconciles) hook(name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.n[name]++
+}
+
+func (r *reconciles) count(name string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.n[name]
+}
+
+// run starts a Binder over h and stops it when the test ends.
+func (h *harness) run(t *testing.T, poll time.Duration) (*Binder, *reconciles) {
+	t.Helper()
+	rec := &reconciles{n: map[string]int{}}
+	b := &Binder{
+		Client:       h.client,
+		Store:        h.store,
+		Tokens:       h.tokens,
+		PollInterval: poll,
+		reconciled:   rec.hook,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- b.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Binder.Run: %v", err)
+		}
+	})
+	return b, rec
+}
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func wantPlacement(t *testing.T, n *corev1.Node, machineID, cidr string) {
+	t.Helper()
+	if got := n.Labels[LabelGPUClass]; got != "rtx4090-24g" {
+		t.Errorf("label %s = %q", LabelGPUClass, got)
+	}
+	if got := n.Labels[LabelMachine]; got != machineID {
+		t.Errorf("label %s = %q, want %q", LabelMachine, got, machineID)
+	}
+	if n.Spec.PodCIDR != cidr || !slices.Equal(n.Spec.PodCIDRs, []string{cidr}) {
+		t.Errorf("pod range %q %v, want %q", n.Spec.PodCIDR, n.Spec.PodCIDRs, cidr)
+	}
+}
+
+func labelled(n *corev1.Node) bool {
+	_, a := n.Labels[LabelGPUClass]
+	_, b := n.Labels[LabelMachine]
+	return a || b
+}
+
+func TestApproveLabels(t *testing.T) {
+	h := newHarness(t)
+	resp := h.enrolled(t)
+	tokID := h.tokenID(t, resp.NodeName)
+	if tokID != "tok001" {
+		t.Fatalf("bootstrap token id %q, want tok001", tokID)
+	}
+	h.addNode(t, resp.NodeName)
+	b, rec := h.run(t, time.Hour)
+
+	// Pending: seen, but left alone, however often it is looked at.
+	eventually(t, "the pending node to be reconciled", func() bool { return rec.count(resp.NodeName) >= 1 })
+	b.Kick()
+	eventually(t, "a second pass", func() bool { return rec.count(resp.NodeName) >= 2 })
+	if n := h.node(t, resp.NodeName); labelled(n) || n.Spec.PodCIDR != "" {
+		t.Fatalf("pending node was touched: labels %v pod range %q", n.Labels, n.Spec.PodCIDR)
+	}
+	if ids := h.runner.deleted(); len(ids) != 0 {
+		t.Fatalf("bootstrap tokens deleted before approval: %v", ids)
+	}
+
+	inc, err := h.store.Approve(context.Background(), resp.MachineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inc.NodeName != resp.NodeName || inc.State != enrol.StateActive || inc.ApprovedAt == nil {
+		t.Fatalf("approved incarnation %+v", inc)
+	}
+	b.Kick()
+	eventually(t, "the token to be deleted", func() bool { return h.tokenID(t, resp.NodeName) == "" })
+
+	wantPlacement(t, h.node(t, resp.NodeName), resp.MachineID, resp.PodCIDR)
+	if ids := h.runner.deleted(); !slices.Equal(ids, []string{"tok001"}) {
+		t.Fatalf("deleted tokens %v, want [tok001]", ids)
+	}
+	if got := h.node(t, resp.NodeName).Labels["kubernetes.io/hostname"]; got != resp.NodeName {
+		t.Fatalf("apply dropped an existing label: %q", got)
+	}
+
+	// Later passes change nothing and delete no more tokens.
+	before := rec.count(resp.NodeName)
+	b.Kick()
+	eventually(t, "another pass", func() bool { return rec.count(resp.NodeName) > before })
+	if ids := h.runner.deleted(); len(ids) != 1 {
+		t.Fatalf("deleted tokens %v after a later pass", ids)
+	}
+}
+
+func TestTokenDeleteRetried(t *testing.T) {
+	h := newHarness(t)
+	resp := h.enrolled(t)
+	h.addNode(t, resp.NodeName)
+	h.runner.mu.Lock()
+	h.runner.deleteErr = errors.New("connection refused")
+	h.runner.mu.Unlock()
+	if _, err := h.store.Approve(context.Background(), resp.MachineID); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := h.run(t, time.Hour)
+
+	eventually(t, "a failed delete", func() bool { return len(h.runner.deleted()) >= 1 })
+	wantPlacement(t, h.node(t, resp.NodeName), resp.MachineID, resp.PodCIDR)
+	if id := h.tokenID(t, resp.NodeName); id != "tok001" {
+		t.Fatalf("token id cleared after a failed delete: %q", id)
+	}
+
+	h.runner.mu.Lock()
+	h.runner.deleteErr = nil
+	h.runner.mu.Unlock()
+	b.Kick()
+	eventually(t, "the token to be deleted", func() bool { return h.tokenID(t, resp.NodeName) == "" })
+}
+
+func TestPodRangeConflict(t *testing.T) {
+	h := newHarness(t)
+	resp := h.enrolled(t)
+	_, err := h.client.CoreV1().Nodes().Create(context.Background(), &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: resp.NodeName},
+		Spec:       corev1.NodeSpec{PodCIDR: "10.99.0.0/24", PodCIDRs: []string{"10.99.0.0/24"}},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.Approve(context.Background(), resp.MachineID); err != nil {
+		t.Fatal(err)
+	}
+	_, rec := h.run(t, time.Hour)
+	eventually(t, "a pass", func() bool { return rec.count(resp.NodeName) >= 1 })
+
+	n := h.node(t, resp.NodeName)
+	if labelled(n) || n.Spec.PodCIDR != "10.99.0.0/24" {
+		t.Fatalf("node with a foreign pod range was changed: labels %v pod range %q", n.Labels, n.Spec.PodCIDR)
+	}
+	if ids := h.runner.deleted(); len(ids) != 0 {
+		t.Fatalf("tokens deleted for an unlabelled node: %v", ids)
+	}
+}
+
+func TestRetiredNodeDeleted(t *testing.T) {
+	h := newHarness(t)
+	resp := h.enrolled(t)
+	if _, err := h.db.DB().Exec("UPDATE incarnations SET state = 'retired' WHERE node_name = ?", resp.NodeName); err != nil {
+		t.Fatal(err)
+	}
+	h.addNode(t, resp.NodeName)
+	h.run(t, time.Hour)
+
+	eventually(t, "the retired node to be deleted", func() bool {
+		_, err := h.client.CoreV1().Nodes().Get(context.Background(), resp.NodeName, metav1.GetOptions{})
+		return apierrors.IsNotFound(err)
+	})
+
+	// It comes back, and goes again.
+	h.addNode(t, resp.NodeName)
+	eventually(t, "the returning node to be deleted", func() bool {
+		_, err := h.client.CoreV1().Nodes().Get(context.Background(), resp.NodeName, metav1.GetOptions{})
+		return apierrors.IsNotFound(err)
+	})
+}
+
+func TestUnknownNodeIgnored(t *testing.T) {
+	h := newHarness(t)
+	h.enrolled(t)
+	names := []string{"control-plane", "scav-zzzzzzzz-1"}
+	for _, name := range names {
+		h.addNode(t, name)
+	}
+	h.client.ClearActions()
+	b, rec := h.run(t, time.Hour)
+	for _, name := range names {
+		eventually(t, name+" to be reconciled", func() bool { return rec.count(name) >= 1 })
+	}
+	b.Kick()
+	for _, name := range names {
+		eventually(t, name+" to be reconciled again", func() bool { return rec.count(name) >= 2 })
+	}
+
+	for _, a := range h.client.Actions() {
+		if v := a.GetVerb(); v != "list" && v != "watch" {
+			t.Errorf("binder did %s on %s", v, a.GetResource().Resource)
+		}
+	}
+	for _, name := range names {
+		if n := h.node(t, name); labelled(n) {
+			t.Errorf("unknown node %s labelled: %v", name, n.Labels)
+		}
+	}
+}
+
+// TestApprovalSurvivesRestart is Review Focus 2: the server restarts between
+// enrolment and approval. A new store and Binder on the same database approve the
+// pending incarnation, and the approval lands without any node event or kick.
+func TestApprovalSurvivesRestart(t *testing.T) {
+	h := newHarness(t)
+	resp := h.enrolled(t)
+	h.addNode(t, resp.NodeName)
+
+	// First life: the binder sees the node and leaves it alone.
+	rec := &reconciles{n: map[string]int{}}
+	first := &Binder{Client: h.client, Store: h.store, Tokens: h.tokens, PollInterval: time.Hour, reconciled: rec.hook}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- first.Run(ctx) }()
+	eventually(t, "the first binder to see the node", func() bool { return rec.count(resp.NodeName) >= 1 })
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second life: new database handle, new store, new binder.
+	h.open(t)
+	if id := h.tokenID(t, resp.NodeName); id != "tok001" {
+		t.Fatalf("bootstrap token id after restart %q", id)
+	}
+	h.run(t, 20*time.Millisecond)
+	if _, err := h.store.Approve(context.Background(), resp.MachineID); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the token to be deleted", func() bool { return h.tokenID(t, resp.NodeName) == "" })
+	wantPlacement(t, h.node(t, resp.NodeName), resp.MachineID, resp.PodCIDR)
+	if ids := h.runner.deleted(); !slices.Equal(ids, []string{"tok001"}) {
+		t.Fatalf("deleted tokens %v", ids)
+	}
+}
+
+func TestCreateBootstrapToken(t *testing.T) {
+	r := &fakeRunner{createOut: "WARN[0000] something noisy\n\n" + caHash + "::abc123.0123456789abcdef\n\n"}
+	tok := &Tokens{Runner: r}
+	token, id, err := tok.CreateBootstrapToken(context.Background(), 10*time.Minute, "scav enrol m1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token != caHash+"::abc123.0123456789abcdef" || id != "abc123" {
+		t.Fatalf("token %q id %q", token, id)
+	}
+	want := []string{"token", "create", "--ttl", "10m0s", "--description", "scav enrol m1"}
+	if !slices.Equal(r.calls[0], want) {
+		t.Fatalf("ran %v, want %v", r.calls[0], want)
+	}
+
+	for _, out := range []string{
+		"",
+		"\n\n",
+		"abc123.0123456789abcdef\n",
+		caHash + "::abc1230123456789abcdef\n",
+		caHash + "::ab.0123456789abcdef\n",
+		caHash + "::ABC123.0123456789abcdef\n",
+		caHash + "::abc123.short\n",
+		caHash + "::abc123.0123456789abcdef extra\n",
+		"error: cluster unreachable\n",
+	} {
+		r := &fakeRunner{createOut: out}
+		if out == "" {
+			r.createOut = " "
+		}
+		_, _, err := (&Tokens{Runner: r}).CreateBootstrapToken(context.Background(), time.Minute, "x")
+		if err == nil {
+			t.Errorf("output %q parsed", out)
+			continue
+		}
+		if strings.Contains(err.Error(), "0123456789abcdef") {
+			t.Errorf("error leaks the secret: %v", err)
+		}
+	}
+}
+
+func TestDeleteBootstrapToken(t *testing.T) {
+	r := &fakeRunner{}
+	tok := &Tokens{Runner: r}
+	if err := tok.DeleteBootstrapToken(context.Background(), "abc123"); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"token", "delete", "abc123"}; !slices.Equal(r.calls[0], want) {
+		t.Fatalf("ran %v", r.calls[0])
+	}
+
+	// A token already gone is not an error.
+	r.deleteErr = errors.New(`k3s token delete: exit status 1: failed to delete bootstrap token "abc123": secrets "bootstrap-token-abc123" not found`)
+	if err := tok.DeleteBootstrapToken(context.Background(), "abc123"); err != nil {
+		t.Fatalf("deleting a missing token: %v", err)
+	}
+	r.deleteErr = errors.New("connection refused")
+	if err := tok.DeleteBootstrapToken(context.Background(), "abc123"); err == nil {
+		t.Fatal("a failed delete returned nil")
+	}
+
+	// Ids that are not k3s token ids never reach the binary.
+	n := len(r.calls)
+	for _, id := range []string{"", "--help", "abc", "abc123.secret", "ABC123"} {
+		if err := tok.DeleteBootstrapToken(context.Background(), id); err == nil {
+			t.Errorf("id %q accepted", id)
+		}
+	}
+	if len(r.calls) != n {
+		t.Fatalf("bad ids reached k3s: %v", r.calls[n:])
+	}
+}
+
+func TestBootstrapAdapter(t *testing.T) {
+	var _ enrol.BootstrapTokens = (*Tokens)(nil)
+}

@@ -446,3 +446,75 @@ func TestMachinesEndpoint(t *testing.T) {
 		}
 	}
 }
+
+func TestApproveEndpoint(t *testing.T) {
+	e := newTestEnv(t)
+	owner := e.signIn(t, "owner@example.com", false, false)
+	adminOff := e.signIn(t, "admin@example.com", true, false)
+	adminOn := e.signIn(t, "admin2@example.com", true, true)
+	kicks := 0
+	e.app.OnApprove(func() { kicks++ })
+
+	c := e.createMachine(t, owner, "rtx4090-24g")
+	path := "/api/machines/" + c.Machine.ID + "/approve"
+
+	// Nothing pending yet.
+	if rec := e.do(t, http.MethodPost, path, nil, adminOn, ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("approve with nothing pending = %d", rec.Code)
+	}
+	req, priv := signedReq(t, c.Token)
+	if rec := e.enrol(t, req, priv, "192.0.2.1:1"); rec.Code != http.StatusOK {
+		t.Fatalf("enrol = %d %q", rec.Code, rec.Body.String())
+	}
+
+	if rec := e.do(t, http.MethodPost, path, nil, nil, ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("signed out approve = %d", rec.Code)
+	}
+	for name, cookie := range map[string]*http.Cookie{"owner": owner, "admin outside admin mode": adminOff} {
+		if rec := e.do(t, http.MethodPost, path, nil, cookie, ""); rec.Code != http.StatusForbidden {
+			t.Fatalf("%s approve = %d", name, rec.Code)
+		}
+	}
+	if kicks != 0 {
+		t.Fatalf("refused approvals kicked the binder %d times", kicks)
+	}
+
+	rec := e.do(t, http.MethodPost, path, nil, adminOn, "192.0.2.9:1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve = %d %q", rec.Code, rec.Body.String())
+	}
+	var inc enrol.Incarnation
+	if err := json.Unmarshal(rec.Body.Bytes(), &inc); err != nil {
+		t.Fatal(err)
+	}
+	node := "scav-" + c.Machine.ID + "-1"
+	if inc.NodeName != node || inc.State != enrol.StateActive {
+		t.Fatalf("approved %+v", inc)
+	}
+	if strings.Contains(rec.Body.String(), "abcdef") {
+		t.Fatalf("response carries the bootstrap token id: %s", rec.Body.String())
+	}
+	if kicks != 1 {
+		t.Fatalf("binder kicked %d times, want 1", kicks)
+	}
+
+	var entry struct {
+		ResourceID string  `db:"resource_id"`
+		Actor      *string `db:"actor_user_id"`
+		IP         *string `db:"ip_address"`
+	}
+	if err := e.db.DB().Get(&entry,
+		"SELECT resource_id, actor_user_id, ip_address FROM audit_log WHERE action = 'incarnation.approve'"); err != nil {
+		t.Fatal(err)
+	}
+	if entry.ResourceID != node || entry.Actor == nil || entry.IP == nil || *entry.IP != "192.0.2.9" {
+		t.Fatalf("audit entry %+v", entry)
+	}
+
+	if rec := e.do(t, http.MethodPost, path, nil, adminOn, ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("second approve = %d", rec.Code)
+	}
+	if rec := e.do(t, http.MethodPost, "/api/machines/nosuchid/approve", nil, adminOn, ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown machine approve = %d", rec.Code)
+	}
+}

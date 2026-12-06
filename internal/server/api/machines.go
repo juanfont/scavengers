@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/juanfont/scavengers/internal/joinproto"
 	"github.com/juanfont/scavengers/internal/server/auth"
 	"github.com/juanfont/scavengers/internal/server/clientip"
@@ -188,4 +189,40 @@ func (a *App) EnrolHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// OnApprove sets fn to be called after each approval, so the binder can label the
+// node at once rather than on its next poll.
+func (a *App) OnApprove(fn func()) { a.onApprove = fn }
+
+// ApproveMachineHandler serves POST /api/machines/{id}/approve for an admin in
+// admin mode. It approves the machine's newest pending incarnation.
+func (a *App) ApproveMachineHandler(w http.ResponseWriter, r *http.Request) {
+	if !a.inAdminMode(r) {
+		http.Error(w, "admin mode required", http.StatusForbidden)
+		return
+	}
+	machineID := mux.Vars(r)["id"]
+	inc, err := a.enrol.Approve(r.Context(), machineID)
+	if errors.Is(err, enrol.ErrNotFound) {
+		http.Error(w, "no pending incarnation for this machine", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		a.logger.Error().Err(err).Str("machine", machineID).Msg("Approving machine")
+		http.Error(w, "could not approve machine", http.StatusInternalServerError)
+		return
+	}
+
+	entry := auth.NewAuditLogWithContext(r.Context(), "incarnation.approve", "incarnation", inc.NodeName).
+		WithChanges(map[string]interface{}{"machine_id": inc.MachineID, "node_name": inc.NodeName, "state": inc.State}).
+		WithIPAddress(clientip.FromRequest(r)).
+		WithUserAgent(r.UserAgent())
+	if err := a.db.CreateAuditLog(r.Context(), entry); err != nil {
+		a.logger.Error().Err(err).Msg("Writing audit log")
+	}
+	if a.onApprove != nil {
+		a.onApprove()
+	}
+	writeJSON(w, http.StatusOK, inc)
 }

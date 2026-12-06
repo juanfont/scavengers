@@ -588,3 +588,79 @@ func TestMachines(t *testing.T) {
 		t.Fatalf("Machines = %d, want 2", len(all))
 	}
 }
+
+func TestApprove(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	m, _ := h.machine(t)
+
+	if _, err := h.store.Approve(ctx, m.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("approving with nothing pending: %v, want ErrNotFound", err)
+	}
+	if _, err := h.store.Approve(ctx, "nosuchid"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("approving an unknown machine: %v, want ErrNotFound", err)
+	}
+
+	first, err := h.enrolNew(t, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := h.enrolNew(t, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h.now = h.now.Add(time.Minute)
+	inc, err := h.store.Approve(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inc.NodeName != second.NodeName || inc.State != StateActive || inc.Class != m.Class ||
+		inc.ApprovedAt == nil || !inc.ApprovedAt.Equal(h.now) {
+		t.Fatalf("approved %+v, want the newest pending incarnation %s", inc, second.NodeName)
+	}
+
+	got, err := h.store.IncarnationByNode(ctx, second.NodeName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != StateActive || got.PodCIDR != second.PodCIDR || got.MachineID != m.ID ||
+		got.Class != m.Class || got.BootstrapTokenID == "" {
+		t.Fatalf("incarnation by node %+v", got)
+	}
+	if got, err := h.store.IncarnationByNode(ctx, first.NodeName); err != nil || got.State != StatePending {
+		t.Fatalf("older incarnation %+v %v, want still pending", got, err)
+	}
+	if _, err := h.store.IncarnationByNode(ctx, "scav-nobody-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown node: %v", err)
+	}
+
+	// The next approval takes the older pending one, then there is none left.
+	if inc, err := h.store.Approve(ctx, m.ID); err != nil || inc.NodeName != first.NodeName {
+		t.Fatalf("second approval %+v %v", inc, err)
+	}
+	if _, err := h.store.Approve(ctx, m.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("third approval: %v", err)
+	}
+
+	if err := h.store.ClearBootstrapToken(ctx, got.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := h.store.IncarnationByNode(ctx, second.NodeName); got.BootstrapTokenID != "" {
+		t.Fatalf("bootstrap token id %q after clearing", got.BootstrapTokenID)
+	}
+}
+
+func TestApproveRetiredMachine(t *testing.T) {
+	h := newHarness(t)
+	m, _ := h.machine(t)
+	if _, err := h.enrolNew(t, m.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.DB().Exec("UPDATE machines SET retired_at = ? WHERE id = ?", h.now, m.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.Approve(context.Background(), m.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("approving on a retired machine: %v", err)
+	}
+}

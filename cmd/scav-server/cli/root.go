@@ -26,4 +26,5 @@ func init() {
 	rootCmd.AddCommand(listAdminsCmd)
 	rootCmd.AddCommand(removeAdminCmd)
 	rootCmd.AddCommand(dbCmd)
+	rootCmd.AddCommand(enrolmentCmd)
 }
