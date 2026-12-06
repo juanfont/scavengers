@@ -26,26 +26,28 @@ var (
 	ErrStale        = errors.New("signature too old or too new")
 )
 
-// signedBytes is what the signature covers: the time header, a newline and the
-// hex SHA-256 of the body.
-func signedBytes(ts string, body []byte) []byte {
+// signedBytes is what the signature covers: the time header, the method, the
+// path and the hex SHA-256 of the body, one per line.
+func signedBytes(ts, method, path string, body []byte) []byte {
 	sum := sha256.Sum256(body)
-	return []byte(ts + "\n" + hex.EncodeToString(sum[:]))
+	return []byte(ts + "\n" + method + "\n" + path + "\n" + hex.EncodeToString(sum[:]))
 }
 
-// Sign returns the headers that sign body at now with priv.
-func Sign(priv ed25519.PrivateKey, body []byte, now time.Time) http.Header {
+// Sign returns the headers that sign a request with priv at now. path is the
+// request's URL path without the query, as the server sees it in
+// r.URL.EscapedPath().
+func Sign(priv ed25519.PrivateKey, method, path string, body []byte, now time.Time) http.Header {
 	ts := now.UTC().Format(time.RFC3339)
-	sig := ed25519.Sign(priv, signedBytes(ts, body))
+	sig := ed25519.Sign(priv, signedBytes(ts, method, path, body))
 	h := http.Header{}
 	h.Set(HeaderTime, ts)
 	h.Set(HeaderSignature, base64.StdEncoding.EncodeToString(sig))
 	return h
 }
 
-// Verify checks that h signs body with the private half of pub, at a time no more
-// than MaxSkew from now.
-func Verify(pub ed25519.PublicKey, h http.Header, body []byte, now time.Time) error {
+// Verify checks that h signs method, path and body with the private half of pub,
+// at a time no more than MaxSkew from now.
+func Verify(pub ed25519.PublicKey, h http.Header, method, path string, body []byte, now time.Time) error {
 	if len(pub) != ed25519.PublicKeySize {
 		return ErrBadSignature
 	}
@@ -64,7 +66,7 @@ func Verify(pub ed25519.PublicKey, h http.Header, body []byte, now time.Time) er
 	if d := now.Sub(at); d > MaxSkew || d < -MaxSkew {
 		return ErrStale
 	}
-	if !ed25519.Verify(pub, signedBytes(ts, body), sig) {
+	if !ed25519.Verify(pub, signedBytes(ts, method, path, body), sig) {
 		return ErrBadSignature
 	}
 	return nil

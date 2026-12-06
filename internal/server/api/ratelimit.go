@@ -1,23 +1,41 @@
 package api
 
 import (
+	"net/netip"
 	"sync"
 	"time"
 )
 
-// rateLimiter allows each key at most limit requests in any sliding window.
-// It lives in memory, so a restart forgets it.
+// rateKey is the budget a client address draws on: the address itself for IPv4,
+// its /64 for IPv6, since one host commonly holds a whole /64. Anything that does
+// not parse is its own key.
+func rateKey(ip string) string {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	addr = addr.Unmap().WithZone("")
+	if addr.Is4() {
+		return addr.String()
+	}
+	return netip.PrefixFrom(addr, 64).Masked().String()
+}
+
+// rateLimiter allows each key at most limit requests in any sliding window. It
+// tracks at most maxKeys keys: when full, a new key is refused until the next
+// sweep drops quiet ones. It lives in memory, so a restart forgets it.
 type rateLimiter struct {
 	mu        sync.Mutex
 	limit     int
 	window    time.Duration
+	maxKeys   int
 	hits      map[string][]time.Time
 	lastSweep time.Time
 	now       func() time.Time
 }
 
-func newRateLimiter(limit int, window time.Duration) *rateLimiter {
-	return &rateLimiter{limit: limit, window: window, hits: map[string][]time.Time{}, now: time.Now}
+func newRateLimiter(limit int, window time.Duration, maxKeys int) *rateLimiter {
+	return &rateLimiter{limit: limit, window: window, maxKeys: maxKeys, hits: map[string][]time.Time{}, now: time.Now}
 }
 
 // allow records a request from key and reports whether it is within the limit.
@@ -38,7 +56,10 @@ func (l *rateLimiter) allow(key string) bool {
 		l.lastSweep = now
 	}
 
-	ts := l.hits[key]
+	ts, known := l.hits[key]
+	if !known && len(l.hits) >= l.maxKeys {
+		return false
+	}
 	i := 0
 	for i < len(ts) && !ts[i].After(cutoff) {
 		i++

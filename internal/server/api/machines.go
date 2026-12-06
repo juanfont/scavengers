@@ -1,10 +1,13 @@
 package api
 
 import (
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/juanfont/scavengers/internal/joinproto"
 	"github.com/juanfont/scavengers/internal/server/auth"
@@ -13,7 +16,14 @@ import (
 	"github.com/juanfont/scavengers/internal/server/types"
 )
 
-const maxEnrolBody = 16 << 10
+const (
+	maxEnrolBody = 16 << 10
+
+	// enrolRateLimit is how many enrol requests one address, or IPv6 /64, may make
+	// a minute. enrolRateKeys caps how many addresses the limiter tracks.
+	enrolRateLimit = 10
+	enrolRateKeys  = 100000
+)
 
 type createMachineRequest struct {
 	Class string `json:"class"`
@@ -112,30 +122,70 @@ func (a *App) CreateMachineHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 // EnrolHandler serves POST /api/enrol. It needs no session: the join token is the
-// credential. Each client address gets 10 requests a minute.
+// credential, and the request must be signed by the incarnation key it carries.
+// Each client address, or IPv6 /64, gets 10 requests a minute.
 func (a *App) EnrolHandler(w http.ResponseWriter, r *http.Request) {
-	if !a.enrolLimiter.allow(clientip.FromRequest(r)) {
+	ip := clientip.FromRequest(r)
+	if !a.enrolLimiter.allow(rateKey(ip)) {
 		http.Error(w, "too many requests", http.StatusTooManyRequests)
 		return
 	}
-	var req joinproto.EnrolRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxEnrolBody)).Decode(&req); err != nil {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxEnrolBody))
+	if err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	var req joinproto.EnrolRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	// Proof of possession, before the token is looked at.
+	if len(req.PublicKey) != ed25519.PublicKeySize {
+		http.Error(w, "public key must be 32 bytes of Ed25519", http.StatusBadRequest)
+		return
+	}
+	if err := joinproto.Verify(ed25519.PublicKey(req.PublicKey), r.Header, r.Method, r.URL.EscapedPath(), body, time.Now()); err != nil {
+		http.Error(w, "request not signed by its public key", http.StatusBadRequest)
+		return
+	}
+
 	resp, err := a.enrol.Enrol(r.Context(), req)
 	switch {
 	case err == nil:
-		writeJSON(w, http.StatusOK, resp)
 	case errors.Is(err, enrol.ErrTokenInvalid):
 		http.Error(w, enrol.ErrTokenInvalid.Error(), http.StatusForbidden)
+		return
 	case errors.Is(err, enrol.ErrBadRequest):
 		http.Error(w, badRequestText(err), http.StatusBadRequest)
-	case errors.Is(err, enrol.ErrNotReady), errors.Is(err, enrol.ErrNoPodRange):
+		return
+	case errors.Is(err, enrol.ErrNotReady):
 		a.logger.Error().Err(err).Msg("Enrolment refused")
-		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		http.Error(w, "enrolment not ready", http.StatusServiceUnavailable)
+		return
+	case errors.Is(err, enrol.ErrNoPodRange):
+		a.logger.Error().Err(err).Msg("Enrolment refused")
+		http.Error(w, "no pod range left", http.StatusServiceUnavailable)
+		return
 	default:
 		a.logger.Error().Err(err).Msg("Enrolment failed")
 		http.Error(w, "enrolment failed", http.StatusInternalServerError)
+		return
 	}
+
+	// No user acts here; the entry names the incarnation and never the token.
+	entry := types.NewAuditLog(nil, "incarnation.enrol", "incarnation", resp.NodeName).
+		WithChanges(map[string]interface{}{
+			"machine_id": resp.MachineID,
+			"node_name":  resp.NodeName,
+			"hostname":   req.Hostname,
+			"pod_cidr":   resp.PodCIDR,
+		}).
+		WithIPAddress(ip).
+		WithUserAgent(r.UserAgent())
+	if err := a.db.CreateAuditLog(r.Context(), entry); err != nil {
+		a.logger.Error().Err(err).Msg("Writing audit log")
+	}
+
+	writeJSON(w, http.StatusOK, resp)
 }

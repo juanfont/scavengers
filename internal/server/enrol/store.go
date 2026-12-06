@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
 	"github.com/juanfont/scavengers/internal/joinproto"
+	"github.com/juanfont/scavengers/internal/server/tailnet"
 )
 
 const (
@@ -30,11 +31,6 @@ const (
 	TailnetKeyTTL = 15 * time.Minute
 	// BootstrapTTL is how long the k3s bootstrap token lasts.
 	BootstrapTTL = 10 * time.Minute
-
-	// NodeTag is tailnet.TagNode. The tailnet package is not imported: it links
-	// Headscale's SQLite driver, which registers the same driver name as juango's
-	// and panics at init when both are in one binary.
-	NodeTag = "tag:scav-node"
 
 	maxHostname = 253
 )
@@ -51,8 +47,9 @@ var (
 )
 
 var (
-	classRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
-	b32     = base32.StdEncoding.WithPadding(base32.NoPadding)
+	classRE    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	hostnameRE = regexp.MustCompile(`^[A-Za-z0-9.-]*$`)
+	b32        = base32.StdEncoding.WithPadding(base32.NoPadding)
 )
 
 // NodeKeys mints tailnet preauth keys. tailnet.Tailnet implements it.
@@ -256,20 +253,24 @@ func (s *Store) Enrol(ctx context.Context, req joinproto.EnrolRequest) (*joinpro
 	if len(req.PublicKey) != ed25519.PublicKeySize {
 		return nil, fmt.Errorf("%w: public key must be 32 bytes of Ed25519", ErrBadRequest)
 	}
-	if len(req.Hostname) > maxHostname {
-		return nil, fmt.Errorf("%w: hostname too long", ErrBadRequest)
+	if len(req.Hostname) > maxHostname || !hostnameRE.MatchString(req.Hostname) {
+		return nil, fmt.Errorf("%w: hostname may hold only letters, digits, dots and hyphens", ErrBadRequest)
 	}
 
+	// The token comes first, so a replayed request is refused as a used token.
 	hash := HashToken(req.Token)
 	machineID, err := s.tokenMachine(ctx, s.db, hash)
 	if err != nil {
+		return nil, err
+	}
+	if err := keyFree(ctx, s.db, req.PublicKey); err != nil {
 		return nil, err
 	}
 	if _, err := freePodRange(ctx, s.db); err != nil {
 		return nil, err
 	}
 
-	key, err := s.cfg.Keys.NodeKey(ctx, false, []string{NodeTag}, TailnetKeyTTL)
+	key, err := s.cfg.Keys.NodeKey(ctx, false, []string{tailnet.TagNode}, TailnetKeyTTL)
 	if err != nil {
 		return nil, fmt.Errorf("minting tailnet key: %w", err)
 	}
@@ -287,6 +288,9 @@ func (s *Store) Enrol(ctx context.Context, req joinproto.EnrolRequest) (*joinpro
 	}
 	err = s.withTx(ctx, func(tx *sqlx.Tx) error {
 		if _, err := s.tokenMachine(ctx, tx, hash); err != nil {
+			return err
+		}
+		if err := keyFree(ctx, tx, req.PublicKey); err != nil {
 			return err
 		}
 		now := s.now()
@@ -324,6 +328,18 @@ func (s *Store) Enrol(ctx context.Context, req joinproto.EnrolRequest) (*joinpro
 		return nil, err
 	}
 	return resp, nil
+}
+
+// keyFree returns ErrBadRequest when an incarnation already has key.
+func keyFree(ctx context.Context, q sqlx.QueryerContext, key []byte) error {
+	var n int
+	if err := sqlx.GetContext(ctx, q, &n, "SELECT COUNT(*) FROM incarnations WHERE public_key = ?", key); err != nil {
+		return err
+	}
+	if n > 0 {
+		return fmt.Errorf("%w: public key already enrolled", ErrBadRequest)
+	}
+	return nil
 }
 
 func (s *Store) withTx(ctx context.Context, fn func(*sqlx.Tx) error) error {

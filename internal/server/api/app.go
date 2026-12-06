@@ -92,7 +92,7 @@ func NewApp(ctx context.Context, config *types.Config, database *database.Databa
 		router:       router,
 		taskClient:   taskClient,
 		enrol:        enrolStore,
-		enrolLimiter: newRateLimiter(10, time.Minute),
+		enrolLimiter: newRateLimiter(enrolRateLimit, time.Minute, enrolRateKeys),
 		logger:       log.Logger,
 	}
 

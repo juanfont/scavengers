@@ -134,7 +134,7 @@ func TestEnrol(t *testing.T) {
 	want := joinproto.EnrolResponse{
 		MachineID:       m.ID,
 		NodeName:        "scav-" + m.ID + "-1",
-		PodCIDR:         "10.42.0.0/24",
+		PodCIDR:         "10.40.0.0/24",
 		TailnetKey:      "hskey-auth-1",
 		ServerTailnetIP: "100.64.0.1",
 		K3sToken:        "abc001.secretsecret0000",
@@ -164,7 +164,7 @@ func TestEnrol(t *testing.T) {
 	if err := h.db.DB().Get(&inc, "SELECT state, bootstrap_token_id, seq, pod_cidr FROM incarnations"); err != nil {
 		t.Fatal(err)
 	}
-	if inc.State != "pending" || inc.BootID != "abc001" || inc.Seq != 1 || inc.PodCIDR != "10.42.0.0/24" {
+	if inc.State != "pending" || inc.BootID != "abc001" || inc.Seq != 1 || inc.PodCIDR != "10.40.0.0/24" {
 		t.Fatalf("incarnation %+v", inc)
 	}
 
@@ -177,7 +177,7 @@ func TestEnrol(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp2.NodeName != "scav-"+m.ID+"-2" || resp2.PodCIDR != "10.42.1.0/24" {
+	if resp2.NodeName != "scav-"+m.ID+"-2" || resp2.PodCIDR != "10.40.1.0/24" {
 		t.Fatalf("second incarnation %+v", resp2)
 	}
 }
@@ -370,59 +370,190 @@ func TestEnrolNotReady(t *testing.T) {
 	}
 }
 
-// A /16 holds 256 /24s. Each incarnation gets its own and keeps it for good, even
-// once retired, so the 257th enrolment finds none left.
+// fillPodRanges gives n incarnations the n lowest ranges directly, without the
+// cost of n enrolments: allocation scans every row, so filling the whole /13
+// through Enrol takes over half a minute under -race.
+func (h *harness) fillPodRanges(t *testing.T, machineID string, n int) []string {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := h.db.DB().BeginTxx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for i := range n {
+		if _, err := tx.Exec(`INSERT INTO incarnations
+			(id, machine_id, seq, node_name, public_key, pod_cidr, state, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`,
+			fmt.Sprintf("fill-%d", i), machineID, 1000+i, fmt.Sprintf("fill-%d", i),
+			[]byte(fmt.Sprintf("key-%d", i)), podRanges[i], h.now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	return append([]string(nil), podRanges[:n]...)
+}
+
+func (h *harness) enrolNew(t *testing.T, machineID string) (*joinproto.EnrolResponse, error) {
+	t.Helper()
+	token, err := h.store.IssueToken(context.Background(), machineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h.store.Enrol(context.Background(), joinproto.EnrolRequest{Token: token, PublicKey: newKey(t)})
+}
+
+// 10.40.0.0/13 holds 2048 /24s. Each incarnation gets its own. A range comes back
+// only once its incarnation is released; retired is not enough.
 func TestPodRangesUnique(t *testing.T) {
 	h := newHarness(t)
-	ctx := context.Background()
 	m, _ := h.machine(t)
-	cluster := netip.MustParsePrefix("10.42.0.0/16")
+	cluster := netip.MustParsePrefix("10.40.0.0/13")
 
-	seen := map[string]bool{}
-	for i := range 256 {
-		token, err := h.store.IssueToken(ctx, m.ID)
+	if len(podRanges) != 2048 || podRanges[0] != "10.40.0.0/24" || podRanges[2047] != "10.47.255.0/24" {
+		t.Fatalf("%d ranges, %s to %s", len(podRanges), podRanges[0], podRanges[len(podRanges)-1])
+	}
+
+	// The last few go through Enrol, so the allocator works around held ranges.
+	ranges := h.fillPodRanges(t, m.ID, 2040)
+	for range 8 {
+		resp, err := h.enrolNew(t, m.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, err := h.store.Enrol(ctx, joinproto.EnrolRequest{Token: token, PublicKey: newKey(t)})
-		if err != nil {
-			t.Fatalf("enrol %d: %v", i, err)
-		}
-		p, err := netip.ParsePrefix(resp.PodCIDR)
+		ranges = append(ranges, resp.PodCIDR)
+	}
+
+	seen := map[string]bool{}
+	for _, r := range ranges {
+		p, err := netip.ParsePrefix(r)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if p.Bits() != 24 || !cluster.Contains(p.Addr()) || p.Masked() != p {
 			t.Fatalf("pod range %s is not a /24 in %s", p, cluster)
 		}
-		if seen[resp.PodCIDR] {
-			t.Fatalf("pod range %s handed out twice", resp.PodCIDR)
+		if seen[r] {
+			t.Fatalf("pod range %s handed out twice", r)
 		}
-		seen[resp.PodCIDR] = true
-
-		// Retire half of them along the way.
-		if i%2 == 0 {
-			if _, err := h.db.DB().Exec("UPDATE incarnations SET state = 'retired', tombstoned_at = ? WHERE pod_cidr = ?", h.now, resp.PodCIDR); err != nil {
-				t.Fatal(err)
-			}
-		}
+		seen[r] = true
+	}
+	if len(seen) != 2048 {
+		t.Fatalf("%d distinct ranges, want 2048", len(seen))
 	}
 
-	token, err := h.store.IssueToken(ctx, m.ID)
-	if err != nil {
+	// Retired but not released: still held.
+	if _, err := h.db.DB().Exec("UPDATE incarnations SET state = 'retired', tombstoned_at = ? WHERE pod_cidr IN (?, ?)",
+		h.now, ranges[5], ranges[9]); err != nil {
 		t.Fatal(err)
 	}
-	_, err = h.store.Enrol(ctx, joinproto.EnrolRequest{Token: token, PublicKey: newKey(t)})
-	if !errors.Is(err, ErrNoPodRange) {
-		t.Fatalf("enrol 257: %v, want ErrNoPodRange", err)
+	if _, err := h.enrolNew(t, m.ID); !errors.Is(err, ErrNoPodRange) {
+		t.Fatalf("enrol 2049: %v, want ErrNoPodRange", err)
 	}
-	// Running out does not use up the token.
 	var used int
 	if err := h.db.DB().Get(&used, "SELECT COUNT(*) FROM join_tokens WHERE used_at IS NOT NULL"); err != nil {
 		t.Fatal(err)
 	}
-	if used != 256 {
-		t.Fatalf("%d used tokens, want 256", used)
+	if used != 8 {
+		t.Fatalf("%d used tokens, want 8: running out must not use up the token", used)
+	}
+
+	// Release two, the later one first: the oldest release comes back first.
+	release := func(cidr string, at time.Time) {
+		if _, err := h.db.DB().Exec("UPDATE incarnations SET released_at = ? WHERE pod_cidr = ?", at, cidr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release(ranges[9], h.now.Add(time.Minute))
+	release(ranges[5], h.now.Add(2*time.Minute))
+	got, err := h.enrolNew(t, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.PodCIDR != ranges[9] {
+		t.Fatalf("reused %s, want the oldest released %s", got.PodCIDR, ranges[9])
+	}
+	got, err = h.enrolNew(t, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.PodCIDR != ranges[5] {
+		t.Fatalf("reused %s, want %s", got.PodCIDR, ranges[5])
+	}
+	if _, err := h.enrolNew(t, m.ID); !errors.Is(err, ErrNoPodRange) {
+		t.Fatalf("enrol after reusing both: %v, want ErrNoPodRange", err)
+	}
+}
+
+// A never used range wins over a released one.
+func TestPodRangeNeverUsedFirst(t *testing.T) {
+	h := newHarness(t)
+	m, _ := h.machine(t)
+	first, err := h.enrolNew(t, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.PodCIDR != "10.40.0.0/24" {
+		t.Fatalf("first range %s", first.PodCIDR)
+	}
+	if _, err := h.db.DB().Exec("UPDATE incarnations SET state = 'retired', released_at = ?", h.now); err != nil {
+		t.Fatal(err)
+	}
+	second, err := h.enrolNew(t, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.PodCIDR != "10.40.1.0/24" {
+		t.Fatalf("second range %s, want the never used 10.40.1.0/24", second.PodCIDR)
+	}
+}
+
+func TestEnrolRejectsDuplicateKey(t *testing.T) {
+	h := newHarness(t)
+	m, token := h.machine(t)
+	key := newKey(t)
+	if _, err := h.store.Enrol(context.Background(), joinproto.EnrolRequest{Token: token, PublicKey: key}); err != nil {
+		t.Fatal(err)
+	}
+	token2, err := h.store.IssueToken(context.Background(), m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.store.Enrol(context.Background(), joinproto.EnrolRequest{Token: token2, PublicKey: key})
+	if !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("duplicate key: %v, want ErrBadRequest", err)
+	}
+	if len(h.keys.calls) != 1 {
+		t.Fatalf("duplicate key minted a tailnet key")
+	}
+	// The token survives.
+	if _, err := h.store.Enrol(context.Background(), joinproto.EnrolRequest{Token: token2, PublicKey: newKey(t)}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnrolHostname(t *testing.T) {
+	h := newHarness(t)
+	m, _ := h.machine(t)
+	for _, bad := range []string{"gpu box", "gpu_box", "gpu\nbox", "<script>", strings.Repeat("a", 254)} {
+		token, err := h.store.IssueToken(context.Background(), m.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.store.Enrol(context.Background(), joinproto.EnrolRequest{Token: token, PublicKey: newKey(t), Hostname: bad}); !errors.Is(err, ErrBadRequest) {
+			t.Fatalf("hostname %q: %v, want ErrBadRequest", bad, err)
+		}
+	}
+	for _, good := range []string{"", "gpu-box", "GPU-01.lab.example.com", strings.Repeat("a", 253)} {
+		token, err := h.store.IssueToken(context.Background(), m.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.store.Enrol(context.Background(), joinproto.EnrolRequest{Token: token, PublicKey: newKey(t), Hostname: good}); err != nil {
+			t.Fatalf("hostname %q: %v", good, err)
+		}
 	}
 }
 

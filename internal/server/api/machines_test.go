@@ -6,9 +6,11 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -130,13 +132,38 @@ func (e *testEnv) createMachine(t *testing.T, cookie *http.Cookie, class string)
 	return c
 }
 
-func newPub(t *testing.T) []byte {
+func newPriv(t *testing.T) ed25519.PrivateKey {
 	t.Helper()
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return pub
+	return priv
+}
+
+// enrol posts req to /api/enrol from remote, signed with signer when it is not nil.
+func (e *testEnv) enrol(t *testing.T, req joinproto.EnrolRequest, signer ed25519.PrivateKey, remote string) *httptest.ResponseRecorder {
+	t.Helper()
+	body, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/api/enrol", bytes.NewReader(body))
+	r.RemoteAddr = remote
+	if signer != nil {
+		for k, v := range joinproto.Sign(signer, http.MethodPost, "/api/enrol", body, time.Now()) {
+			r.Header[k] = v
+		}
+	}
+	rec := httptest.NewRecorder()
+	e.router.ServeHTTP(rec, r)
+	return rec
+}
+
+// signedReq is an enrol request for token signed by a fresh incarnation key.
+func signedReq(t *testing.T, token string) (joinproto.EnrolRequest, ed25519.PrivateKey) {
+	priv := newPriv(t)
+	return joinproto.EnrolRequest{Token: token, PublicKey: priv.Public().(ed25519.PublicKey), Hostname: "gpu-box"}, priv
 }
 
 func TestEnrolEndpoint(t *testing.T) {
@@ -147,8 +174,8 @@ func TestEnrolEndpoint(t *testing.T) {
 		t.Fatalf("created %+v", c)
 	}
 
-	req := joinproto.EnrolRequest{Token: c.Token, PublicKey: newPub(t), Hostname: "gpu-box"}
-	rec := e.do(t, http.MethodPost, "/api/enrol", req, nil, "192.0.2.1:1234")
+	req, priv := signedReq(t, c.Token)
+	rec := e.enrol(t, req, priv, "192.0.2.1:1234")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("enrol = %d %q", rec.Code, rec.Body.String())
 	}
@@ -162,9 +189,9 @@ func TestEnrolEndpoint(t *testing.T) {
 	}
 
 	// Used, unknown and expired tokens look the same.
-	used := e.do(t, http.MethodPost, "/api/enrol", req, nil, "192.0.2.1:1234")
-	unknown := e.do(t, http.MethodPost, "/api/enrol",
-		joinproto.EnrolRequest{Token: "scav_nope", PublicKey: newPub(t)}, nil, "192.0.2.1:1234")
+	used := e.enrol(t, req, priv, "192.0.2.1:1234")
+	unknownReq, unknownPriv := signedReq(t, "scav_nope")
+	unknown := e.enrol(t, unknownReq, unknownPriv, "192.0.2.1:1234")
 	for _, r := range []*httptest.ResponseRecorder{used, unknown} {
 		if r.Code != http.StatusForbidden || r.Body.String() != used.Body.String() {
 			t.Fatalf("refused enrol = %d %q", r.Code, r.Body.String())
@@ -174,12 +201,6 @@ func TestEnrolEndpoint(t *testing.T) {
 		t.Fatalf("refusal body %q", used.Body.String())
 	}
 
-	c2 := e.createMachine(t, owner, "rtx4090-24g")
-	bad := e.do(t, http.MethodPost, "/api/enrol",
-		joinproto.EnrolRequest{Token: c2.Token, PublicKey: []byte("not a key")}, nil, "192.0.2.1:1234")
-	if bad.Code != http.StatusBadRequest {
-		t.Fatalf("bad key = %d %q", bad.Code, bad.Body.String())
-	}
 	garbage := httptest.NewRequest(http.MethodPost, "/api/enrol", bytes.NewBufferString("{"))
 	garbage.RemoteAddr = "192.0.2.1:1234"
 	grec := httptest.NewRecorder()
@@ -189,26 +210,159 @@ func TestEnrolEndpoint(t *testing.T) {
 	}
 }
 
+// The enrol request must be signed by the key it enrols. Anything else is 400,
+// and the token survives.
+func TestEnrolProofOfPossession(t *testing.T) {
+	e := newTestEnv(t)
+	owner := e.signIn(t, "owner@example.com", false, false)
+	c := e.createMachine(t, owner, "rtx4090-24g")
+	req, priv := signedReq(t, c.Token)
+
+	cases := map[string]*httptest.ResponseRecorder{
+		"unsigned":     e.enrol(t, req, nil, "192.0.2.1:1"),
+		"other key":    e.enrol(t, req, newPriv(t), "192.0.2.1:1"),
+		"not a key":    e.enrol(t, joinproto.EnrolRequest{Token: c.Token, PublicKey: []byte("short")}, priv, "192.0.2.1:1"),
+		"bad hostname": e.enrol(t, joinproto.EnrolRequest{Token: c.Token, PublicKey: req.PublicKey, Hostname: "a b"}, priv, "192.0.2.1:1"),
+	}
+	for name, rec := range cases {
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s = %d %q, want 400", name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// A body signed for another path does not pass either.
+	body, _ := json.Marshal(req)
+	r := httptest.NewRequest(http.MethodPost, "/api/enrol", bytes.NewReader(body))
+	for k, v := range joinproto.Sign(priv, http.MethodPost, "/api/other", body, time.Now()) {
+		r.Header[k] = v
+	}
+	rec := httptest.NewRecorder()
+	e.router.ServeHTTP(rec, r)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("signed for another path = %d", rec.Code)
+	}
+
+	if rec := e.enrol(t, req, priv, "192.0.2.1:1"); rec.Code != http.StatusOK {
+		t.Fatalf("signed enrol after refusals = %d %q", rec.Code, rec.Body.String())
+	}
+
+	// The same key cannot enrol twice.
+	c2 := e.createMachine(t, owner, "rtx4090-24g")
+	req.Token = c2.Token
+	if rec := e.enrol(t, req, priv, "192.0.2.1:1"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("duplicate key = %d %q, want 400", rec.Code, rec.Body.String())
+	}
+}
+
+func TestEnrolAudit(t *testing.T) {
+	e := newTestEnv(t)
+	owner := e.signIn(t, "owner@example.com", false, false)
+	c := e.createMachine(t, owner, "rtx4090-24g")
+	req, priv := signedReq(t, c.Token)
+	if rec := e.enrol(t, req, priv, "192.0.2.44:1"); rec.Code != http.StatusOK {
+		t.Fatalf("enrol = %d %q", rec.Code, rec.Body.String())
+	}
+
+	var entry struct {
+		ResourceType string  `db:"resource_type"`
+		ResourceID   string  `db:"resource_id"`
+		Changes      *string `db:"changes"`
+		IP           *string `db:"ip_address"`
+		Actor        *string `db:"actor_user_id"`
+	}
+	if err := e.db.DB().Get(&entry,
+		"SELECT resource_type, resource_id, changes, ip_address, actor_user_id FROM audit_log WHERE action = 'incarnation.enrol'"); err != nil {
+		t.Fatal(err)
+	}
+	node := "scav-" + c.Machine.ID + "-1"
+	if entry.ResourceType != "incarnation" || entry.ResourceID != node {
+		t.Fatalf("audit entry %+v", entry)
+	}
+	if entry.IP == nil || *entry.IP != "192.0.2.44" {
+		t.Fatalf("audit ip %v", entry.IP)
+	}
+	if entry.Changes == nil || !strings.Contains(*entry.Changes, c.Machine.ID) || !strings.Contains(*entry.Changes, node) {
+		t.Fatalf("audit changes %v", entry.Changes)
+	}
+
+	// No row in the audit log holds the token.
+	var n int
+	if err := e.db.DB().Get(&n, "SELECT COUNT(*) FROM audit_log WHERE COALESCE(changes, '') LIKE ?",
+		"%"+strings.TrimPrefix(c.Token, "scav_")+"%"); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("%d audit rows hold the token", n)
+	}
+
+	// A refused enrolment writes no enrol entry.
+	e.enrol(t, req, priv, "192.0.2.44:1")
+	if err := e.db.DB().Get(&n, "SELECT COUNT(*) FROM audit_log WHERE action = 'incarnation.enrol'"); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("%d enrol audit entries, want 1", n)
+	}
+}
+
+func TestEnrolNotReadyBody(t *testing.T) {
+	e := newTestEnv(t)
+	e.app.enrol = enrol.New(e.db.DB(), enrol.Config{})
+	req, priv := signedReq(t, "scav_whatever")
+	rec := e.enrol(t, req, priv, "192.0.2.1:1")
+	if rec.Code != http.StatusServiceUnavailable || rec.Body.String() != "enrolment not ready\n" {
+		t.Fatalf("not ready = %d %q", rec.Code, rec.Body.String())
+	}
+}
+
 func TestEnrolRateLimit(t *testing.T) {
 	e := newTestEnv(t)
-	req := joinproto.EnrolRequest{Token: "scav_nope", PublicKey: newPub(t)}
+	req, priv := signedReq(t, "scav_nope")
 	for i := range 10 {
-		if rec := e.do(t, http.MethodPost, "/api/enrol", req, nil, "192.0.2.7:1"); rec.Code != http.StatusForbidden {
+		if rec := e.enrol(t, req, priv, "192.0.2.7:1"); rec.Code != http.StatusForbidden {
 			t.Fatalf("request %d = %d", i, rec.Code)
 		}
 	}
-	if rec := e.do(t, http.MethodPost, "/api/enrol", req, nil, "192.0.2.7:1"); rec.Code != http.StatusTooManyRequests {
+	if rec := e.enrol(t, req, priv, "192.0.2.7:1"); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("11th request = %d, want 429", rec.Code)
 	}
 	// Another address has its own budget.
-	if rec := e.do(t, http.MethodPost, "/api/enrol", req, nil, "192.0.2.8:1"); rec.Code != http.StatusForbidden {
+	if rec := e.enrol(t, req, priv, "192.0.2.8:1"); rec.Code != http.StatusForbidden {
 		t.Fatalf("other address = %d, want 403", rec.Code)
+	}
+
+	// An IPv6 /64 shares one budget, however many addresses it rotates through.
+	for i := range 10 {
+		remote := fmt.Sprintf("[2001:db8:1:2::%x]:1", i+1)
+		if rec := e.enrol(t, req, priv, remote); rec.Code != http.StatusForbidden {
+			t.Fatalf("v6 request %d = %d", i, rec.Code)
+		}
+	}
+	if rec := e.enrol(t, req, priv, "[2001:db8:1:2:ffff::1]:1"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("11th request from the /64 = %d, want 429", rec.Code)
+	}
+	if rec := e.enrol(t, req, priv, "[2001:db8:1:3::1]:1"); rec.Code != http.StatusForbidden {
+		t.Fatalf("other /64 = %d, want 403", rec.Code)
+	}
+}
+
+func TestRateKey(t *testing.T) {
+	for in, want := range map[string]string{
+		"192.0.2.1":            "192.0.2.1",
+		"::ffff:192.0.2.1":     "192.0.2.1",
+		"2001:db8:1:2:3:4:5:6": "2001:db8:1:2::/64",
+		"2001:db8:1:2:ffff::1": "2001:db8:1:2::/64",
+		"not an address":       "not an address",
+	} {
+		if got := rateKey(in); got != want {
+			t.Errorf("rateKey(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
 func TestRateLimiterWindow(t *testing.T) {
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
-	l := newRateLimiter(10, time.Minute)
+	l := newRateLimiter(10, time.Minute, 100)
 	l.now = func() time.Time { return now }
 	for range 10 {
 		if !l.allow("a") {
@@ -221,6 +375,31 @@ func TestRateLimiterWindow(t *testing.T) {
 	now = now.Add(61 * time.Second)
 	if !l.allow("a") {
 		t.Fatal("still refused after the window")
+	}
+}
+
+// When the limiter tracks maxKeys addresses, new ones are refused until the sweep.
+func TestRateLimiterCap(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	l := newRateLimiter(10, time.Minute, 3)
+	l.now = func() time.Time { return now }
+	for _, k := range []string{"a", "b", "c"} {
+		if !l.allow(k) {
+			t.Fatalf("%s refused below the cap", k)
+		}
+	}
+	if l.allow("d") {
+		t.Fatal("new key allowed past the cap")
+	}
+	if !l.allow("a") {
+		t.Fatal("known key refused at the cap")
+	}
+	if len(l.hits) != 3 {
+		t.Fatalf("limiter tracks %d keys, want 3", len(l.hits))
+	}
+	now = now.Add(61 * time.Second)
+	if !l.allow("d") {
+		t.Fatal("new key still refused after the sweep")
 	}
 }
 

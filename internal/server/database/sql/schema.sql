@@ -110,23 +110,27 @@ CREATE TABLE IF NOT EXISTS join_tokens (
 
 CREATE INDEX IF NOT EXISTS idx_join_tokens_machine ON join_tokens(machine_id);
 
--- One row per install of a machine. state is pending, active or retired. Rows are
--- never deleted while they hold their pod range, so a range is never reused.
+-- One row per install of a machine. state is pending, active or retired. An
+-- incarnation holds its pod range until released_at is set, which happens once
+-- every retirement step is done; only then may another incarnation take the range.
 CREATE TABLE IF NOT EXISTS incarnations (
     id TEXT PRIMARY KEY,
     machine_id TEXT NOT NULL,
     seq INTEGER NOT NULL,
     node_name TEXT NOT NULL UNIQUE,
-    public_key BLOB NOT NULL,
-    pod_cidr TEXT NOT NULL UNIQUE,
+    public_key BLOB NOT NULL UNIQUE,
+    pod_cidr TEXT NOT NULL,
     hostname TEXT NOT NULL DEFAULT '',
     bootstrap_token_id TEXT NOT NULL DEFAULT '',
     state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'active', 'retired')),
     created_at DATETIME NOT NULL,
     approved_at DATETIME,
     tombstoned_at DATETIME,
+    released_at DATETIME,
     UNIQUE (machine_id, seq),
     FOREIGN KEY (machine_id) REFERENCES machines(id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_incarnations_state ON incarnations(state);
+-- No two unreleased incarnations hold the same pod range.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_incarnations_pod_cidr_held ON incarnations(pod_cidr) WHERE released_at IS NULL;
