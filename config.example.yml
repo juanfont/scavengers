@@ -35,6 +35,34 @@ oidc:
     - profile
     - email
 
+# Scav's own tailnet: Headscale embedded in the server. It listens on its own
+# port, never the portal's. Agents reach it at server_url, whose port is
+# listen_addr's. TLS is required.
+tailnet:
+  server_url: "https://scav.example.com:8443"
+  listen_addr: "0.0.0.0:8443"
+  data_dir: "/var/lib/scav-server/tailnet"
+  tls_cert: "/etc/scav-server/tls/cert.pem"
+  tls_key: "/etc/scav-server/tls/key.pem"
+  # UDP port of the embedded STUN server.
+  stun_addr: "0.0.0.0:3478"
+  # UDP port of the server's own tailnet node.
+  node_port: 41642
+
+# The k3s server on this host. Run it with these flags:
+#   --flannel-backend=none
+#   --advertise-address=198.18.0.1
+#   --tls-san=198.18.0.1
+#   --kube-controller-manager-arg=allocate-node-cidrs=false
+#   --cluster-cidr=10.40.0.0/13
+# The server, not k3s, hands each node its pod range from 10.40.0.0/13.
+k3s:
+  # Runs k3s token create and k3s token delete.
+  binary: "k3s"
+  kubeconfig: "/etc/rancher/k3s/k3s.yaml"
+  # Where the server's tailnet node forwards port 6443.
+  api_upstream: "127.0.0.1:6443"
+
 # Background tasks (Asynq task queue, requires Redis)
 tasks:
   enabled: false

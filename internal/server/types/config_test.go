@@ -1,0 +1,105 @@
+package types
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/spf13/viper"
+)
+
+const baseConfig = `
+listen_addr: "127.0.0.1:8080"
+advertise_url: "http://localhost:8080"
+database:
+  path: "scav.db"
+session:
+  authentication_key: "0123456789abcdef0123456789abcdef"
+  encryption_key: "fedcba9876543210fedcba9876543210"
+oidc:
+  issuer: "https://issuer.example.com"
+  client_id: "id"
+tailnet:
+  server_url: "https://scav.example.com:8443"
+  listen_addr: "0.0.0.0:8443"
+  data_dir: "/var/lib/scav-server/tailnet"
+  stun_addr: "0.0.0.0:3478"
+`
+
+func loadConfig(t *testing.T, yml string) (*Config, error) {
+	t.Helper()
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	path := filepath.Join(t.TempDir(), "config.yml")
+	if err := os.WriteFile(path, []byte(yml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReadViperConfig(path, true); err != nil {
+		t.Fatal(err)
+	}
+	return GetConfig()
+}
+
+func TestTailnetAndK3sConfig(t *testing.T) {
+	cfg, err := loadConfig(t, baseConfig+`
+  tls_cert: "/etc/scav/cert.pem"
+  tls_key: "/etc/scav/key.pem"
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := TailnetConfig{
+		ServerURL:  "https://scav.example.com:8443",
+		ListenAddr: "0.0.0.0:8443",
+		DataDir:    "/var/lib/scav-server/tailnet",
+		TLSCert:    "/etc/scav/cert.pem",
+		TLSKey:     "/etc/scav/key.pem",
+		STUNAddr:   "0.0.0.0:3478",
+	}
+	if cfg.Tailnet != want {
+		t.Errorf("tailnet = %+v, want %+v", cfg.Tailnet, want)
+	}
+	k := K3sConfig{Binary: "k3s", Kubeconfig: "/etc/rancher/k3s/k3s.yaml", APIUpstream: "127.0.0.1:6443"}
+	if cfg.K3s != k {
+		t.Errorf("k3s defaults = %+v, want %+v", cfg.K3s, k)
+	}
+}
+
+func TestTailnetConfigErrors(t *testing.T) {
+	t.Setenv("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR", "")
+	for name, tc := range map[string]struct{ yml, want string }{
+		"no TLS": {baseConfig, "tailnet.tls_cert and tailnet.tls_key are required"},
+		"cert only": {baseConfig + `
+  tls_cert: "/etc/scav/cert.pem"
+`, "tailnet.tls_cert and tailnet.tls_key are required"},
+		"no server url": {strings.Replace(baseConfig, `server_url: "https://scav.example.com:8443"`, "", 1) + `
+  tls_cert: c
+  tls_key: k
+`, "tailnet.server_url is required"},
+		"shared port": {strings.Replace(baseConfig, `listen_addr: "0.0.0.0:8443"`, `listen_addr: "127.0.0.1:8080"`, 1) + `
+  tls_cert: c
+  tls_key: k
+`, "tailnet.listen_addr must differ from listen_addr"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := loadConfig(t, tc.yml)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// Tests run Headscale without TLS through its debug knob. Then a missing
+// certificate is allowed.
+func TestTailnetInsecureForTests(t *testing.T) {
+	t.Setenv("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR", "127.0.0.1:0")
+	cfg, err := loadConfig(t, baseConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Tailnet.TLSCert != "" {
+		t.Fatalf("tls_cert = %q", cfg.Tailnet.TLSCert)
+	}
+}

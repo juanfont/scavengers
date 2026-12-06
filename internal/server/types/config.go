@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"time"
 
@@ -44,6 +45,32 @@ type RedisConfig struct {
 	DB       int    `mapstructure:"db"`
 }
 
+// TailnetConfig is the embedded Headscale. It listens on its own port, apart
+// from the portal's.
+type TailnetConfig struct {
+	ServerURL  string `mapstructure:"server_url"`
+	ListenAddr string `mapstructure:"listen_addr"`
+	DataDir    string `mapstructure:"data_dir"`
+	TLSCert    string `mapstructure:"tls_cert"`
+	TLSKey     string `mapstructure:"tls_key"`
+	STUNAddr   string `mapstructure:"stun_addr"`
+	// NodePort is the UDP port of the server's own tailnet node, 41642 when 0.
+	NodePort uint16 `mapstructure:"node_port"`
+}
+
+// K3sConfig is how the server reaches the k3s server on this host.
+type K3sConfig struct {
+	// Binary runs `k3s token create` and `k3s token delete`.
+	Binary     string `mapstructure:"binary"`
+	Kubeconfig string `mapstructure:"kubeconfig"`
+	// APIUpstream is where the server's tailnet node forwards port 6443.
+	APIUpstream string `mapstructure:"api_upstream"`
+}
+
+// insecureTLSKnob is Headscale's debug knob that tests use to run without a
+// certificate.
+const insecureTLSKnob = "HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR"
+
 type Config struct {
 	ListenAddr       string        `mapstructure:"listen_addr"`
 	AdvertiseURL     string        `mapstructure:"advertise_url"`
@@ -57,6 +84,8 @@ type Config struct {
 	Redis    RedisConfig    `mapstructure:"redis"`
 	OIDC     OIDCConfig     `mapstructure:"oidc"`
 	Logging  LogConfig      `mapstructure:"logging"`
+	Tailnet  TailnetConfig  `mapstructure:"tailnet"`
+	K3s      K3sConfig      `mapstructure:"k3s"`
 }
 
 func ReadViperConfig(path string, isFile bool) error {
@@ -84,6 +113,9 @@ func ReadViperConfig(path string, isFile bool) error {
 	viper.SetDefault("redis.addr", "localhost:6379")
 	viper.SetDefault("logging.level", "info")
 	viper.SetDefault("logging.format", TextLogFormat)
+	viper.SetDefault("k3s.binary", "k3s")
+	viper.SetDefault("k3s.kubeconfig", "/etc/rancher/k3s/k3s.yaml")
+	viper.SetDefault("k3s.api_upstream", "127.0.0.1:6443")
 
 	if err := viper.ReadInConfig(); err != nil {
 		return err
@@ -128,6 +160,20 @@ func GetConfig() (*Config, error) {
 			ClientSecret: viper.GetString("oidc.client_secret"),
 			Issuer:       viper.GetString("oidc.issuer"),
 			Scopes:       viper.GetStringSlice("oidc.scopes"),
+		},
+		Tailnet: TailnetConfig{
+			ServerURL:  viper.GetString("tailnet.server_url"),
+			ListenAddr: viper.GetString("tailnet.listen_addr"),
+			DataDir:    viper.GetString("tailnet.data_dir"),
+			TLSCert:    viper.GetString("tailnet.tls_cert"),
+			TLSKey:     viper.GetString("tailnet.tls_key"),
+			STUNAddr:   viper.GetString("tailnet.stun_addr"),
+			NodePort:   viper.GetUint16("tailnet.node_port"),
+		},
+		K3s: K3sConfig{
+			Binary:      viper.GetString("k3s.binary"),
+			Kubeconfig:  viper.GetString("k3s.kubeconfig"),
+			APIUpstream: viper.GetString("k3s.api_upstream"),
 		},
 	}, nil
 }
@@ -181,8 +227,41 @@ func validateConfig() error {
 		}
 	}
 
+	errorText += validateTailnet()
+
 	if errorText != "" {
 		return errors.New(strings.TrimSuffix(errorText, "\n"))
 	}
 	return nil
+}
+
+func validateTailnet() string {
+	var errorText string
+	for _, key := range []string{"server_url", "listen_addr", "data_dir", "stun_addr"} {
+		if viper.GetString("tailnet."+key) == "" {
+			errorText += "tailnet." + key + " is required\n"
+		}
+	}
+	cert, key := viper.GetString("tailnet.tls_cert"), viper.GetString("tailnet.tls_key")
+	switch {
+	case cert != "" && key != "":
+	case os.Getenv(insecureTLSKnob) != "" && cert == "" && key == "":
+		log.Warn().Msg("tailnet has no TLS certificate. " + insecureTLSKnob + " is set, so Headscale serves plain HTTP. Never do this in production")
+	default:
+		errorText += "tailnet.tls_cert and tailnet.tls_key are required\n"
+	}
+	if samePort(viper.GetString("listen_addr"), viper.GetString("tailnet.listen_addr")) {
+		errorText += "tailnet.listen_addr must differ from listen_addr\n"
+	}
+	if viper.GetString("k3s.api_upstream") == "" {
+		errorText += "k3s.api_upstream is required\n"
+	}
+	return errorText
+}
+
+// samePort reports whether two listen addresses use the same port.
+func samePort(a, b string) bool {
+	_, pa, errA := net.SplitHostPort(a)
+	_, pb, errB := net.SplitHostPort(b)
+	return errA == nil && errB == nil && pa == pb && pa != "0"
 }
