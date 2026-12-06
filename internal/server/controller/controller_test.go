@@ -522,3 +522,72 @@ func TestRunReconcilesOnReport(t *testing.T) {
 	h.reports.changed <- struct{}{}
 	wait("on a report")
 }
+
+func isPendingTaint(t corev1.Taint) bool { return t.Key == joinproto.PendingTaint }
+
+func TestHoldUnknownAppliesNothing(t *testing.T) {
+	h := newHarness(t)
+	h.now = t0.Add(time.Minute)
+	h.addMachine("n1", "team-a")
+	h.report("n1", "owner-held")
+	holdErr := errors.New("database locked")
+	h.c.HoldFunc = func(context.Context) (bool, error) { return true, holdErr }
+	h.at(time.Minute)
+	if n := h.applies(); n != 0 {
+		t.Fatalf("applied %d ClusterQueues without knowing the hold", n)
+	}
+	if !h.held("n1") {
+		t.Fatal("taints wait on the hold read")
+	}
+	holdErr = nil
+	h.report("n1", "owner-held")
+	h.at(time.Minute + 2*time.Second)
+	if n := h.applies(); n != len(teams) {
+		t.Fatalf("applied %d ClusterQueues once the hold is known, want %d", n, len(teams))
+	}
+	o, err := h.dyn.Tracker().Get(clusterQueueGVR, "", "team-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, _, _ := unstructured.NestedString(o.(*unstructured.Unstructured).Object, "spec", "stopPolicy"); s != "Hold" {
+		t.Fatalf("stopPolicy %s, want Hold", s)
+	}
+}
+
+func TestMissingMachineSkipsNode(t *testing.T) {
+	h := newHarness(t)
+	h.now = t0.Add(time.Minute)
+	h.addMachine("n1", "team-a")
+	h.addMachine("gone", "team-a")
+	delete(h.store.machines, "m-gone")
+	h.at(time.Minute)
+	if q := h.gpuQuota("team-a", classes[0]); q != "1" {
+		t.Fatalf("team-a quota %s, want 1", q)
+	}
+	if h.held("gone") {
+		t.Fatal("tainted a node whose machine is missing")
+	}
+	for _, w := range h.nodeWrites() {
+		if w == "update gone" || w == "patch gone" {
+			t.Fatalf("wrote a node whose machine is missing: %s", w)
+		}
+	}
+}
+
+func TestMissingLeaseLendsNothing(t *testing.T) {
+	h := newHarness(t)
+	h.now = t0.Add(time.Minute)
+	h.addMachine("n1", "team-a")
+	if err := h.leases.Delete(&coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Name: "n1", Namespace: leaseNamespace},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.at(time.Minute)
+	if q := h.gpuQuota("team-a", classes[0]); q != "0" {
+		t.Fatalf("quota %s from a node with no lease", q)
+	}
+	if !h.held("n1") {
+		t.Fatal("node with no lease not tainted")
+	}
+}

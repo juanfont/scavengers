@@ -24,7 +24,6 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/retry"
 
-	"github.com/juanfont/scavengers/internal/joinproto"
 	"github.com/juanfont/scavengers/internal/server/agentapi"
 	"github.com/juanfont/scavengers/internal/server/enrol"
 	"github.com/juanfont/scavengers/internal/server/types"
@@ -96,7 +95,12 @@ type Controller struct {
 	nodes  listerscorev1.NodeLister
 	leases listerscoordinationv1.LeaseLister
 
-	hold      bool
+	hold bool
+	// holdKnown is set once a hold read succeeded. Until then nothing is
+	// applied, so a hold set before a restart is never lifted.
+	holdKnown bool
+	// missing holds the nodes already logged as missing their machine.
+	missing   map[string]bool
 	lastHash  [sha256.Size]byte
 	lastApply time.Time
 }
@@ -235,6 +239,20 @@ func (c *Controller) views(ctx context.Context) ([]MachineView, error) {
 			return nil, fmt.Errorf("looking up the incarnation of %s: %w", node.Name, err)
 		}
 		m, err := c.Store.Machine(ctx, inc.MachineID)
+		if errors.Is(err, enrol.ErrNotFound) {
+			// The incarnation names a machine the store does not have. Leave
+			// the node alone and out of quota.
+			if !c.missing[node.Name] {
+				if c.missing == nil {
+					c.missing = map[string]bool{}
+				}
+				c.missing[node.Name] = true
+				logger := c.logger()
+				logger.Error().Str("node", node.Name).Str("machine", inc.MachineID).
+					Msg("Node's machine is missing. Leaving the node alone")
+			}
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("looking up machine %s: %w", inc.MachineID, err)
 		}
@@ -281,16 +299,23 @@ func ready(node *corev1.Node) bool {
 }
 
 // applyKueue applies the Kueue objects when they differ from the last applied
-// ones, and every reapplyEvery anyway.
+// ones, and every reapplyEvery anyway. It applies nothing until the global hold
+// has been read once.
 func (c *Controller) applyKueue(ctx context.Context, quota Quota, now time.Time) error {
-	if c.HoldFunc != nil {
+	if c.HoldFunc == nil {
+		c.hold, c.holdKnown = false, true
+	} else {
 		hold, err := c.HoldFunc(ctx)
 		if err != nil {
 			logger := c.logger()
 			logger.Error().Err(err).Bool("hold", c.hold).Msg("Reading the global hold. Keeping the last value")
 		} else {
-			c.hold = hold
+			c.hold, c.holdKnown = hold, true
 		}
+	}
+	if !c.holdKnown {
+		// The read error is logged above.
+		return nil
 	}
 	d := KueueObjects(c.Teams, c.Classes, quota, c.hold)
 	data, err := json.Marshal(d)
@@ -309,8 +334,6 @@ func (c *Controller) applyKueue(ctx context.Context, quota Quota, now time.Time)
 }
 
 func isHeld(t corev1.Taint) bool { return t.Key == TaintHeld }
-
-func isPendingTaint(t corev1.Taint) bool { return t.Key == joinproto.PendingTaint }
 
 // setHeld adds or removes the held taint and leaves every other taint as it
 // is. The kubelet owns the taints it registered with, so this updates the

@@ -57,6 +57,7 @@ func TestLending(t *testing.T) {
 		{"owner-held", func(v *MachineView) { v.Phase = "owner-held" }, false, "owner-held"},
 		{"quarantined", func(v *MachineView) { v.Phase = "quarantined" }, false, "quarantined"},
 		{"cooldown", func(v *MachineView) { v.Phase = "cooldown" }, false, "cooldown"},
+		{"empty phase", func(v *MachineView) { v.Phase = "" }, false, "unknown phase"},
 		{"no node", func(v *MachineView) { v.NodeFound = false; v.NodeReady = false }, false, "no node"},
 		{"node not ready", func(v *MachineView) { v.NodeReady = false }, false, "node not ready"},
 		{"no lease", func(v *MachineView) { v.LeaseRenewed = time.Time{} }, false, "no lease"},
@@ -110,5 +111,20 @@ func TestQuotaFrom(t *testing.T) {
 	check("team-b", "rtx4090-24g", 0, "0", "0")
 	if _, ok := q["team-b"]; ok {
 		t.Fatalf("team-b has an entry: %v", q["team-b"])
+	}
+}
+
+func TestQuotaGPUsCappedByNode(t *testing.T) {
+	capped := lendingView()
+	capped.GPUs = 4
+	capped.Allocatable = corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("2")}
+	if q := QuotaFrom([]MachineView{capped}, t0); q["team-a"]["rtx4090-24g"].GPUs != 2 {
+		t.Fatalf("GPUs %d with 2 allocatable, want 2", q["team-a"]["rtx4090-24g"].GPUs)
+	}
+	plain := lendingView()
+	plain.GPUs = 4
+	plain.Allocatable = corev1.ResourceList{}
+	if q := QuotaFrom([]MachineView{plain}, t0); q["team-a"]["rtx4090-24g"].GPUs != 4 {
+		t.Fatalf("GPUs %d with no allocatable entry, want 4", q["team-a"]["rtx4090-24g"].GPUs)
 	}
 }

@@ -14,6 +14,7 @@ const (
 	LeaseFresh = 40 * time.Second
 
 	phaseLending = "lending"
+	resourceGPU  = corev1.ResourceName("nvidia.com/gpu")
 )
 
 // MachineView is what the controller knows of one bound Node at one moment.
@@ -62,6 +63,8 @@ func Lending(m MachineView, now time.Time) (bool, string) {
 		return false, "class not configured"
 	case m.ReportAt.IsZero() || now.Sub(m.ReportAt) > ReportFresh:
 		return false, "no fresh report"
+	case m.Phase == "":
+		return false, "unknown phase"
 	case m.Phase != phaseLending:
 		return false, m.Phase
 	case !m.NodeFound:
@@ -77,7 +80,8 @@ func Lending(m MachineView, now time.Time) (bool, string) {
 }
 
 // QuotaFrom sums the GPUs and the Nodes' allocatable CPU and memory of the
-// machines that lend at now, by team and class.
+// machines that lend at now, by team and class. A machine counts no more GPUs
+// than its Node has allocatable, when the Node lists them.
 func QuotaFrom(views []MachineView, now time.Time) Quota {
 	q := Quota{}
 	for _, v := range views {
@@ -88,7 +92,11 @@ func QuotaFrom(views []MachineView, now time.Time) Quota {
 			q[v.Team] = map[string]Amount{}
 		}
 		a := q[v.Team][v.Class]
-		a.GPUs += int64(v.GPUs)
+		gpus := int64(v.GPUs)
+		if alloc, ok := v.Allocatable[resourceGPU]; ok {
+			gpus = min(gpus, alloc.Value())
+		}
+		a.GPUs += gpus
 		if cpu, ok := v.Allocatable[corev1.ResourceCPU]; ok {
 			a.CPU.Add(cpu)
 		}
