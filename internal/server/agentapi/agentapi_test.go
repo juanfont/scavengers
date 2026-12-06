@@ -493,3 +493,25 @@ func TestReportFromBeforeRestartDropped(t *testing.T) {
 	default:
 	}
 }
+
+// A restarted agent whose first post never arrived starts at seq 2 or more,
+// below the stored Seq. Signed after the stored report, it is a restart.
+func TestReportRestartWithoutSeq1Stored(t *testing.T) {
+	n := newNode(t, "scav-a-1", enrol.StateActive)
+	e := newEnv(n)
+	now := time.Now()
+	sign := func(b []byte, at time.Time) http.Header {
+		return joinproto.Sign(n.priv, http.MethodPost, joinproto.ReportPath, b, at)
+	}
+	old := body(t, report(n.inc.NodeName, 50))
+	if rec := e.post(old, sign(old, now.Add(-20*time.Second))); rec.Code != http.StatusOK {
+		t.Fatalf("code %d", rec.Code)
+	}
+	restart := body(t, report(n.inc.NodeName, 2))
+	if rec := e.post(restart, sign(restart, now)); rec.Code != http.StatusOK {
+		t.Fatalf("restart code %d", rec.Code)
+	}
+	if s, _ := e.status.Get(n.inc.ID); s.Report.Seq != 2 {
+		t.Fatalf("stored seq %d after a restart that lost seq 1, want 2", s.Report.Seq)
+	}
+}
