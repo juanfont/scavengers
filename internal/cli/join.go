@@ -27,11 +27,12 @@ func joinCmd(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(io.Discard)
 	server := fs.String("server", "", "the portal's https address")
 	k3s := fs.String("k3s", join.DefaultK3s, "k3s binary")
+	ca := fs.String("ca", "", "PEM file of CAs to trust for the server, on top of the system's")
 	hook := fs.String("hook", join.DefaultHookPath, "where scav is installed, run by the base spec as the OCI hook")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *server == "" {
 		return badUsage(stderr)
 	}
-	o := join.Options{ServerURL: *server, K3s: *k3s, HookPath: *hook, Stderr: stderr}
+	o := join.Options{ServerURL: *server, K3s: *k3s, HookPath: *hook, CAFile: *ca, Stderr: stderr}
 	joinOptions(&o)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

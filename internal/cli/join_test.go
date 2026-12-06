@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -132,5 +133,26 @@ func TestJoinUsage(t *testing.T) {
 		if code, _, _ := run(args...); code != 2 {
 			t.Errorf("%v: exit %d, want 2", args, code)
 		}
+	}
+}
+
+func TestJoinCAFlag(t *testing.T) {
+	_, srv, _ := joinMachine(t)
+	var got string
+	inner := joinOptions
+	joinOptions = func(o *join.Options) {
+		got = o.CAFile
+		inner(o)
+	}
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	withStdin(t, "scav_TOKEN\n")
+	if code, _, errOut := run("join", "--server", srv.URL, "--ca", ca); code != 0 {
+		t.Fatalf("join: %s", errOut)
+	}
+	if got != ca {
+		t.Fatalf("CA file %q, want %s", got, ca)
 	}
 }

@@ -139,6 +139,13 @@ func sendLeave(ctx context.Context, o Options, st State) error {
 	if err != nil {
 		return err
 	}
+	ca := o.CAFile
+	if ca == "" {
+		ca = st.CAFile
+	}
+	if o.Client, err = o.client(ca); err != nil {
+		return err
+	}
 	body, err := json.Marshal(joinproto.LeaveRequest{NodeName: st.NodeName, IncarnationID: st.IncarnationID})
 	if err != nil {
 		return err

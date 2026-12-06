@@ -30,6 +30,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -106,8 +108,12 @@ type Options struct {
 	// OwnerSocket is the agent's owner socket, a machine path. leave refuses
 	// while it answers. Default DefaultOwnerSocket.
 	OwnerSocket string
+	// CAFile is a PEM bundle of CAs to trust for the server, on top of the
+	// system's. Join records it in join.json, and leave uses that when CAFile
+	// is empty.
+	CAFile string
 	// Client talks to the server. Default a client with a 30 s timeout that
-	// follows no redirects.
+	// follows no redirects and trusts CAFile.
 	Client *http.Client
 	// Stderr gets warnings. Default discards them.
 	Stderr io.Writer
@@ -128,13 +134,6 @@ func (o Options) withDefaults() Options {
 	if o.OwnerSocket == "" {
 		o.OwnerSocket = DefaultOwnerSocket
 	}
-	if o.Client == nil {
-		o.Client = &http.Client{
-			Timeout: 30 * time.Second,
-			// The signature covers the path, so a redirect cannot be followed.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		}
-	}
 	if o.Stderr == nil {
 		o.Stderr = io.Discard
 	}
@@ -142,6 +141,43 @@ func (o Options) withDefaults() Options {
 		o.Iptables = dnat.Exec{}
 	}
 	return o
+}
+
+// client is o.Client, or the default client trusting caFile.
+func (o Options) client(caFile string) (*http.Client, error) {
+	if o.Client != nil {
+		return o.Client, nil
+	}
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	if caFile != "" {
+		pool, err := loadCA(caFile)
+		if err != nil {
+			return nil, err
+		}
+		t.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	}
+	return &http.Client{
+		Transport: t,
+		Timeout:   30 * time.Second,
+		// The signature covers the path, so a redirect cannot be followed.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}, nil
+}
+
+// loadCA is the system's roots plus every certificate in the PEM file path.
+func loadCA(path string) (*x509.CertPool, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading the CA file: %w", err)
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil {
+		pool = x509.NewCertPool()
+	}
+	if !pool.AppendCertsFromPEM(b) {
+		return nil, fmt.Errorf("the CA file %s holds no PEM certificate", path)
+	}
+	return pool, nil
 }
 
 // path is p on the machine under Root.
@@ -153,6 +189,8 @@ type State struct {
 	joinproto.EnrolResponse
 	// ServerURL is the portal address join enrolled with.
 	ServerURL string `json:"server_url"`
+	// CAFile is the CA bundle join trusted for the server, if any.
+	CAFile string `json:"ca_file,omitempty"`
 	// IncarnationID is the server's id for this install. The enrol answer does
 	// not carry it today, so it stays empty and leave names the node instead.
 	IncarnationID string    `json:"incarnation_id,omitempty"`
@@ -205,6 +243,11 @@ func Join(ctx context.Context, o Options, readToken func() (string, error)) (Sta
 	if _, err := Preflight(ctx, o); err != nil {
 		return State{}, err
 	}
+	client, err := o.client(o.CAFile)
+	if err != nil {
+		return State{}, err
+	}
+	o.Client = client
 	tok, err := readToken()
 	if err != nil {
 		return State{}, fmt.Errorf("reading the join token: %w", err)
@@ -258,6 +301,11 @@ func Preflight(ctx context.Context, o Options) (Manifest, error) {
 	}
 	if !filepath.IsAbs(o.HookPath) || filepath.Clean(o.HookPath) != o.HookPath {
 		return Manifest{}, fmt.Errorf("hook path %q must be absolute", o.HookPath)
+	}
+	if o.CAFile != "" {
+		if _, err := loadCA(o.CAFile); err != nil {
+			return Manifest{}, err
+		}
 	}
 	if err := checkStateDir(o); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return Manifest{}, err
@@ -356,7 +404,7 @@ func (w *writer) join(ctx context.Context, tok string, pub ed25519.PublicKey, pr
 	if err := checkResponse(resp); err != nil {
 		return State{}, fmt.Errorf("the server's answer is not valid: %w", err)
 	}
-	st := State{EnrolResponse: resp, ServerURL: base, JoinedAt: time.Now().UTC()}
+	st := State{EnrolResponse: resp, ServerURL: base, CAFile: o.CAFile, JoinedAt: time.Now().UTC()}
 	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return State{}, err

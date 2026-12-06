@@ -31,7 +31,7 @@ const usage = `usage:
   scav reclaim --wait         take the machine back and wait until it is yours
   scav exec -- CMD [ARGS...]  take the machine, run CMD, then give it back
   scav release                give the machine back, lending again in 10 minutes
-  scav join --server URL [--k3s PATH] [--hook PATH]
+  scav join --server URL [--ca FILE] [--k3s PATH] [--hook PATH]
                               join a cluster (root), the token is read from stdin
   scav leave                  leave the cluster and remove what join wrote (root)
   scav agent [flags]          run the agent (root)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -1024,3 +1025,85 @@ func TestLeaveFinishesWhenTailnetStateStays(t *testing.T) {
 		}
 	}
 }
+
+// caFile writes the test server's certificate as a PEM bundle.
+func caFile(t *testing.T, srv *enrolServer) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "ca.pem")
+	b := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// --ca makes join and leave trust a private CA, and leave finds it in join.json.
+func TestJoinAndLeaveWithCA(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, _ := options(t, root, srv)
+	o.Client = nil
+
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err == nil || !strings.Contains(err.Error(), "certificate") {
+		t.Fatalf("join without the CA: %v, want a certificate error", err)
+	}
+	if _, err := Leave(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+
+	o.CAFile = caFile(t, srv)
+	st, err := Join(context.Background(), o, token("scav_TOKEN2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.CAFile != o.CAFile {
+		t.Fatalf("state CA file %q, want %q", st.CAFile, o.CAFile)
+	}
+	saved, err := Load(filepath.Join(root, StatePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.CAFile != o.CAFile {
+		t.Fatalf("join.json CA file %q, want %q", saved.CAFile, o.CAFile)
+	}
+
+	o.CAFile = ""
+	var warn bytes.Buffer
+	o.Stderr = &warn
+	if _, err := Leave(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if warn.Len() != 0 {
+		t.Fatalf("leave warned: %s", warn.String())
+	}
+	srv.check(t)
+	if len(srv.leaves) != 1 || srv.leaves[0].NodeName != st.NodeName {
+		t.Fatalf("leaves = %+v, want one for %s", srv.leaves, st.NodeName)
+	}
+}
+
+// A CA file that is missing or holds no certificate is refused before join
+// changes anything.
+func TestJoinBadCA(t *testing.T) {
+	for name, content := range map[string]*string{"missing": nil, "no certificate": ptr("not a pem\n")} {
+		t.Run(name, func(t *testing.T) {
+			root := newRoot(t)
+			srv := newEnrolServer(t)
+			o, _ := options(t, root, srv)
+			o.CAFile = filepath.Join(t.TempDir(), "ca.pem")
+			if content != nil {
+				writeFile(t, o.CAFile, *content)
+			}
+			before := snapshot(t, root)
+			if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err == nil || !strings.Contains(err.Error(), "CA") {
+				t.Fatalf("join: %v, want a CA error", err)
+			}
+			diffSnapshots(t, before, snapshot(t, root))
+			if len(srv.tokens) != 0 {
+				t.Fatalf("token spent: %v", srv.tokens)
+			}
+		})
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
