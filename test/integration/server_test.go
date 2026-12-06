@@ -124,6 +124,7 @@ func (tp *Topology) tenantManifest() string {
 kind: Pod
 metadata: {name: %s, namespace: %s}
 spec:
+  securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}
   nodeSelector: {%s: %q}
   dnsPolicy: Default
   terminationGracePeriodSeconds: 1
@@ -131,6 +132,7 @@ spec:
   - name: main
     image: busybox:1.37
     imagePullPolicy: IfNotPresent
+    securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
     command: ["sh", "-c", "echo hello-from-scav; while true; do sleep 1; done"]
 `, tenantPod, tenantNS, labelMachine, tp.machineID)
 }
@@ -175,9 +177,9 @@ func tcpProbe(ip string, port int) string {
 	return out
 }
 
-// podFetch fetches url from inside the tenant pod.
-func podFetch(url string) error {
-	_, err := SrvKubectl("-n", tenantNS, "exec", tenantPod, "--", "wget", "-q", "-T", "3", "-O-", url)
+// podFetch fetches url from inside pod.
+func podFetch(ns, pod, url string) error {
+	_, err := SrvKubectl("-n", ns, "exec", pod, "--", "wget", "-q", "-T", "3", "-O-", url)
 	return err
 }
 
@@ -245,6 +247,7 @@ func TestJoinApproveRun(t *testing.T) {
 kind: Pod
 metadata: {name: %s, namespace: %s}
 spec:
+  securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}
   affinity:
     nodeAffinity:
       requiredDuringSchedulingIgnoredDuringExecution:
@@ -256,6 +259,7 @@ spec:
   - name: main
     image: busybox:1.37
     imagePullPolicy: IfNotPresent
+    securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
     command: ["sh", "-c", "while true; do sleep 1; done"]
 `, pinnedPod, tenantNS, tp.nodeName)))
 	time.Sleep(10 * time.Second)
@@ -338,20 +342,33 @@ spec:
 	tp.snapshotDonor(t, "after join")
 
 	// The server set the pod range after the node registered. Network policy
-	// must still hold on it: the pod reaches the donor's tailnet with no
-	// policy, as spike/net found, and not under default deny.
-	if err := waitFor(2*time.Minute, time.Second, func() bool {
-		return podFetch("http://"+tp.peerIP+":8000/") == nil
-	}); err != nil {
-		t.Fatalf("positive control: the pod never reached the donor peer %s without a policy", tp.peerIP)
-	}
-	must(t, SrvKubectlApply(`apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata: {name: default-deny, namespace: `+tenantNS+`}
+	// must still hold on it. A pod in a namespace with no policy reaches the
+	// donor's tailnet, as spike/net found, and the tenant pod does not under
+	// the controller's default deny.
+	must(t, SrvKubectlApply(fmt.Sprintf(`apiVersion: v1
+kind: Pod
+metadata: {name: openprobe, namespace: default}
 spec:
-  podSelector: {}
-  policyTypes: [Ingress, Egress]
-`))
+  nodeName: %s
+  terminationGracePeriodSeconds: 1
+  containers:
+  - name: main
+    image: busybox:1.37
+    imagePullPolicy: IfNotPresent
+    command: ["sh", "-c", "while true; do sleep 1; done"]
+`, tp.nodeName)))
+	defer func() { _, _ = SrvKubectl("delete", "pod", "openprobe", "--wait=false") }()
+	if err := waitFor(2*time.Minute, time.Second, func() bool {
+		return podFetch("default", "openprobe", "http://"+tp.peerIP+":8000/") == nil
+	}); err != nil {
+		t.Fatalf("positive control: a pod with no policy never reached the donor peer %s", tp.peerIP)
+	}
+	if err := waitFor(time.Minute, time.Second, func() bool {
+		_, err := SrvKubectl("-n", tenantNS, "get", "networkpolicy", "scav-default-deny")
+		return err == nil
+	}); err != nil {
+		t.Fatal("the controller made no default-deny policy in the tenant namespace")
+	}
 	time.Sleep(5 * time.Second)
 	for i := range 3 {
 		// The host's own path to the peer is up and exec into the pod works,
@@ -361,7 +378,7 @@ spec:
 		if _, err := SrvKubectl("-n", tenantNS, "exec", tenantPod, "--", "true"); err != nil {
 			t.Fatalf("attempt %d: exec into the pod fails, so a refused fetch proves nothing: %v", i+1, err)
 		}
-		if err := podFetch("http://" + tp.peerIP + ":8000/"); err == nil {
+		if err := podFetch(tenantNS, tenantPod, "http://"+tp.peerIP+":8000/"); err == nil {
 			t.Fatalf("attempt %d: the pod reached the donor peer under default deny", i+1)
 		}
 	}
@@ -806,7 +823,7 @@ func TestAPIServerOffTheNetwork(t *testing.T) {
 	if out, _ := Exec(srvName, "wget", "-T", "3", "-q", "-O-", "http://127.0.0.1:6443/"); !strings.Contains(out, "400") {
 		t.Errorf("no answer at 127.0.0.1:6443 on the server: %q", out)
 	}
-	// Not in tenantNS, where TestJoinApproveRun's default-deny policy
+	// Not in tenantNS, where the controller's default-deny policy
 	// blocks egress.
 	must(t, SrvKubectlApply(fmt.Sprintf(`apiVersion: v1
 kind: Pod

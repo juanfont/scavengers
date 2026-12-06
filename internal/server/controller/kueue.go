@@ -61,6 +61,9 @@ type Quota map[string]map[string]Amount
 // Desired is every object the controller owns.
 type Desired struct {
 	Namespaces, LocalQueues, ClusterQueues, Flavors []*unstructured.Unstructured
+	// Cluster is cluster-scoped and applied first. Namespaced is applied
+	// after the namespaces exist. TenancyObjects makes both.
+	Cluster, Namespaced []*unstructured.Unstructured
 }
 
 func quantity(q resource.Quantity) string {
@@ -130,8 +133,9 @@ func KueueObjects(teams []types.Team, classes []string, quota Quota, hold bool) 
 			"apiVersion": "v1",
 			"kind":       "Namespace",
 			"metadata": withLabels(meta(t.Name, ""), map[string]any{
-				"scav.dev/tenant": "true",
-				"scav.dev/team":   t.Name,
+				"scav.dev/tenant":                    "true",
+				"scav.dev/team":                      t.Name,
+				"pod-security.kubernetes.io/enforce": "restricted",
 			}),
 		}})
 
@@ -209,9 +213,15 @@ func StaleClusterQueues(ctx context.Context, dyn dynamic.Interface, teams []type
 	return stale, nil
 }
 
-// ApplyKueue server-side applies d in the order flavors, cluster queues,
-// namespaces, local queues. It never deletes anything.
+// ApplyKueue server-side applies d in the order cluster objects, flavors,
+// cluster queues, namespaces, namespaced objects, local queues. It never
+// deletes anything.
 func ApplyKueue(ctx context.Context, dyn dynamic.Interface, d Desired) error {
+	for _, o := range d.Cluster {
+		if err := applyKind(ctx, dyn, o); err != nil {
+			return err
+		}
+	}
 	for _, s := range []struct {
 		gvr  schema.GroupVersionResource
 		objs []*unstructured.Unstructured
@@ -219,7 +229,6 @@ func ApplyKueue(ctx context.Context, dyn dynamic.Interface, d Desired) error {
 		{flavorGVR, d.Flavors},
 		{clusterQueueGVR, d.ClusterQueues},
 		{namespaceGVR, d.Namespaces},
-		{localQueueGVR, d.LocalQueues},
 	} {
 		for _, o := range s.objs {
 			if err := apply(ctx, dyn, s.gvr, o); err != nil {
@@ -227,5 +236,23 @@ func ApplyKueue(ctx context.Context, dyn dynamic.Interface, d Desired) error {
 			}
 		}
 	}
+	for _, o := range d.Namespaced {
+		if err := applyKind(ctx, dyn, o); err != nil {
+			return err
+		}
+	}
+	for _, o := range d.LocalQueues {
+		if err := apply(ctx, dyn, localQueueGVR, o); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func applyKind(ctx context.Context, dyn dynamic.Interface, o *unstructured.Unstructured) error {
+	gvr, err := gvrOf(o)
+	if err != nil {
+		return err
+	}
+	return apply(ctx, dyn, gvr, o)
 }

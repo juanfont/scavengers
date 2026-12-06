@@ -184,12 +184,14 @@ func (a *App) Run(ctx context.Context) (err error) {
 	retirer := &enrol.Retirer{Store: store}
 	a.status = agentapi.NewStatus()
 	ctrl := &controller.Controller{
-		Kube:    a.deps.Kube,
-		Dynamic: a.deps.Dynamic,
-		Store:   store,
-		Reports: a.status,
-		Teams:   a.config.Teams,
-		Classes: a.config.Classes,
+		Kube:           a.deps.Kube,
+		Dynamic:        a.deps.Dynamic,
+		Store:          store,
+		Reports:        a.status,
+		Teams:          a.config.Teams,
+		Classes:        a.config.Classes,
+		RuntimeHandler: a.config.K3s.RuntimeHandler,
+		EgressCIDRs:    a.config.Tenant.EgressCIDRs,
 		// The global hold lives in the database, so it outlasts a restart.
 		HoldFunc: store.GlobalHold,
 	}

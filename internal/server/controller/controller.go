@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"sync"
 	"time"
@@ -82,6 +83,10 @@ type Controller struct {
 	Reports Reports
 	Teams   []types.Team
 	Classes []string
+	// RuntimeHandler is the handler of the RuntimeClass tenant pods run under.
+	RuntimeHandler string
+	// EgressCIDRs are the ranges tenant pods may reach besides DNS.
+	EgressCIDRs []netip.Prefix
 	// HoldFunc says whether every team queue is held. Nil means never.
 	HoldFunc func(ctx context.Context) (bool, error)
 	// Now is time.Now when nil.
@@ -389,6 +394,7 @@ func (c *Controller) applyKueue(ctx context.Context, quota Quota, now time.Time)
 		return nil
 	}
 	d := KueueObjects(c.Teams, c.Classes, quota, c.hold)
+	d.Cluster, d.Namespaced = TenancyObjects(c.Teams, c.RuntimeHandler, c.EgressCIDRs)
 	data, err := json.Marshal(d)
 	if err != nil {
 		return err

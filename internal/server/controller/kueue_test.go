@@ -146,10 +146,16 @@ func fakeDyn() *dynamicfake.FakeDynamicClient {
 
 func newFake() *dynamicfake.FakeDynamicClient {
 	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
-		flavorGVR:       "ResourceFlavorList",
-		clusterQueueGVR: "ClusterQueueList",
-		localQueueGVR:   "LocalQueueList",
-		namespaceGVR:    "NamespaceList",
+		flavorGVR:             "ResourceFlavorList",
+		clusterQueueGVR:       "ClusterQueueList",
+		localQueueGVR:         "LocalQueueList",
+		namespaceGVR:          "NamespaceList",
+		clusterRoleGVR:        "ClusterRoleList",
+		clusterRoleBindingGVR: "ClusterRoleBindingList",
+		roleBindingGVR:        "RoleBindingList",
+		serviceAccountGVR:     "ServiceAccountList",
+		runtimeClassGVR:       "RuntimeClassList",
+		networkPolicyGVR:      "NetworkPolicyList",
 	})
 }
 

@@ -320,6 +320,7 @@ spec:
   backoffLimit: 0%s
   template:
     spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}
       restartPolicy: Never
       dnsPolicy: Default
       terminationGracePeriodSeconds: 1
@@ -327,6 +328,7 @@ spec:
       - name: main
         image: busybox:1.37
         imagePullPolicy: IfNotPresent
+        securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
         command: ["sh", "-c", "while true; do sleep 1; done"]
         resources:
           limits: {nvidia.com/gpu: 1}
@@ -728,6 +730,7 @@ func TestUnreconciledWorkReconciles(t *testing.T) {
 kind: Pod
 metadata: {name: orphan, namespace: %s}
 spec:
+  securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}
   nodeSelector: {%s: %q}
   dnsPolicy: Default
   terminationGracePeriodSeconds: 1
@@ -735,6 +738,7 @@ spec:
   - name: main
     image: busybox:1.37
     imagePullPolicy: IfNotPresent
+    securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
     command: ["sh", "-c", "while true; do sleep 1; done"]
 `, ctrlTeam, labelMachine, ctrl.machineID)))
 	if err := waitFor(2*time.Minute, time.Second, func() bool {
