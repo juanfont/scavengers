@@ -192,10 +192,10 @@ func (a *App) Run(ctx context.Context) (err error) {
 		Classes: a.config.Classes,
 	}
 	// Until the controller answers reports, a report gets an answer that knows nothing
-	// and a reclaim marks no pod.
+	// but a reclaim marks its pods.
 	agentAPI := agentapi.Handler(store, a.status, func(context.Context, agentapi.Seen) joinproto.ReportAnswer {
 		return joinproto.ReportAnswer{}
-	}, nil)
+	}, controller.OnReclaim(a.deps.Kube))
 
 	router := mux.NewRouter()
 	apiApp, err := a.routes(ctx, router, store)
