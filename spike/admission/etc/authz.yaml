@@ -1,0 +1,35 @@
+apiVersion: apiserver.config.k8s.io/v1
+kind: AuthorizationConfiguration
+authorizers:
+- type: Webhook
+  name: scav
+  webhook:
+    timeout: 3s
+    subjectAccessReviewVersion: v1
+    matchConditionSubjectAccessReviewVersion: v1
+    failurePolicy: NoOpinion
+    authorizedTTL: 30s
+    unauthorizedTTL: 5s
+    connectionInfo:
+      type: KubeConfigFile
+      kubeConfigFile: /etc/scav/authz-kubeconfig.yaml
+    matchConditions:
+    - expression: "'system:nodes' in request.groups"
+- type: Webhook
+  name: scav-proxy
+  webhook:
+    timeout: 3s
+    subjectAccessReviewVersion: v1
+    matchConditionSubjectAccessReviewVersion: v1
+    failurePolicy: Deny
+    authorizedTTL: 30s
+    unauthorizedTTL: 5s
+    connectionInfo:
+      type: KubeConfigFile
+      kubeConfigFile: /etc/scav/authz-kubeconfig.yaml
+    matchConditions:
+    - expression: "request.user == 'system:serviceaccount:kube-system:scav-proxy'"
+- type: Node
+  name: node
+- type: RBAC
+  name: rbac
