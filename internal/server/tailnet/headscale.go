@@ -86,6 +86,7 @@ func Start(ctx context.Context, c Config) (*Tailnet, error) {
 	}
 
 	t := &Tailnet{cfg: c, app: app, cancel: cancel, done: make(chan struct{})}
+	t.node.apiDone = make(chan struct{})
 	go t.serve(runCtx)
 
 	err = t.waitReady(ctx)

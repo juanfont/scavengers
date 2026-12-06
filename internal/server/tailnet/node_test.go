@@ -242,3 +242,27 @@ func TestCloseDuringServeAPI(t *testing.T) {
 	}
 	<-errc
 }
+
+// APIDone closes once the server node stops serving the API, not before.
+func TestAPIDone(t *testing.T) {
+	cfg := testConfig(t, t.TempDir())
+	cfg.ServerNodePort = uint16(freePort(t, "udp"))
+	tn := startTailnet(t, cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	if _, err := tn.ServeAPI(ctx, echoUpstream(t)); err != nil {
+		t.Fatalf("ServeAPI: %v", err)
+	}
+	select {
+	case <-tn.APIDone():
+		t.Fatal("APIDone closed while the node serves")
+	case <-time.After(200 * time.Millisecond):
+	}
+	tn.closeNode()
+	select {
+	case <-tn.APIDone():
+	case <-time.After(10 * time.Second):
+		t.Fatal("APIDone not closed after the node stopped")
+	}
+}

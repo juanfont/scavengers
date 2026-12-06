@@ -41,6 +41,8 @@ type nodeState struct {
 	starting bool
 	closed   bool
 	cancelUp context.CancelFunc
+	// apiDone closes when the API listener stops accepting.
+	apiDone chan struct{}
 }
 
 // ServeAPI joins the tailnet as scav-server, tagged tag:scav-server, and
@@ -116,9 +118,18 @@ func (t *Tailnet) ServeAPI(ctx context.Context, upstream string) (netip.Addr, er
 	}
 
 	t.node.ts, t.node.ln = ts, ln
-	go forward(ln, upstream)
+	go func() {
+		defer close(t.node.apiDone)
+		forward(ln, upstream)
+	}()
 
 	return ip, nil
+}
+
+// APIDone is closed once the server node has stopped serving the API, by
+// Close or on its own. It stays open until a ServeAPI has succeeded.
+func (t *Tailnet) APIDone() <-chan struct{} {
+	return t.node.apiDone
 }
 
 // bringUp starts ts and listens on the API port.
