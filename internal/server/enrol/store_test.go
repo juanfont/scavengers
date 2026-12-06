@@ -820,3 +820,25 @@ func TestSetTeam(t *testing.T) {
 		t.Fatalf("unknown machine: %v", err)
 	}
 }
+
+// The agent API checks a report against the key IncarnationByNode returns.
+func TestIncarnationByNodePublicKey(t *testing.T) {
+	h := newHarness(t)
+	m, _ := h.machine(t)
+	token, err := h.store.IssueToken(context.Background(), m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := newKey(t)
+	resp, err := h.store.Enrol(context.Background(), joinproto.EnrolRequest{Token: token, PublicKey: pub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := h.store.IncarnationByNode(context.Background(), resp.NodeName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pub.Equal(ed25519.PublicKey(got.PublicKey)) {
+		t.Fatalf("public key %x, want %x", got.PublicKey, pub)
+	}
+}

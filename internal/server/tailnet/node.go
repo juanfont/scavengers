@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"net/netip"
 	"path/filepath"
 	"strconv"
@@ -35,9 +36,11 @@ const (
 
 // nodeState is the server's tsnet node and its listener.
 type nodeState struct {
-	mu       sync.Mutex
-	ts       *tsnet.Server
-	ln       net.Listener
+	mu sync.Mutex
+	ts *tsnet.Server
+	ln net.Listener
+	// agentLn is the agent API listener, once ServeAgentAPI runs.
+	agentLn  net.Listener
 	starting bool
 	closed   bool
 	cancelUp context.CancelFunc
@@ -132,6 +135,52 @@ func (t *Tailnet) APIDone() <-chan struct{} {
 	return t.node.apiDone
 }
 
+// ServeAgentAPI serves h on the server node's tailnet port 7443, in plain
+// HTTP inside WireGuard. The node must be up: call it after ServeAPI. It
+// returns nil once ctx ends or Close stops the node, and an error when
+// serving stops for any other reason.
+func (t *Tailnet) ServeAgentAPI(ctx context.Context, h http.Handler) error {
+	t.node.mu.Lock()
+	switch {
+	case t.node.closed:
+		t.node.mu.Unlock()
+		return errors.New("tailnet is closed")
+	case t.node.ts == nil:
+		t.node.mu.Unlock()
+		return errors.New("server node is not up")
+	case t.node.agentLn != nil:
+		t.node.mu.Unlock()
+		return errors.New("agent API already served")
+	}
+	ln, err := t.node.ts.Listen("tcp", ":"+strconv.Itoa(AgentAPIPort))
+	if err != nil {
+		t.node.mu.Unlock()
+		return fmt.Errorf("listening on the tailnet: %w", err)
+	}
+	t.node.agentLn = ln
+	t.node.mu.Unlock()
+
+	srv := &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
+	stop := context.AfterFunc(ctx, func() { srv.Close() })
+	defer stop()
+	err = srv.Serve(ln)
+	srv.Close()
+
+	t.node.mu.Lock()
+	closed := t.node.closed
+	t.node.mu.Unlock()
+	if ctx.Err() != nil || closed {
+		return nil
+	}
+	return fmt.Errorf("agent API: %w", err)
+}
+
 // bringUp starts ts and listens on the API port.
 func (t *Tailnet) bringUp(ctx context.Context, ts *tsnet.Server) (netip.Addr, net.Listener, error) {
 	status, err := ts.Up(ctx)
@@ -166,6 +215,9 @@ func (t *Tailnet) closeNode() {
 	}
 	if t.node.ln != nil {
 		t.node.ln.Close()
+	}
+	if t.node.agentLn != nil {
+		t.node.agentLn.Close()
 	}
 	if t.node.ts != nil {
 		t.node.ts.Close()

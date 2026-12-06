@@ -1,0 +1,425 @@
+package agentapi
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/juanfont/scavengers/internal/joinproto"
+	"github.com/juanfont/scavengers/internal/server/enrol"
+)
+
+type fakeStore map[string]enrol.Incarnation
+
+func (f fakeStore) IncarnationByNode(_ context.Context, name string) (enrol.Incarnation, error) {
+	inc, ok := f[name]
+	if !ok {
+		return enrol.Incarnation{}, enrol.ErrNotFound
+	}
+	return inc, nil
+}
+
+type node struct {
+	inc  enrol.Incarnation
+	priv ed25519.PrivateKey
+}
+
+func newNode(t *testing.T, name, state string) node {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inc := enrol.Incarnation{ID: "id-" + name, MachineID: "m-" + name, NodeName: name, State: state, PublicKey: pub}
+	if state != enrol.StatePending {
+		at := time.Now().Add(-time.Hour)
+		inc.ApprovedAt = &at
+	}
+	return node{inc: inc, priv: priv}
+}
+
+type env struct {
+	store     fakeStore
+	status    *Status
+	handler   http.Handler
+	reclaimed []Seen
+	answered  []Seen
+}
+
+func newEnv(nodes ...node) *env {
+	e := &env{store: fakeStore{}, status: NewStatus()}
+	for _, n := range nodes {
+		e.store[n.inc.NodeName] = n.inc
+	}
+	answers := func(_ context.Context, s Seen) joinproto.ReportAnswer {
+		e.answered = append(e.answered, s)
+		return joinproto.ReportAnswer{AdminHold: true, AdminNote: "note " + s.Incarnation.NodeName, LivePods: []string{"uid-1"}}
+	}
+	e.handler = Handler(e.store, e.status, answers, func(s Seen) { e.reclaimed = append(e.reclaimed, s) })
+	return e
+}
+
+func body(t *testing.T, r joinproto.Report) []byte {
+	t.Helper()
+	b, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func (e *env) post(b []byte, h http.Header) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, joinproto.ReportPath, bytes.NewReader(b))
+	for k, v := range h {
+		req.Header[k] = v
+	}
+	rec := httptest.NewRecorder()
+	e.handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func (e *env) send(t *testing.T, n node, r joinproto.Report) *httptest.ResponseRecorder {
+	t.Helper()
+	b := body(t, r)
+	return e.post(b, joinproto.Sign(n.priv, http.MethodPost, joinproto.ReportPath, b, time.Now()))
+}
+
+func report(name string, seq uint64) joinproto.Report {
+	return joinproto.Report{NodeName: name, Phase: "lending", GPUs: 2, Version: "v1", Seq: seq}
+}
+
+func TestReportAccepted(t *testing.T) {
+	n := newNode(t, "scav-a-1", enrol.StateActive)
+	e := newEnv(n)
+
+	before := time.Now()
+	rec := e.send(t, n, report("scav-a-1", 1))
+	after := time.Now()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code %d %q, want 200", rec.Code, rec.Body)
+	}
+	var ans joinproto.ReportAnswer
+	if err := json.Unmarshal(rec.Body.Bytes(), &ans); err != nil {
+		t.Fatal(err)
+	}
+	if !ans.AdminHold || ans.AdminNote != "note scav-a-1" || len(ans.LivePods) != 1 || ans.LivePods[0] != "uid-1" {
+		t.Fatalf("answer %+v", ans)
+	}
+
+	got, ok := e.status.Get(n.inc.ID)
+	if !ok {
+		t.Fatal("report not stored")
+	}
+	if got.At.Before(before) || got.At.After(after) {
+		t.Errorf("stored at %v, want between %v and %v", got.At, before, after)
+	}
+	if got.Incarnation.ID != n.inc.ID || got.Report.Seq != 1 || got.Report.GPUs != 2 || got.Report.Phase != "lending" {
+		t.Errorf("stored %+v", got)
+	}
+	// A null holds or reclaimed list reads as empty.
+	if got.Report.Holds == nil || got.Report.Reclaimed == nil {
+		t.Errorf("holds %v reclaimed %v, want empty lists", got.Report.Holds, got.Report.Reclaimed)
+	}
+	if all := e.status.All(); len(all) != 1 || all[0].Incarnation.ID != n.inc.ID {
+		t.Errorf("All %+v", all)
+	}
+	if len(e.answered) != 1 || e.answered[0].Incarnation.ID != n.inc.ID {
+		t.Errorf("answers called with %+v", e.answered)
+	}
+	select {
+	case <-e.status.Changed():
+	default:
+		t.Error("Changed not signalled")
+	}
+}
+
+func TestReportRefused(t *testing.T) {
+	active := newNode(t, "scav-a-1", enrol.StateActive)
+	other := newNode(t, "scav-b-1", enrol.StateActive)
+	pending := newNode(t, "scav-p-1", enrol.StatePending)
+	retired := newNode(t, "scav-r-1", enrol.StateRetired)
+	machineGone := newNode(t, "scav-m-1", enrol.StateActive)
+	machineGone.inc.MachineRetired = true
+	unapproved := newNode(t, "scav-u-1", enrol.StateActive)
+	unapproved.inc.ApprovedAt = nil
+	unknown := newNode(t, "scav-x-1", enrol.StateActive)
+
+	e := newEnv(active, other, pending, retired, machineGone, unapproved)
+	good := body(t, report(active.inc.NodeName, 1))
+
+	cases := map[string]func() *httptest.ResponseRecorder{
+		"unsigned": func() *httptest.ResponseRecorder { return e.post(good, nil) },
+		"bad signature": func() *httptest.ResponseRecorder {
+			h := joinproto.Sign(active.priv, http.MethodPost, joinproto.ReportPath, good, time.Now())
+			h.Set(joinproto.HeaderSignature, strings.Repeat("A", 86)+"==")
+			return e.post(good, h)
+		},
+		"body changed": func() *httptest.ResponseRecorder {
+			h := joinproto.Sign(active.priv, http.MethodPost, joinproto.ReportPath, good, time.Now())
+			return e.post(body(t, report(active.inc.NodeName, 2)), h)
+		},
+		"other path": func() *httptest.ResponseRecorder {
+			return e.post(good, joinproto.Sign(active.priv, http.MethodPost, "/api/leave", good, time.Now()))
+		},
+		"stale": func() *httptest.ResponseRecorder {
+			return e.post(good, joinproto.Sign(active.priv, http.MethodPost, joinproto.ReportPath, good, time.Now().Add(-2*time.Minute)))
+		},
+		"another incarnation's key": func() *httptest.ResponseRecorder {
+			return e.post(good, joinproto.Sign(other.priv, http.MethodPost, joinproto.ReportPath, good, time.Now()))
+		},
+		"pending":         func() *httptest.ResponseRecorder { return e.send(t, pending, report(pending.inc.NodeName, 1)) },
+		"retired":         func() *httptest.ResponseRecorder { return e.send(t, retired, report(retired.inc.NodeName, 1)) },
+		"machine retired": func() *httptest.ResponseRecorder { return e.send(t, machineGone, report(machineGone.inc.NodeName, 1)) },
+		"not approved":    func() *httptest.ResponseRecorder { return e.send(t, unapproved, report(unapproved.inc.NodeName, 1)) },
+		"unknown":         func() *httptest.ResponseRecorder { return e.send(t, unknown, report(unknown.inc.NodeName, 1)) },
+		"no node name":    func() *httptest.ResponseRecorder { return e.send(t, active, report("", 1)) },
+		"malformed": func() *httptest.ResponseRecorder {
+			b := []byte("{not json")
+			return e.post(b, joinproto.Sign(active.priv, http.MethodPost, joinproto.ReportPath, b, time.Now()))
+		},
+	}
+	var first string
+	for name, do := range cases {
+		rec := do()
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s: code %d, want 401", name, rec.Code)
+		}
+		if first == "" {
+			first = rec.Body.String()
+		}
+		if rec.Body.String() != first {
+			t.Errorf("%s: body %q, want %q", name, rec.Body, first)
+		}
+	}
+	if all := e.status.All(); len(all) != 0 {
+		t.Errorf("stored %+v after refusals", all)
+	}
+	if len(e.answered) != 0 || len(e.reclaimed) != 0 {
+		t.Errorf("answers %d reclaims %d after refusals", len(e.answered), len(e.reclaimed))
+	}
+	select {
+	case <-e.status.Changed():
+		t.Error("Changed signalled after refusals")
+	default:
+	}
+}
+
+func TestReportOlderSeqDropped(t *testing.T) {
+	n := newNode(t, "scav-a-1", enrol.StateActive)
+	e := newEnv(n)
+
+	stored := func() uint64 {
+		t.Helper()
+		s, ok := e.status.Get(n.inc.ID)
+		if !ok {
+			t.Fatal("nothing stored")
+		}
+		return s.Report.Seq
+	}
+	ok := func(r joinproto.Report) {
+		t.Helper()
+		if rec := e.send(t, n, r); rec.Code != http.StatusOK {
+			t.Fatalf("seq %d: code %d", r.Seq, rec.Code)
+		}
+	}
+
+	ok(report(n.inc.NodeName, 5))
+	ok(report(n.inc.NodeName, 7))
+	<-e.status.Changed()
+
+	// Older and equal are dropped, still answered, and do not signal.
+	older := report(n.inc.NodeName, 6)
+	older.Reclaimed = []joinproto.PodRef{{Namespace: "ns", Name: "p", UID: "u"}}
+	ok(older)
+	ok(report(n.inc.NodeName, 7))
+	if got := stored(); got != 7 {
+		t.Fatalf("stored seq %d, want 7", got)
+	}
+	if len(e.reclaimed) != 0 {
+		t.Errorf("onReclaim called for a dropped report")
+	}
+	if len(e.answered) != 4 {
+		t.Errorf("%d answers, want 4", len(e.answered))
+	}
+	if last := e.answered[len(e.answered)-1]; last.Report.Seq != 7 {
+		t.Errorf("dropped report answered for seq %d, want the stored 7", last.Report.Seq)
+	}
+	select {
+	case <-e.status.Changed():
+		t.Error("Changed signalled for a dropped report")
+	default:
+	}
+
+	// Seq back to 1 is a restart.
+	ok(report(n.inc.NodeName, 1))
+	if got := stored(); got != 1 {
+		t.Fatalf("stored seq %d after restart, want 1", got)
+	}
+	// The same seq 1 again is a replay.
+	before, _ := e.status.Get(n.inc.ID)
+	ok(report(n.inc.NodeName, 1))
+	if after, _ := e.status.Get(n.inc.ID); !after.At.Equal(before.At) {
+		t.Error("a replayed seq 1 was stored")
+	}
+	ok(report(n.inc.NodeName, 2))
+	if got := stored(); got != 2 {
+		t.Fatalf("stored seq %d, want 2", got)
+	}
+}
+
+// A seq 1 report signed before the stored one is a replay, not a restart.
+func TestReportOldRestartReplayDropped(t *testing.T) {
+	n := newNode(t, "scav-a-1", enrol.StateActive)
+	e := newEnv(n)
+	now := time.Now()
+
+	first := body(t, report(n.inc.NodeName, 1))
+	firstSig := joinproto.Sign(n.priv, http.MethodPost, joinproto.ReportPath, first, now.Add(-10*time.Second))
+	if rec := e.post(first, firstSig); rec.Code != http.StatusOK {
+		t.Fatalf("code %d", rec.Code)
+	}
+	second := body(t, report(n.inc.NodeName, 3))
+	if rec := e.post(second, joinproto.Sign(n.priv, http.MethodPost, joinproto.ReportPath, second, now)); rec.Code != http.StatusOK {
+		t.Fatalf("code %d", rec.Code)
+	}
+	if rec := e.post(first, firstSig); rec.Code != http.StatusOK {
+		t.Fatalf("replay code %d, want 200", rec.Code)
+	}
+	if s, _ := e.status.Get(n.inc.ID); s.Report.Seq != 3 {
+		t.Fatalf("stored seq %d after a replayed seq 1, want 3", s.Report.Seq)
+	}
+}
+
+func TestReportBodyLimit(t *testing.T) {
+	n := newNode(t, "scav-a-1", enrol.StateActive)
+	e := newEnv(n)
+	r := report(n.inc.NodeName, 1)
+	r.Version = strings.Repeat("x", 64<<10)
+	rec := e.send(t, n, r)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("code %d, want 413", rec.Code)
+	}
+	if len(e.status.All()) != 0 {
+		t.Error("oversized report stored")
+	}
+}
+
+func TestReclaimCallback(t *testing.T) {
+	n := newNode(t, "scav-a-1", enrol.StateActive)
+	e := newEnv(n)
+	var order []string
+	e.handler = Handler(e.store, e.status,
+		func(context.Context, Seen) joinproto.ReportAnswer {
+			order = append(order, "answer")
+			return joinproto.ReportAnswer{}
+		},
+		func(s Seen) {
+			order = append(order, "reclaim")
+			e.reclaimed = append(e.reclaimed, s)
+		})
+
+	if rec := e.send(t, n, report(n.inc.NodeName, 1)); rec.Code != http.StatusOK {
+		t.Fatalf("code %d", rec.Code)
+	}
+	if len(e.reclaimed) != 0 {
+		t.Fatal("onReclaim called without reclaimed pods")
+	}
+	order = nil
+
+	r := report(n.inc.NodeName, 2)
+	r.Reclaimed = []joinproto.PodRef{{Namespace: "team-a", Name: "job-x", UID: "uid-x"}}
+	if rec := e.send(t, n, r); rec.Code != http.StatusOK {
+		t.Fatalf("code %d", rec.Code)
+	}
+	if len(e.reclaimed) != 1 || e.reclaimed[0].Report.Reclaimed[0].UID != "uid-x" || e.reclaimed[0].Incarnation.ID != n.inc.ID {
+		t.Fatalf("onReclaim got %+v", e.reclaimed)
+	}
+	if len(order) != 2 || order[0] != "reclaim" || order[1] != "answer" {
+		t.Fatalf("order %v, want reclaim before answer", order)
+	}
+}
+
+// Wiring passes a nil onReclaim and a nil AnswerFunc until the controller exists.
+func TestNilCallbacks(t *testing.T) {
+	n := newNode(t, "scav-a-1", enrol.StateActive)
+	e := newEnv(n)
+	e.handler = Handler(e.store, e.status, nil, nil)
+	r := report(n.inc.NodeName, 1)
+	r.Reclaimed = []joinproto.PodRef{{Namespace: "team-a", Name: "job-x", UID: "uid-x"}}
+	rec := e.send(t, n, r)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), `"live_pods":null`) {
+		t.Errorf("answer %q, want live_pods null", rec.Body)
+	}
+}
+
+func TestStoreErrorIsNotStored(t *testing.T) {
+	n := newNode(t, "scav-a-1", enrol.StateActive)
+	e := newEnv(n)
+	e.handler = Handler(failingStore{}, e.status, nil, nil)
+	if rec := e.send(t, n, report(n.inc.NodeName, 1)); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("code %d, want 500", rec.Code)
+	}
+	if len(e.status.All()) != 0 {
+		t.Error("stored after a store error")
+	}
+}
+
+type failingStore struct{}
+
+func (failingStore) IncarnationByNode(context.Context, string) (enrol.Incarnation, error) {
+	return enrol.Incarnation{}, errors.New("database is locked")
+}
+
+func TestReportMethodAndPath(t *testing.T) {
+	e := newEnv()
+	for _, c := range []struct {
+		method, path string
+		code         int
+	}{
+		{http.MethodGet, joinproto.ReportPath, http.StatusMethodNotAllowed},
+		{http.MethodPost, "/v1/other", http.StatusNotFound},
+	} {
+		rec := httptest.NewRecorder()
+		e.handler.ServeHTTP(rec, httptest.NewRequest(c.method, c.path, nil))
+		if rec.Code != c.code {
+			t.Errorf("%s %s: code %d, want %d", c.method, c.path, rec.Code, c.code)
+		}
+	}
+}
+
+func TestChangedCoalesces(t *testing.T) {
+	a := newNode(t, "scav-a-1", enrol.StateActive)
+	b := newNode(t, "scav-b-1", enrol.StateActive)
+	e := newEnv(a, b)
+	e.send(t, a, report(a.inc.NodeName, 1))
+	e.send(t, b, report(b.inc.NodeName, 1))
+	e.send(t, a, report(a.inc.NodeName, 2))
+	<-e.status.Changed()
+	select {
+	case <-e.status.Changed():
+		t.Error("three reports gave more than one pending signal")
+	default:
+	}
+	if len(e.status.All()) != 2 {
+		t.Errorf("All has %d, want 2", len(e.status.All()))
+	}
+}
+
+func TestStarted(t *testing.T) {
+	before := time.Now()
+	s := NewStatus()
+	if s.Started().Before(before) || s.Started().After(time.Now()) {
+		t.Errorf("started %v", s.Started())
+	}
+}

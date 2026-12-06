@@ -4,7 +4,7 @@ package joinproto
 // as in sign.go, with the incarnation key.
 const ReportPath = "/v1/report"
 
-// AgentAPIPort is the port the agent serves its own API on, over the tailnet.
+// AgentAPIPort is the port of the agent API on the server's tailnet node.
 const AgentAPIPort = 7443
 
 // PodRef names a pod the agent reclaimed.

@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/juanfont/scavengers/internal/joinproto"
+	"github.com/juanfont/scavengers/internal/server/agentapi"
 	"github.com/juanfont/scavengers/internal/server/api"
 	"github.com/juanfont/scavengers/internal/server/database"
 	"github.com/juanfont/scavengers/internal/server/enrol"
@@ -41,7 +43,8 @@ type Deps struct {
 }
 
 // App is scav-server serve: the database, the embedded Headscale, the server's
-// tailnet node, the binder, the retirer and the portal, in one process.
+// tailnet node and its agent API, the binder, the retirer and the portal, in
+// one process.
 type App struct {
 	config     *types.Config
 	deps       Deps
@@ -50,6 +53,8 @@ type App struct {
 
 	tailnet  *tailnet.Tailnet
 	serverIP netip.Addr
+	// status holds the agents' last reports.
+	status *agentapi.Status
 	// stopHeadscale ends Headscale's own context. Tests use it to kill it.
 	stopHeadscale context.CancelFunc
 	ready         chan struct{}
@@ -103,8 +108,8 @@ func (a *App) Ready() <-chan struct{} { return a.ready }
 // is closed.
 func (a *App) ServerTailnetIP() netip.Addr { return a.serverIP }
 
-// Run starts Headscale, the server's tailnet node, enrolment, the binder, the
-// retirer and the portal, in that order, and runs them until ctx ends or one of
+// Run starts Headscale, the server's tailnet node, enrolment, the agent API, the
+// binder, the retirer and the portal, in that order, and runs them until ctx ends or one of
 // them stops. It returns nil after ctx ends and an error when a component
 // stopped on its own, so the process exits and its supervisor restarts it. Run
 // closes everything it started, the database included, before it returns. An
@@ -168,6 +173,12 @@ func (a *App) Run(ctx context.Context) (err error) {
 	})
 	binder := &k3s.Binder{Client: a.deps.Kube, Store: store, Tokens: tokens}
 	retirer := &enrol.Retirer{Store: store}
+	a.status = agentapi.NewStatus()
+	// Until the controller exists, a report gets an answer that knows nothing
+	// and a reclaim marks no pod.
+	agentAPI := agentapi.Handler(store, a.status, func(context.Context, agentapi.Seen) joinproto.ReportAnswer {
+		return joinproto.ReportAnswer{}
+	}, nil)
 
 	router := mux.NewRouter()
 	apiApp, err := a.routes(ctx, router, store)
@@ -203,6 +214,9 @@ func (a *App) Run(ctx context.Context) (err error) {
 		case <-tn.APIDone():
 			return stopped(nil)
 		}
+	})
+	g.Go("agent API", func(ctx context.Context) error {
+		return tn.ServeAgentAPI(ctx, agentAPI)
 	})
 	g.Go("binder", binder.Run)
 	g.Go("retirer", func(ctx context.Context) error {

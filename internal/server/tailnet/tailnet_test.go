@@ -126,7 +126,7 @@ func TestStartAndKey(t *testing.T) {
 	}
 }
 
-func TestPolicyAllowsOnly6443(t *testing.T) {
+func TestPolicyAllowsOnlyServerPorts(t *testing.T) {
 	var pol struct {
 		TagOwners map[string][]string `json:"tagOwners"`
 		ACLs      []struct {
@@ -152,8 +152,8 @@ func TestPolicyAllowsOnly6443(t *testing.T) {
 	if !slices.Equal(r.Src, []string{"tag:scav-node"}) {
 		t.Errorf("src %v, want [tag:scav-node]", r.Src)
 	}
-	if !slices.Equal(r.Dst, []string{"tag:scav-server:6443"}) {
-		t.Errorf("dst %v, want [tag:scav-server:6443]", r.Dst)
+	if !slices.Equal(r.Dst, []string{"tag:scav-server:6443", "tag:scav-server:7443"}) {
+		t.Errorf("dst %v, want [tag:scav-server:6443 tag:scav-server:7443]", r.Dst)
 	}
 	for _, tag := range []string{"tag:scav-node", "tag:scav-server"} {
 		if !slices.Equal(pol.TagOwners[tag], []string{"scav@"}) {
@@ -364,11 +364,11 @@ func TestDoneWhenHeadscaleStops(t *testing.T) {
 	<-tn2.Done()
 }
 
-// TestCompiledFilterOnly6443 checks the filter Headscale compiles from the
-// policy, with one server node and two agent nodes registered through
+// TestCompiledFilterOnlyServerPorts checks the filter Headscale compiles from
+// the policy, with one server node and two agent nodes registered through
 // their keys: agents accept nothing, the server accepts the agents on 6443
-// only.
-func TestCompiledFilterOnly6443(t *testing.T) {
+// and 7443 only.
+func TestCompiledFilterOnlyServerPorts(t *testing.T) {
 	tn := startTailnet(t, testConfig(t, t.TempDir()))
 	st := tn.app.GetState()
 
@@ -436,12 +436,21 @@ func TestCompiledFilterOnly6443(t *testing.T) {
 	if len(r.DstPorts) == 0 {
 		t.Fatal("server rule has no destinations")
 	}
+	ports := map[string][]int{}
 	for _, d := range r.DstPorts {
 		if !serverIPs[d.IP] {
 			t.Errorf("destination %s is not a server IP %v", d.IP, server.ips)
 		}
-		if d.Ports.First != APIPort || d.Ports.Last != APIPort {
-			t.Errorf("destination %s ports %d-%d, want %d only", d.IP, d.Ports.First, d.Ports.Last, APIPort)
+		if d.Ports.First != d.Ports.Last {
+			t.Errorf("destination %s ports %d-%d, want single ports", d.IP, d.Ports.First, d.Ports.Last)
+		}
+		ports[d.IP] = append(ports[d.IP], int(d.Ports.First))
+	}
+	for ip := range serverIPs {
+		got := ports[ip]
+		slices.Sort(got)
+		if !slices.Equal(got, []int{APIPort, AgentAPIPort}) {
+			t.Errorf("server %s accepts ports %v, want [%d %d]", ip, got, APIPort, AgentAPIPort)
 		}
 	}
 }

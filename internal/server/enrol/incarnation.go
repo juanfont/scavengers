@@ -24,6 +24,8 @@ type Incarnation struct {
 	NodeName  string `db:"node_name" json:"node_name"`
 	PodCIDR   string `db:"pod_cidr" json:"pod_cidr"`
 	Hostname  string `db:"hostname" json:"hostname"`
+	// PublicKey is the incarnation's Ed25519 key. Its requests are signed with it.
+	PublicKey []byte `db:"public_key" json:"-"`
 	// BootstrapTokenID names the k3s bootstrap token still to delete, if any.
 	BootstrapTokenID string     `db:"bootstrap_token_id" json:"-"`
 	State            string     `db:"state" json:"state"`
@@ -35,7 +37,7 @@ type Incarnation struct {
 }
 
 const incarnationSelect = `
-	SELECT i.id, i.machine_id, i.seq, i.node_name, i.pod_cidr, i.hostname,
+	SELECT i.id, i.machine_id, i.seq, i.node_name, i.public_key, i.pod_cidr, i.hostname,
 		i.bootstrap_token_id, i.state, i.created_at, i.approved_at, m.class,
 		m.retired_at IS NOT NULL AS machine_retired
 	FROM incarnations i JOIN machines m ON m.id = i.machine_id`

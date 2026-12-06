@@ -4,8 +4,10 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -264,5 +266,71 @@ func TestAPIDone(t *testing.T) {
 	case <-tn.APIDone():
 	case <-time.After(10 * time.Second):
 		t.Fatal("APIDone not closed after the node stopped")
+	}
+}
+
+// ServeAgentAPI serves h on the server node's port 7443 until Close.
+func TestServeAgentAPI(t *testing.T) {
+	cfg := testConfig(t, t.TempDir())
+	cfg.ServerNodePort = uint16(freePort(t, "udp"))
+	tn := startTailnet(t, cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "agent api") })
+	if err := tn.ServeAgentAPI(ctx, h); err == nil {
+		t.Fatal("ServeAgentAPI before ServeAPI succeeded")
+	}
+
+	ip, err := tn.ServeAPI(ctx, echoUpstream(t))
+	if err != nil {
+		t.Fatalf("ServeAPI: %v", err)
+	}
+	served := make(chan error, 1)
+	go func() { served <- tn.ServeAgentAPI(ctx, h) }()
+
+	key, err := tn.NodeKey(ctx, false, []string{TagNode}, 15*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := &tsnet.Server{
+		Dir:        filepath.Join(t.TempDir(), "agent"),
+		Hostname:   "agent-1",
+		ControlURL: cfg.ServerURL,
+		AuthKey:    key,
+		Logf:       logger.Discard,
+		UserLogf:   logger.Discard,
+	}
+	defer ts.Close()
+	if _, err := ts.Up(ctx); err != nil {
+		t.Fatalf("agent up: %v", err)
+	}
+	client := ts.HTTPClient()
+	client.Timeout = 3 * time.Second
+	url := "http://" + net.JoinHostPort(ip.String(), strconv.Itoa(AgentAPIPort)) + "/"
+	for {
+		resp, err := client.Get(url)
+		if err == nil {
+			b, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if string(b) != "agent api" {
+				t.Fatalf("body %q", b)
+			}
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("get agent api: %v", err)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	tn.Close()
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatalf("ServeAgentAPI after Close: %v, want nil", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("ServeAgentAPI still serving after Close")
 	}
 }
