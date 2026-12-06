@@ -16,7 +16,7 @@
 - The proxy's service account is `kube-system/scav-proxy`. Its ClusterRole may impersonate `users` (any name) and `groups` with `resourceNames` set to exactly the configured `scav:<team>` groups.
 - Authorization config, in this order: webhook `scav-nodes` (match `'system:nodes' in request.groups`, `failurePolicy: NoOpinion`, `authorizedTTL: 30s`, `unauthorizedTTL: 5s`), webhook `scav-proxy` (match `request.user == 'system:serviceaccount:kube-system:scav-proxy'`, `failurePolicy: Deny`, same TTLs), `Node`, `RBAC`. `timeout: 3s`, `subjectAccessReviewVersion: v1`, `matchConditionSubjectAccessReviewVersion: v1`.
 - The webhook listens on loopback only, plain HTTP, default `127.0.0.1:7445`, path `/authorize`.
-- Node rule: a user `system:node:<name>` whose name starts with `scav-` is denied unless its incarnation is `pending` or `active`. A store error denies. Names without the `scav-` prefix get no opinion.
+- Node rule: a user `system:node:<name>` whose name matches `^scav-[a-z2-7]{8}-[0-9]+$` (the incarnation node name format) is denied unless its incarnation is `pending` or `active`. A store error denies. Other names get no opinion, so a server host called `scav-it-srv` is never looked up.
 - Proxy rule: `impersonate` on `users` is allowed only for names starting `oidc:`, on `groups` only for names starting `scav:`, anything else under `impersonate` (uids, userextras, other resources) is denied. Every other request from the proxy's identity gets no opinion.
 - Denial reasons: `scav: node <name> is retired`, `scav: node <name> is unknown`, `scav: node lookup failed`, `scav: the proxy may only impersonate oidc: users and scav: groups`.
 - Admission rules (design table) apply to `batch/v1` Jobs on CREATE and UPDATE in namespaces labelled `scav.dev/tenant: "true"`, only when `!request.userInfo.username.startsWith('system:')`. Each rule's message starts `scav rule <id>: `. Rule ids: `one-pod`, `one-gpu`, `slot`, `limits-equal-requests`, `ephemeral-storage`, `restart-never`, `backoff`, `grace`, `reclaim-policy`, `no-node-name`, `no-scheduler`, `no-scav-tolerations`, `no-runtime-class`, `no-privilege`, `no-host`, `restricted`.
@@ -33,7 +33,7 @@
 
 1. **A token minted for the portal's client, an expired token, or one from another issuer** must get 401 from the proxy, never a request as someone. Task 5 tests each.
 2. **A user in no team** gets 403 `not in any scav team` from the proxy, not an anonymous request. A user in two teams gets both groups, and `scav run` asks for `--team`. Tasks 5 and 8.
-3. **The server's own node and every non-`scav-` identity** keep working when the store is down or the webhook is down. Only `scav-` nodes fail closed on a store error. Task 2.
+3. **The server's own node and every identity outside the incarnation name format** keep working when the store is down or the webhook is down. Only incarnation-named nodes fail closed on a store error. Task 2.
 4. **Streaming through the proxy** (`exec -it`, `logs -f`, `port-forward`, `get -w`) after the proxy's service account token has been renewed. Tasks 5 and 10.
 5. **Kueue's own updates to a Job** (unsuspend, nodeSelector injection) must pass the policies, and a Job that kubectl submits without a queue label still lands in `default`. Task 10.
 
@@ -92,7 +92,7 @@ Table test over `SubjectAccessReview` v1 JSON bodies against a fake `NodeLookup`
 - same, retired → `denied:true`, reason `scav: node scav-m1-1 is retired`.
 - same, `ErrNotFound` → denied, `scav: node scav-m1-1 is unknown`.
 - same, other error → denied, `scav: node lookup failed`.
-- `system:node:srv1` → no opinion, lookup never called.
+- `system:node:srv1` and `system:node:scav-it-srv` → no opinion, lookup never called.
 - `ProxyUser`, `impersonate users oidc:a@x` → no opinion. `impersonate users system:kube-controller-manager` → denied. `impersonate groups scav:team-a` → no opinion. `impersonate groups system:masters` → denied. `impersonate uids x` → denied. `impersonate userextras/scopes` → denied. `ProxyUser` with verb `get pods` → no opinion.
 - Response echoes `apiVersion`, `kind` and has `Content-Type: application/json`. A body that isn't JSON gets 400.
 
@@ -270,11 +270,12 @@ Defaults: team is the user's only team, else exit 2 with `you are in teams a, b;
 - Modify: `internal/agent/daemon/joined.go` (install after the bridge exists, before the gate first opens), `internal/agent/join/leave.go` (remove it)
 
 **Interfaces:**
-- Produces: `func Rules(podCIDR netip.Prefix, gateway netip.Addr) string` (an nft script for table `inet scav-pods`), `func Install(ctx context.Context, script string) error`, `func Remove(ctx context.Context) error`.
+- Consumes: the `Iptables` runner pattern in `internal/agent/dnat` (same binary, `-w 5`).
+- Produces: `type Runner interface { Run(ctx context.Context, v6 bool, args ...string) error }`, `func Install(ctx context.Context, r Runner, podCIDR netip.Prefix, gateway netip.Addr) error`, `func Remove(ctx context.Context, r Runner) error`.
 
-The table hooks `forward` and `input`, priority `filter - 1`, and for packets with source in `podCIDR`: accept UDP and TCP 53 to `gateway`; drop to `100.64.0.0/10` and `fd7a:115c:a1e0::/48`; drop on input (the host's own addresses) except the DNS accept above. Installing replaces the table atomically (`delete table` then the script in one `nft -f`). A failed install keeps the machine held: the daemon sets hold `podfw` (new `state.Reason`), cleared on a later success.
+Chain `SCAV-PODS` in the `filter` table, for iptables and ip6tables, jumped to first from `INPUT` and `FORWARD` for packets with source in `podCIDR` (v4) and from the pod range's v6 if one exists (none today, so v6 gets only the tailnet drop with no source match restricted to the bridge interface `cni0`). Rules in order: accept UDP and TCP 53 to `gateway` on `INPUT`; drop to `100.64.0.0/10` (v4) and `fd7a:115c:a1e0::/48` (v6); drop everything else on `INPUT`. Install flushes and refills the chain and makes sure each jump exists exactly once; it's idempotent. A failed install keeps the machine held: the daemon sets hold `podfw` (new `state.Reason`), cleared on a later success.
 
-- [ ] **Step 1: Write the failing tests** for the exact script from `10.40.3.0/24` and `10.40.3.1`, and for the daemon: a failing installer leaves hold `podfw` and the gate shut.
+- [ ] **Step 1: Write the failing tests** for the exact argument lists sent to a fake `Runner` from `10.40.3.0/24` and `10.40.3.1`, a second install producing no duplicate jumps, and for the daemon: a failing installer leaves hold `podfw` and the gate shut.
 - [ ] **Step 2: Run, expect FAIL**
 - [ ] **Step 3: Implement**
 - [ ] **Step 4: Run, expect PASS**
