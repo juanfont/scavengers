@@ -140,6 +140,8 @@ type Options struct {
 	// ForceClean lets join start over k3s's node identity from an earlier
 	// install, removing it and the pod bridge first.
 	ForceClean bool
+	// linkTool checks DeleteLink can run. Set with the default DeleteLink.
+	linkTool func() error
 }
 
 func (o Options) withDefaults() Options {
@@ -171,7 +173,7 @@ func (o Options) withDefaults() Options {
 		o.KillWait = 10 * time.Second
 	}
 	if o.DeleteLink == nil {
-		o.DeleteLink = ipLinkDelete
+		o.DeleteLink, o.linkTool = ipLinkDelete, ipOnPath
 	}
 	return o
 }
@@ -368,6 +370,8 @@ func Preflight(ctx context.Context, o Options) (Manifest, error) {
 		if err := refuseK3sLeftovers(o); err != nil {
 			return Manifest{}, err
 		}
+	} else if err := checkLinkTool(o); err != nil {
+		return Manifest{}, err
 	}
 	m, err := LoadManifest(o.path(ManifestPath))
 	if errors.Is(err, os.ErrNotExist) {

@@ -597,13 +597,14 @@ func TestLeave(t *testing.T) {
 	tp.snapshotDonor(t, "after leave")
 }
 
-// k3sCleaned checks that k3s's node identity and the cni0 bridge are gone
-// from the machine. Any certificate, key or kubeconfig left in k3s's agent
+// k3sCleaned checks that k3s's node identity, the cni0 bridge and the
+// island's address leases are gone from the machine. Any certificate, key or kubeconfig left in k3s's agent
 // dir counts, so a file k3s writes that join.K3sIdentity misses shows here.
 func k3sCleaned() error {
 	out, err := AgentSh(`cd /var/lib/rancher/k3s/agent && ls -d *.crt *.key *.kubeconfig 2>/dev/null
 ls -d /etc/rancher/node/password 2>/dev/null
 ls -d /sys/class/net/cni0 2>/dev/null
+ls -d /var/lib/cni/networks/scav-island 2>/dev/null
 true`)
 	if err != nil {
 		return err

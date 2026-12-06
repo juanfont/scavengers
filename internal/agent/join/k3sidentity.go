@@ -44,15 +44,19 @@ var K3sIdentity = []string{
 // after leave, and pods on a new range cannot start on it.
 const Bridge = "cni0"
 
+// IslandIPAMDir holds host-local's leases on Scav's island network.
+const IslandIPAMDir = "/var/lib/cni/networks/scav-island"
+
 // K3sLeftovers is what of k3s's node identity and the pod bridge is on the
-// machine.
+// machine. Bridge is set only for a cni0 that is Scav's, the one leave and
+// join --force-clean delete.
 type K3sLeftovers struct {
 	Files  []string
 	Bridge bool
 }
 
-// FindK3sLeftovers reports which K3sIdentity files are there and whether the
-// bridge is.
+// FindK3sLeftovers reports which K3sIdentity files are there and whether
+// Scav's bridge is.
 func FindK3sLeftovers(o Options) K3sLeftovers {
 	o = o.withDefaults()
 	var l K3sLeftovers
@@ -61,7 +65,7 @@ func FindK3sLeftovers(o Options) K3sLeftovers {
 			l.Files = append(l.Files, p)
 		}
 	}
-	l.Bridge = bridgeThere(o)
+	l.Bridge = bridgeThere(o) && islandThere(o)
 	return l
 }
 
@@ -70,9 +74,38 @@ func bridgeThere(o Options) bool {
 	return err == nil
 }
 
-// cleanK3s removes the K3sIdentity files and deletes the bridge. A file or
-// bridge already gone is fine.
+// islandThere reports whether Scav's island CNI is on the machine: the
+// conflist join writes, or host-local's leases on the island network. A cni0
+// without either may be the owner's own, from flannel or microk8s, and
+// stays.
+func islandThere(o Options) bool {
+	for _, p := range []string{CNIConfPath, IslandIPAMDir} {
+		if _, err := os.Lstat(o.path(p)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// checkLinkTool fails when Scav's bridge is there and o cannot delete it, so
+// leave and join fail before they change anything.
+func checkLinkTool(o Options) error {
+	if o.linkTool == nil || !bridgeThere(o) || !islandThere(o) {
+		return nil
+	}
+	if err := o.linkTool(); err != nil {
+		return fmt.Errorf("the ip command is needed to delete the %s bridge, and it is not on PATH: %w", Bridge, err)
+	}
+	return nil
+}
+
+// cleanK3s removes the K3sIdentity files, deletes Scav's bridge and removes
+// host-local's leases on the island network. Pods killed by leave never got
+// a CNI DEL, so their leases would hold addresses in a range the server may
+// hand out again. A cni0 that is not Scav's stays, with a warning. Anything
+// already gone is fine.
 func cleanK3s(ctx context.Context, o Options) error {
+	ours := islandThere(o)
 	for _, p := range K3sIdentity {
 		full := o.path(p)
 		if err := os.Remove(full); errors.Is(err, os.ErrNotExist) {
@@ -84,11 +117,15 @@ func cleanK3s(ctx context.Context, o Options) error {
 			return err
 		}
 	}
-	if !bridgeThere(o) {
-		return nil
+	if bridgeThere(o) {
+		if !ours {
+			fmt.Fprintf(o.Stderr, "kept the %s bridge, Scav's island CNI is not on this machine, so it may be another network's\n", Bridge)
+		} else if err := o.DeleteLink(ctx, Bridge); err != nil && bridgeThere(o) {
+			return fmt.Errorf("deleting the %s bridge: %w", Bridge, err)
+		}
 	}
-	if err := o.DeleteLink(ctx, Bridge); err != nil && bridgeThere(o) {
-		return fmt.Errorf("deleting the %s bridge: %w", Bridge, err)
+	if err := os.RemoveAll(o.path(IslandIPAMDir)); err != nil {
+		return fmt.Errorf("removing the island's address leases: %w", err)
 	}
 	return nil
 }
@@ -102,6 +139,12 @@ func refuseK3sLeftovers(o Options) error {
 	}
 	return fmt.Errorf("k3s's node identity from an earlier install is on this machine, at %s. The server refuses it for a new node. Run scav join with --force-clean to remove it and the %s bridge first",
 		strings.Join(l.Files, ", "), Bridge)
+}
+
+// ipOnPath checks the ip command ipLinkDelete runs is there.
+func ipOnPath() error {
+	_, err := exec.LookPath("ip")
+	return err
 }
 
 // ipLinkDelete deletes a network link with ip.

@@ -137,6 +137,9 @@ func k3sLeftovers(t *testing.T, root string) {
 			t.Fatal(err)
 		}
 	}
+	if err := os.MkdirAll(filepath.Join(root, join.IslandIPAMDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	link := filepath.Join(root, "sys/class/net", join.Bridge)
 	if err := os.MkdirAll(link, 0o755); err != nil {
 		t.Fatal(err)
