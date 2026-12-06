@@ -82,6 +82,38 @@ func TestJobRulesOnePerRule(t *testing.T) {
 		mutate func(j map[string]any)
 		want   string
 	}{
+		{"init container with a gpu", oneSlot, func(j map[string]any) {
+			c := ctr(j)
+			pod(j)["initContainers"] = []any{map[string]any{"name": "i", "resources": c["resources"]}}
+		}, "one-pod"},
+		{"sidecar", oneSlot, func(j map[string]any) {
+			pod(j)["initContainers"] = []any{map[string]any{"name": "i", "restartPolicy": "Always"}}
+		}, "one-pod"},
+		{"completions", oneSlot, func(j map[string]any) { j["spec"].(map[string]any)["completions"] = int64(2) }, "one-pod"},
+		{"pod level resources", oneSlot, func(j map[string]any) {
+			pod(j)["resources"] = map[string]any{"limits": map[string]any{"cpu": "64"}}
+		}, "slot"},
+		{"resource claims", oneSlot, func(j map[string]any) {
+			pod(j)["resourceClaims"] = []any{map[string]any{"name": "c"}}
+		}, "slot"},
+		{"container claims", oneSlot, func(j map[string]any) {
+			ctr(j)["resources"].(map[string]any)["claims"] = []any{map[string]any{"name": "c"}}
+		}, "slot"},
+		{"hugepages", oneSlot, func(j map[string]any) {
+			lim(j)["hugepages-2Mi"] = "1Gi"
+			ctr(j)["resources"].(map[string]any)["requests"].(map[string]any)["hugepages-2Mi"] = "1Gi"
+		}, "one-gpu"},
+		{"mig", oneSlot, func(j map[string]any) {
+			lim(j)["nvidia.com/mig-1g.5gb"] = "1"
+			ctr(j)["resources"].(map[string]any)["requests"].(map[string]any)["nvidia.com/mig-1g.5gb"] = "1"
+		}, "one-gpu"},
+		{"priority class", oneSlot, func(j map[string]any) { pod(j)["priorityClassName"] = "system-node-critical" }, "no-scheduler"},
+		{"fail job before the ignore", oneSlot, func(j map[string]any) {
+			spec := j["spec"].(map[string]any)["podFailurePolicy"].(map[string]any)
+			spec["rules"] = append([]any{map[string]any{"action": "FailJob", "onExitCodes": map[string]any{"operator": "In", "values": []any{int64(1)}}}}, spec["rules"].([]any)...)
+		}, "reclaim-policy"},
+		{"host pid", oneSlot, func(j map[string]any) { pod(j)["hostPID"] = true }, "no-host"},
+		{"host ipc", oneSlot, func(j map[string]any) { pod(j)["hostIPC"] = true }, "no-host"},
 		{"parallelism", oneSlot, func(j map[string]any) { j["spec"].(map[string]any)["parallelism"] = int64(2) }, "one-pod"},
 		{"two containers", oneSlot, func(j map[string]any) {
 			pod(j)["containers"] = append(pod(j)["containers"].([]any), ctr(j))

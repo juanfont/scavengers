@@ -144,10 +144,14 @@ type Config struct {
 
 // SmallestSlot returns the smallest CPU and the smallest memory of any slot,
 // taken separately.
-func (c *Config) SmallestSlot() Slot {
+func (c *Config) SmallestSlot() Slot { return SmallestSlot(c.Slots) }
+
+// SmallestSlot returns the smallest CPU and the smallest memory of slots,
+// taken separately. It is zero for no slots.
+func SmallestSlot(slots map[string]Slot) Slot {
 	var out Slot
 	first := true
-	for _, s := range c.Slots {
+	for _, s := range slots {
 		if first || s.CPU.Cmp(out.CPU) < 0 {
 			out.CPU = s.CPU.DeepCopy()
 		}

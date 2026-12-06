@@ -20,6 +20,9 @@ const (
 	podSpec = "object.spec.template.spec"
 
 	gpuResource = "nvidia.com/gpu"
+
+	// allowedResources are the only resources a tenant container may name.
+	allowedResources = "['cpu', 'memory', 'ephemeral-storage', '" + gpuResource + "']"
 )
 
 var (
@@ -32,12 +35,6 @@ var (
 // Rule is one check on a tenant's Job. Expression is CEL over object, the Job.
 type Rule struct {
 	ID, Expression, Message string
-}
-
-// containers returns an expression that holds when cond holds for every
-// container and init container of the pod. c is the container.
-func containers(cond string) string {
-	return fmt.Sprintf("%[1]s.containers.all(c, %[2]s) && (!has(%[1]s.initContainers) || %[1]s.initContainers.all(c, %[2]s))", podSpec, cond)
 }
 
 // limitOf is an expression for a container's limit on resource, a string
@@ -71,19 +68,22 @@ func JobRules(slots map[string]types.Slot) []Rule {
 			ID: "one-pod",
 			Expression: "(!has(object.spec.parallelism) || object.spec.parallelism == 1)" +
 				" && (!has(object.spec.completions) || object.spec.completions == 1)" +
-				" && size(" + ps + ".containers) == 1",
-			Message: "a Job runs one pod with one container",
+				" && size(" + ps + ".containers) == 1" +
+				" && (!has(" + ps + ".initContainers) || size(" + ps + ".initContainers) == 0)",
+			Message: "a Job runs one pod with one container, and no init containers or sidecars",
 		},
 		{
 			ID: "one-gpu",
 			Expression: ps + ".containers.all(c, " + hasLimits + " && '" + gpuResource + "' in c.resources.limits" +
-				" && quantity(" + limitOf(gpuResource) + ").compareTo(quantity('1')) == 0)",
-			Message: "the container must limit " + gpuResource + " to exactly 1",
+				" && quantity(" + limitOf(gpuResource) + ").compareTo(quantity('1')) == 0" +
+				" && c.resources.limits.all(k, k in " + allowedResources + ")" +
+				" && (!has(c.resources.requests) || c.resources.requests.all(k, k in " + allowedResources + ")))",
+			Message: "the container must limit " + gpuResource + " to exactly 1 and name only cpu, memory, ephemeral-storage and " + gpuResource,
 		},
 		{
 			ID:         "slot",
 			Expression: slotExpression(slots, classMatch, classOf),
-			Message:    "cpu and memory limits must fit one GPU slot of the class, or of the smallest class when the Job does not pick one",
+			Message:    "cpu and memory limits must fit one GPU slot of the class, or of the smallest class when the Job does not pick one, with no pod level resources or resource claims",
 		},
 		{
 			ID: "limits-equal-requests",
@@ -114,9 +114,11 @@ func JobRules(slots map[string]types.Slot) []Rule {
 		},
 		{
 			ID: "reclaim-policy",
-			Expression: "has(object.spec.podFailurePolicy) && object.spec.podFailurePolicy.rules.exists(r, r.action == 'Ignore'" +
-				" && has(r.onPodConditions) && r.onPodConditions.exists(pc, pc.type == 'scav.dev/Reclaimed' && (!has(pc.status) || pc.status == 'True')))",
-			Message: "podFailurePolicy needs an Ignore rule on condition scav.dev/Reclaimed",
+			Expression: "has(object.spec.podFailurePolicy) && size(object.spec.podFailurePolicy.rules) > 0" +
+				" && object.spec.podFailurePolicy.rules[0].action == 'Ignore'" +
+				" && has(object.spec.podFailurePolicy.rules[0].onPodConditions)" +
+				" && object.spec.podFailurePolicy.rules[0].onPodConditions.exists(pc, pc.type == 'scav.dev/Reclaimed' && (!has(pc.status) || pc.status == 'True'))",
+			Message: "podFailurePolicy needs an Ignore rule on condition scav.dev/Reclaimed as its first rule",
 		},
 		{
 			ID:         "no-node-name",
@@ -124,9 +126,10 @@ func JobRules(slots map[string]types.Slot) []Rule {
 			Message:    "nodeName must not be set",
 		},
 		{
-			ID:         "no-scheduler",
-			Expression: "!has(" + ps + ".schedulerName) || " + ps + ".schedulerName in ['', 'default-scheduler']",
-			Message:    "schedulerName must not be set",
+			ID: "no-scheduler",
+			Expression: "(!has(" + ps + ".schedulerName) || " + ps + ".schedulerName in ['', 'default-scheduler'])" +
+				" && (!has(" + ps + ".priorityClassName) || " + ps + ".priorityClassName == '')",
+			Message: "schedulerName and priorityClassName must not be set",
 		},
 		{
 			ID: "no-scav-tolerations",
@@ -142,7 +145,7 @@ func JobRules(slots map[string]types.Slot) []Rule {
 		},
 		{
 			ID:         "no-privilege",
-			Expression: containers("!has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged"),
+			Expression: ps + ".containers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged)",
 			Message:    "containers must not be privileged",
 		},
 		{
@@ -153,7 +156,7 @@ func JobRules(slots map[string]types.Slot) []Rule {
 		},
 		{
 			ID:         "restricted",
-			Expression: containers(restricted),
+			Expression: ps + ".containers.all(c, " + restricted + ")",
 			Message:    "containers must run as non-root, drop ALL capabilities, refuse privilege escalation and use the RuntimeDefault seccomp profile",
 		},
 	}
@@ -179,25 +182,18 @@ func slotExpression(slots map[string]types.Slot, classMatch, classOf string) str
 	}
 	unpinned := "false"
 	if len(names) > 0 {
-		var smallest types.Slot
-		for i, n := range names {
-			s := slots[n]
-			if i == 0 || s.CPU.Cmp(smallest.CPU) < 0 {
-				smallest.CPU = s.CPU
-			}
-			if i == 0 || s.Memory.Cmp(smallest.Memory) < 0 {
-				smallest.Memory = s.Memory
-			}
-		}
-		unpinned = fits(smallest)
+		unpinned = fits(types.SmallestSlot(slots))
 	}
-	return podSpec + ".containers.all(c, " + hasLimits + " && 'cpu' in c.resources.limits && 'memory' in c.resources.limits && (" +
+	return "!has(" + podSpec + ".resources) && (!has(" + podSpec + ".resourceClaims) || size(" + podSpec + ".resourceClaims) == 0)" +
+		" && " + podSpec + ".containers.all(c, " + hasLimits + " && (!has(c.resources.claims) || size(c.resources.claims) == 0)" +
+		" && 'cpu' in c.resources.limits && 'memory' in c.resources.limits && (" +
 		classMatch + " ? (" + pinned + ") : (" + unpinned + ")))"
 }
 
 // usersOnly matches requests by people and their tools. The control plane's
 // own identities, Kueue and the Job controller among them, are not held to
-// the rules.
+// the rules. It also exempts service accounts in tenant namespaces, which hold
+// no RBAC today. A future RoleBinding to one would bypass these rules.
 func usersOnly() []any {
 	return []any{map[string]any{
 		"name":       "users-only",

@@ -336,3 +336,13 @@ func TestSmallestSlot(t *testing.T) {
 		t.Fatalf("smallest = cpu %s memory %s", s.CPU.String(), s.Memory.String())
 	}
 }
+
+func TestSmallestSlotOfMap(t *testing.T) {
+	s := SmallestSlot(map[string]Slot{
+		"a": {CPU: resource.MustParse("8"), Memory: resource.MustParse("64Gi")},
+		"b": {CPU: resource.MustParse("16"), Memory: resource.MustParse("32Gi")},
+	})
+	if s.CPU.Cmp(resource.MustParse("8")) != 0 || s.Memory.Cmp(resource.MustParse("32Gi")) != 0 {
+		t.Fatalf("smallest %v", s)
+	}
+}
