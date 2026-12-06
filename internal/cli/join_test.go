@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"encoding/pem"
 	"net/http"
@@ -121,7 +122,74 @@ func TestLeaveKeptFile(t *testing.T) {
 }
 
 // k3sKept is what leave says stays from k3s.
-const k3sKept = "kept /var/lib/rancher/k3s, the cni0 bridge and k3s's iptables chains. Remove them by hand if you won't run k3s again\n"
+const k3sKept = "kept the rest of /var/lib/rancher/k3s and k3s's iptables chains. Remove them by hand if you won't run k3s again\n"
+
+// k3sLeftovers puts k3s's node identity and the cni0 bridge under root, and
+// has join and leave delete the bridge there.
+func k3sLeftovers(t *testing.T, root string) {
+	t.Helper()
+	for _, p := range join.K3sIdentity {
+		full := filepath.Join(root, p)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(root, "sys/class/net", join.Bridge)
+	if err := os.MkdirAll(link, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	inner := joinOptions
+	joinOptions = func(o *join.Options) {
+		inner(o)
+		o.DeleteLink = func(_ context.Context, name string) error {
+			return os.Remove(filepath.Join(root, "sys/class/net", name))
+		}
+	}
+}
+
+func TestLeaveRemovesK3sIdentity(t *testing.T) {
+	root, srv, _ := joinMachine(t)
+	withStdin(t, "scav_TOKEN\n")
+	if code, _, errOut := run("join", "--server", srv.URL); code != 0 {
+		t.Fatalf("join: %s", errOut)
+	}
+	k3sLeftovers(t, root)
+	code, out, errOut := run("leave")
+	want := "removed k3s's node identity and the cni0 bridge\n" + k3sKept + "left, removed what join wrote\n"
+	if code != 0 || out != want {
+		t.Fatalf("exit %d, out %q, err %q", code, out, errOut)
+	}
+	if left := join.FindK3sLeftovers(join.Options{Root: root}); len(left.Files) != 0 || left.Bridge {
+		t.Fatalf("left %+v", left)
+	}
+}
+
+func TestJoinRefusesK3sLeftovers(t *testing.T) {
+	root, srv, _ := joinMachine(t)
+	k3sLeftovers(t, root)
+	withStdin(t, "scav_TOKEN\n")
+	code, out, errOut := run("join", "--server", srv.URL)
+	if code != 1 || out != "" || !strings.HasPrefix(errOut, "join failed: k3s's node identity from an earlier install is on this machine") ||
+		!strings.Contains(errOut, "--force-clean") {
+		t.Fatalf("exit %d, out %q, err %q", code, out, errOut)
+	}
+	if strings.ContainsAny(errOut, "–—") {
+		t.Fatalf("dash in %q", errOut)
+	}
+
+	withStdin(t, "scav_TOKEN\n")
+	code, out, errOut = run("join", "--server", srv.URL, "--force-clean")
+	want := "removed k3s's node identity and the cni0 bridge\njoined as scav-m1-1, waiting for approval\n"
+	if code != 0 || out != want {
+		t.Fatalf("exit %d, out %q, err %q", code, out, errOut)
+	}
+	if left := join.FindK3sLeftovers(join.Options{Root: root}); len(left.Files) != 0 || left.Bridge {
+		t.Fatalf("left %+v", left)
+	}
+}
 
 // A borrowed container leave cannot kill fails it, and leave says nothing
 // was removed.

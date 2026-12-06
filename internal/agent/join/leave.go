@@ -27,7 +27,7 @@ var ErrNotJoined = errors.New("this machine has not joined")
 // it returns ErrBorrowedRunning and changes nothing else. Then it tells the
 // server this install is leaving, and removes what install.json lists, newest
 // first, and join.json and the key last. It also removes the agent's DNAT rule
-// and tailnet state. A file that
+// and tailnet state, k3s's node identity and the pod bridge. A file that
 // changed since join wrote it is left in place and returned; join.json, the key
 // and the lock file are scav's own and go whatever they hold. It refuses while
 // the agent, or another join or leave, runs. When the server cannot be told it
@@ -74,6 +74,9 @@ func Leave(ctx context.Context, o Options) (kept []string, err error) {
 	clearServerState(o)
 	tellServer(ctx, o)
 	removeAgentState(ctx, o)
+	if err := cleanK3s(ctx, o); err != nil {
+		return nil, fmt.Errorf("%w, run scav leave again once that is fixed", err)
+	}
 
 	if lock.Created {
 		m.put(Entry{Kind: KindFile, Path: LockPath, SHA256: sum(nil)})
@@ -96,6 +99,9 @@ func recoverState(ctx context.Context, o Options) error {
 	clearServerState(o)
 	tellServer(ctx, o)
 	removeAgentState(ctx, o)
+	if err := cleanK3s(ctx, o); err != nil {
+		return err
+	}
 	for _, p := range []string{StatePath, IdentityPath} {
 		if err := os.Remove(o.path(p)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err

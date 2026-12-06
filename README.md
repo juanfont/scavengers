@@ -154,7 +154,9 @@ To take a machine out, stop the agent, then run `scav leave` as root. Leave refu
 
 Stopping the agent stops k3s, but borrowed containers keep running. Leave kills every process in the pods' cgroups with `cgroup.kill`, waits for them to empty, and checks through NVML that nothing borrowed is left on the GPU. When NVML does not open it checks the cgroups only and says so. If it cannot show the borrowed processes gone it fails with `leave failed: borrowed containers still running` and changes nothing.
 
-Then it tells the server, which deletes the node and expires the tailnet node, and removes what join wrote. k3s's data dir `/var/lib/rancher/k3s`, the `cni0` bridge and k3s's iptables chains stay. Remove them by hand if you won't run k3s again.
+Then it tells the server, which deletes the node and expires the tailnet node, and removes what join wrote. It also removes k3s's node identity, the certificates, keys and kubeconfigs in `/var/lib/rancher/k3s/agent` and `/etc/rancher/node/password`, and deletes the `cni0` bridge, so the machine can join again as a new node. The rest of `/var/lib/rancher/k3s`, images and containerd's data among it, and k3s's iptables chains stay. Remove them by hand if you won't run k3s again.
+
+Join refuses to start when it finds k3s's node identity and the machine has not joined, as after a manual k3s install. `scav join --force-clean` removes the identity and the bridge first.
 
 When leave cannot reach the server it says so and goes on. An admin then retires the machine with Retire on the portal's Machines page, or:
 

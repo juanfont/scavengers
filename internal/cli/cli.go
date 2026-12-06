@@ -32,12 +32,15 @@ const usage = `usage:
   scav reclaim --wait         take the machine back and wait until it is yours
   scav exec -- CMD [ARGS...]  take the machine, run CMD, then give it back
   scav release                give the machine back, lending again after the cooldown
-  scav join --server URL [--ca FILE] [--k3s PATH] [--hook PATH]
+  scav join --server URL [--ca FILE] [--k3s PATH] [--hook PATH] [--force-clean]
                               join a cluster (root), the token is read from stdin.
                               --ca adds CAs for the portal only. The agent checks
-                              Headscale's certificate against the system's roots
-  scav leave                  kill borrowed containers, leave the cluster and
-                              remove what join wrote (root, agent stopped)
+                              Headscale's certificate against the system's roots.
+                              --force-clean first removes k3s's node identity and
+                              the cni0 bridge left by an earlier install
+  scav leave                  kill borrowed containers, leave the cluster, remove
+                              what join wrote, k3s's node identity and the cni0
+                              bridge (root, agent stopped)
   scav agent [flags]          run the agent (root)
   scav hook                   OCI hook, reads the container state on stdin
 `

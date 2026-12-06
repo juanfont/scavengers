@@ -1,0 +1,116 @@
+package join
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// K3sIdentity are the files k3s v1.37.3's agent writes to sign in as its
+// node, from pkg/agent/config: the CAs it trusts, the client and serving
+// certificates with their keys, the kubeconfigs that use them, and the node
+// password the server checks the node name against. A new incarnation has a
+// new node name, and the server refuses the old certificates and password
+// for it, so leave removes them. Everything else under /var/lib/rancher/k3s
+// stays, images and containerd's data among it, so joining again pulls
+// nothing.
+//
+// Removing them also means an owner who leaves keeps no k3s client
+// certificate that still works. A retired machine that kept them is handled
+// by the server, which deletes the Node and never labels it.
+var K3sIdentity = []string{
+	"/var/lib/rancher/k3s/agent/client-ca.crt",
+	"/var/lib/rancher/k3s/agent/server-ca.crt",
+	"/var/lib/rancher/k3s/agent/client-kubelet.crt",
+	"/var/lib/rancher/k3s/agent/client-kubelet.key",
+	"/var/lib/rancher/k3s/agent/serving-kubelet.crt",
+	"/var/lib/rancher/k3s/agent/serving-kubelet.key",
+	"/var/lib/rancher/k3s/agent/client-kube-proxy.crt",
+	"/var/lib/rancher/k3s/agent/client-kube-proxy.key",
+	"/var/lib/rancher/k3s/agent/client-k3s-controller.crt",
+	"/var/lib/rancher/k3s/agent/client-k3s-controller.key",
+	"/var/lib/rancher/k3s/agent/kubelet.kubeconfig",
+	"/var/lib/rancher/k3s/agent/kubeproxy.kubeconfig",
+	"/var/lib/rancher/k3s/agent/k3scontroller.kubeconfig",
+	"/etc/rancher/node/password",
+}
+
+// Bridge is the pod bridge the island CNI makes. It keeps the old pod range
+// after leave, and pods on a new range cannot start on it.
+const Bridge = "cni0"
+
+// K3sLeftovers is what of k3s's node identity and the pod bridge is on the
+// machine.
+type K3sLeftovers struct {
+	Files  []string
+	Bridge bool
+}
+
+// FindK3sLeftovers reports which K3sIdentity files are there and whether the
+// bridge is.
+func FindK3sLeftovers(o Options) K3sLeftovers {
+	o = o.withDefaults()
+	var l K3sLeftovers
+	for _, p := range K3sIdentity {
+		if _, err := os.Lstat(o.path(p)); err == nil {
+			l.Files = append(l.Files, p)
+		}
+	}
+	l.Bridge = bridgeThere(o)
+	return l
+}
+
+func bridgeThere(o Options) bool {
+	_, err := os.Lstat(o.path("/sys/class/net/" + Bridge))
+	return err == nil
+}
+
+// cleanK3s removes the K3sIdentity files and deletes the bridge. A file or
+// bridge already gone is fine.
+func cleanK3s(ctx context.Context, o Options) error {
+	for _, p := range K3sIdentity {
+		full := o.path(p)
+		if err := os.Remove(full); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return fmt.Errorf("removing k3s's node identity: %w", err)
+		}
+		if err := syncDir(filepath.Dir(full)); err != nil {
+			return err
+		}
+	}
+	if !bridgeThere(o) {
+		return nil
+	}
+	if err := o.DeleteLink(ctx, Bridge); err != nil && bridgeThere(o) {
+		return fmt.Errorf("deleting the %s bridge: %w", Bridge, err)
+	}
+	return nil
+}
+
+// refuseK3sLeftovers refuses k3s's node identity left by an older leave or a
+// manual install. join.json is not there when this runs.
+func refuseK3sLeftovers(o Options) error {
+	l := FindK3sLeftovers(o)
+	if len(l.Files) == 0 {
+		return nil
+	}
+	return fmt.Errorf("k3s's node identity from an earlier install is on this machine, at %s. The server refuses it for a new node. Run scav join with --force-clean to remove it and the %s bridge first",
+		strings.Join(l.Files, ", "), Bridge)
+}
+
+// ipLinkDelete deletes a network link with ip.
+func ipLinkDelete(ctx context.Context, name string) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ip", "link", "delete", name).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("ip link delete %s: %w: %s", name, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}

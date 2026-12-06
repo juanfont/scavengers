@@ -5,7 +5,8 @@
 // tells the server and removes exactly what join wrote. Both run as root on
 // someone's machine, so join records every file, symlink and directory it
 // creates in /var/lib/scav/install.json before creating it, and leave removes
-// only what that file lists.
+// only what that file lists, and k3s's node identity and the pod bridge,
+// named in K3sIdentity and Bridge.
 //
 // Files join writes:
 //
@@ -133,6 +134,12 @@ type Options struct {
 	// KillWait bounds how long leave waits for the pods' cgroups to empty.
 	// Default 10 s.
 	KillWait time.Duration
+	// DeleteLink deletes a network link. Leave deletes the pod bridge with
+	// it. Default runs ip link delete.
+	DeleteLink func(ctx context.Context, name string) error
+	// ForceClean lets join start over k3s's node identity from an earlier
+	// install, removing it and the pod bridge first.
+	ForceClean bool
 }
 
 func (o Options) withDefaults() Options {
@@ -162,6 +169,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.KillWait == 0 {
 		o.KillWait = 10 * time.Second
+	}
+	if o.DeleteLink == nil {
+		o.DeleteLink = ipLinkDelete
 	}
 	return o
 }
@@ -307,6 +317,11 @@ func Join(ctx context.Context, o Options, readToken func() (string, error)) (Sta
 			return State{}, w.halfJoined(err)
 		}
 	}
+	if o.ForceClean {
+		if err := cleanK3s(ctx, o); err != nil {
+			return State{}, w.halfJoined(err)
+		}
+	}
 	st, err := w.join(ctx, tok, pub, priv)
 	if err != nil {
 		return State{}, w.halfJoined(err)
@@ -318,8 +333,9 @@ func Join(ctx context.Context, o Options, readToken func() (string, error)) (Sta
 }
 
 // Preflight checks the machine before join changes anything: a valid server
-// address, cgroup v2, the pinned k3s, not joined already, and no file in the
-// way that join did not write. It returns install.json as it stands, empty if
+// address, cgroup v2, the pinned k3s, not joined already, no k3s node identity
+// left from an earlier install unless ForceClean, and no file in the way that
+// join did not write. It returns install.json as it stands, empty if
 // there is none.
 func Preflight(ctx context.Context, o Options) (Manifest, error) {
 	o = o.withDefaults()
@@ -347,6 +363,11 @@ func Preflight(ctx context.Context, o Options) (Manifest, error) {
 		return Manifest{}, errors.New("this machine has joined already, run scav leave first")
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Manifest{}, err
+	}
+	if !o.ForceClean {
+		if err := refuseK3sLeftovers(o); err != nil {
+			return Manifest{}, err
+		}
 	}
 	m, err := LoadManifest(o.path(ManifestPath))
 	if errors.Is(err, os.ErrNotExist) {

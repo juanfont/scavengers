@@ -36,6 +36,7 @@ func joinCmd(args []string, stdout, stderr io.Writer) int {
 	k3s := fs.String("k3s", join.DefaultK3s, "k3s binary")
 	ca := fs.String("ca", "", "PEM file of CAs to trust for the portal, on top of the system's. The agent's tailnet node checks Headscale against the system's roots only")
 	hook := fs.String("hook", join.DefaultHookPath, "where scav is installed, run by the base spec as the OCI hook")
+	forceClean := fs.Bool("force-clean", false, "remove k3s's node identity and the cni0 bridge left by an earlier install first")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *server == "" {
 		return badUsage(stderr)
 	}
@@ -48,8 +49,12 @@ func joinCmd(args []string, stdout, stderr io.Writer) int {
 		}
 		*ca = abs
 	}
-	o := join.Options{ServerURL: *server, K3s: *k3s, HookPath: *hook, CAFile: *ca, Stderr: stderr}
+	o := join.Options{ServerURL: *server, K3s: *k3s, HookPath: *hook, CAFile: *ca, Stderr: stderr, ForceClean: *forceClean}
 	joinOptions(&o)
+	var found join.K3sLeftovers
+	if o.ForceClean {
+		found = join.FindK3sLeftovers(o)
+	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -57,6 +62,9 @@ func joinCmd(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "join failed: %v\n", err)
 		return 1
+	}
+	if msg := removedK3s(found); msg != "" {
+		fmt.Fprintln(stdout, msg)
 	}
 	fmt.Fprintf(stdout, "joined as %s, waiting for approval\n", st.NodeName)
 	return 0
@@ -94,6 +102,7 @@ func leaveCmd(args []string, stdout, stderr io.Writer) int {
 		o.GPU = g
 	}
 	joinOptions(&o)
+	found := join.FindK3sLeftovers(o)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -108,11 +117,29 @@ func leaveCmd(args []string, stdout, stderr io.Writer) int {
 	if join.AgentStateKept(o) {
 		fmt.Fprintf(stdout, "kept %s, the agent's own state. Remove it if you won't run scav again\n", join.AgentStatePath)
 	}
-	fmt.Fprintln(stdout, "kept /var/lib/rancher/k3s, the cni0 bridge and k3s's iptables chains. Remove them by hand if you won't run k3s again")
+	if msg := removedK3s(found); msg != "" {
+		fmt.Fprintln(stdout, msg)
+	}
+	fmt.Fprintln(stdout, "kept the rest of /var/lib/rancher/k3s and k3s's iptables chains. Remove them by hand if you won't run k3s again")
 	if len(kept) > 0 {
 		fmt.Fprintln(stdout, "left, removed what join wrote except what is listed above")
 	} else {
 		fmt.Fprintln(stdout, "left, removed what join wrote")
 	}
 	return 0
+}
+
+// removedK3s says which of k3s's node identity and the bridge were removed.
+// join and leave fail when they cannot remove them, so what was found before
+// is what went.
+func removedK3s(l join.K3sLeftovers) string {
+	switch {
+	case len(l.Files) > 0 && l.Bridge:
+		return "removed k3s's node identity and the " + join.Bridge + " bridge"
+	case len(l.Files) > 0:
+		return "removed k3s's node identity"
+	case l.Bridge:
+		return "removed the " + join.Bridge + " bridge"
+	}
+	return ""
 }
