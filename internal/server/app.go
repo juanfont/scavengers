@@ -217,6 +217,7 @@ func (a *App) Run(ctx context.Context) (err error) {
 
 	authzLn, err := net.Listen("tcp", a.config.K3s.AuthzListen)
 	if err != nil {
+		_ = ln.Close()
 		return fmt.Errorf("authorization webhook: %w", err)
 	}
 	authzSrv := &http.Server{Handler: authz.Handler(store, log.Logger), ReadHeaderTimeout: 5 * time.Second}

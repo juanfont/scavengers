@@ -386,7 +386,7 @@ func validateTailnet() string {
 	if viper.GetString("k3s.runtime_handler") == "" {
 		errorText += "k3s.runtime_handler must not be empty\n"
 	}
-	if !loopbackAddr(viper.GetString("k3s.authz_listen")) {
+	if !LoopbackAddr(viper.GetString("k3s.authz_listen")) {
 		errorText += "k3s.authz_listen must be a loopback address with a port, like 127.0.0.1:7445\n"
 	}
 	for _, raw := range viper.GetStringSlice("tenant.egress_cidrs") {
@@ -397,8 +397,8 @@ func validateTailnet() string {
 	return errorText
 }
 
-// loopbackAddr reports whether addr is host:port with a loopback IP.
-func loopbackAddr(addr string) bool {
+// LoopbackAddr reports whether addr is host:port with a loopback IP.
+func LoopbackAddr(addr string) bool {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil || port == "" {
 		return false

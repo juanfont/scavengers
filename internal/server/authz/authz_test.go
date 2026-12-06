@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -38,7 +39,6 @@ func imp(resource, name string) string {
 }
 
 func TestHandler(t *testing.T) {
-	const n = "system:node:scav-m1-1"
 	const node = "scav-abcdefgh-1"
 	tests := []struct {
 		name       string
@@ -61,7 +61,7 @@ func TestHandler(t *testing.T) {
 		{name: "server node", user: "system:node:srv1"},
 		{name: "server named like a node", user: "system:node:scav-it-srv"},
 		{name: "bad alphabet", user: "system:node:scav-abcdef18-1"},
-		{name: "not a node", user: n + "x", attrs: ""},
+		{name: "node name outside the incarnation format", user: "system:node:scav-m1-1"},
 		{name: "impersonate oidc user", user: ProxyUser, attrs: imp("users", "oidc:a@x")},
 		{name: "impersonate controller", user: ProxyUser, attrs: imp("users", "system:kube-controller-manager"), denied: true, reason: proxyDenied},
 		{name: "impersonate team", user: ProxyUser, attrs: imp("groups", "scav:team-a")},
@@ -69,6 +69,8 @@ func TestHandler(t *testing.T) {
 		{name: "impersonate uids", user: ProxyUser, attrs: imp("uids", "x"), denied: true, reason: proxyDenied},
 		{name: "impersonate extras", user: ProxyUser, attrs: imp("userextras/scopes", "x"), denied: true, reason: proxyDenied},
 		{name: "impersonate with group", user: ProxyUser, attrs: `{"verb":"impersonate","group":"x","resource":"users","name":"oidc:a"}`, denied: true, reason: proxyDenied},
+		{name: "constrained impersonate", user: ProxyUser, attrs: `{"verb":"impersonate:user-info","resource":"users","name":"oidc:a"}`, denied: true, reason: proxyDenied},
+		{name: "impersonate-on", user: ProxyUser, attrs: `{"verb":"impersonate-on:user-info:list","resource":"pods","name":"x"}`, denied: true, reason: proxyDenied},
 		{name: "proxy get", user: ProxyUser, attrs: `{"verb":"get","resource":"pods"}`},
 		{name: "proxy non-resource", user: ProxyUser},
 		{name: "other user impersonating", user: "someone", attrs: imp("groups", "system:masters")},
@@ -120,50 +122,46 @@ func TestHandlerBadBody(t *testing.T) {
 }
 
 func TestK3sFiles(t *testing.T) {
-	authzYAML, kubeYAML := K3sFiles("127.0.0.1:7445")
-	var cfg struct {
-		APIVersion  string `json:"apiVersion"`
-		Kind        string `json:"kind"`
-		Authorizers []struct {
-			Type    string `json:"type"`
-			Name    string `json:"name"`
-			Webhook struct {
-				Timeout, FailurePolicy, AuthorizedTTL, UnauthorizedTTL string
-				SubjectAccessReviewVersion                             string `json:"subjectAccessReviewVersion"`
-				MatchConditionSARVersion                               string `json:"matchConditionSubjectAccessReviewVersion"`
-				MatchConditions                                        []struct{ Expression string }
-				ConnectionInfo                                         struct{ Type, KubeConfigFile string }
-			} `json:"webhook"`
-		} `json:"authorizers"`
-	}
+	const path = "/tmp/a: #b/authz-kubeconfig.yaml"
+	authzYAML, kubeYAML := K3sFiles("127.0.0.1:7445", path)
+	var cfg map[string]any
 	if err := yaml.Unmarshal(authzYAML, &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.APIVersion != "apiserver.config.k8s.io/v1" || cfg.Kind != "AuthorizationConfiguration" {
-		t.Fatalf("header %q %q", cfg.APIVersion, cfg.Kind)
+	if cfg["apiVersion"] != "apiserver.config.k8s.io/v1" || cfg["kind"] != "AuthorizationConfiguration" {
+		t.Fatalf("header %v", cfg)
 	}
+	auths := cfg["authorizers"].([]any)
 	var order []string
-	for _, a := range cfg.Authorizers {
-		order = append(order, a.Name)
+	for _, a := range auths {
+		order = append(order, a.(map[string]any)["name"].(string))
 	}
 	if strings.Join(order, ",") != "scav-nodes,scav-proxy,node,rbac" {
 		t.Fatalf("order %v", order)
 	}
-	if cfg.Authorizers[2].Type != "Node" || cfg.Authorizers[3].Type != "RBAC" {
-		t.Fatalf("types %+v", cfg.Authorizers)
+	for i, typ := range []string{"Webhook", "Webhook", "Node", "RBAC"} {
+		if auths[i].(map[string]any)["type"] != typ {
+			t.Fatalf("authorizer %d type %v", i, auths[i])
+		}
 	}
 	want := []struct{ policy, expr string }{
 		{"NoOpinion", "'system:nodes' in request.groups"},
 		{"Deny", "request.user == 'system:serviceaccount:kube-system:scav-proxy'"},
 	}
 	for i, w := range want {
-		a := cfg.Authorizers[i]
-		wh := a.Webhook
-		if a.Type != "Webhook" || wh.FailurePolicy != w.policy || wh.AuthorizedTTL != "30s" || wh.UnauthorizedTTL != "5s" ||
-			wh.Timeout != "3s" || wh.SubjectAccessReviewVersion != "v1" || wh.MatchConditionSARVersion != "v1" ||
-			len(wh.MatchConditions) != 1 || wh.MatchConditions[0].Expression != w.expr ||
-			wh.ConnectionInfo.Type != "KubeConfigFile" || wh.ConnectionInfo.KubeConfigFile == "" {
-			t.Fatalf("authorizer %d: %+v", i, a)
+		wh := auths[i].(map[string]any)["webhook"].(map[string]any)
+		exp := map[string]any{
+			"timeout":                    "3s",
+			"subjectAccessReviewVersion": "v1",
+			"matchConditionSubjectAccessReviewVersion": "v1",
+			"failurePolicy":   w.policy,
+			"authorizedTTL":   "30s",
+			"unauthorizedTTL": "5s",
+			"connectionInfo":  map[string]any{"type": "KubeConfigFile", "kubeConfigFile": path},
+			"matchConditions": []any{map[string]any{"expression": w.expr}},
+		}
+		if !reflect.DeepEqual(wh, exp) {
+			t.Fatalf("webhook %d:\n got %v\nwant %v", i, wh, exp)
 		}
 	}
 	var kc struct {

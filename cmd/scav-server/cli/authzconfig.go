@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/juanfont/scavengers/internal/server/authz"
+	"github.com/juanfont/scavengers/internal/server/types"
 	"github.com/spf13/cobra"
 )
 
@@ -40,6 +40,9 @@ func runAuthzConfig(cmd *cobra.Command, args []string) error {
 	if authzConfigFlags.dir == "" {
 		return errors.New("authz-config needs --dir")
 	}
+	if !types.LoopbackAddr(authzConfigFlags.listen) {
+		return errors.New("--listen must be a loopback address with a port, like 127.0.0.1:7445")
+	}
 	dir, err := filepath.Abs(authzConfigFlags.dir)
 	if err != nil {
 		return err
@@ -47,9 +50,8 @@ func runAuthzConfig(cmd *cobra.Command, args []string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	authzYAML, kubeYAML := authz.K3sFiles(authzConfigFlags.listen)
 	kubePath := filepath.Join(dir, "authz-kubeconfig.yaml")
-	authzYAML = []byte(strings.ReplaceAll(string(authzYAML), authz.KubeconfigPlaceholder, kubePath))
+	authzYAML, kubeYAML := authz.K3sFiles(authzConfigFlags.listen, kubePath)
 	authzPath := filepath.Join(dir, "authz.yaml")
 	for path, data := range map[string][]byte{authzPath: authzYAML, kubePath: kubeYAML} {
 		if err := writeFile(path, data); err != nil {

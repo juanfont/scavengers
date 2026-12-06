@@ -110,8 +110,13 @@ func (h *handler) node(ctx context.Context, name string) status {
 
 func (h *handler) proxy(req review) status {
 	ra := req.Spec.ResourceAttributes
-	if ra == nil || ra.Verb != "impersonate" {
+	if ra == nil || !strings.HasPrefix(ra.Verb, "impersonate") {
 		return status{}
+	}
+	// Constrained impersonation verbs name a target resource, not users or
+	// groups, so the proxy gets none of them.
+	if ra.Verb != "impersonate" {
+		return deny(proxyDenied)
 	}
 	switch {
 	case ra.Group == "" && ra.Resource == "users" && strings.HasPrefix(ra.Name, "oidc:"):
