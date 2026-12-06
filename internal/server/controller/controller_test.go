@@ -414,6 +414,30 @@ func TestClassNotConfiguredLendsNothing(t *testing.T) {
 	}
 }
 
+func TestUnreconciledWorkLendsNothing(t *testing.T) {
+	h := newHarness(t)
+	h.now = t0.Add(time.Minute)
+	h.addMachine("n1", "team-a")
+	// After a long silence the agent reports lending with this hold until it
+	// has reconciled.
+	inc := h.store.incs["n1"]
+	h.reports.mu.Lock()
+	h.reports.seen[inc.ID] = agentapi.Seen{
+		Report:      joinproto.Report{NodeName: "n1", Phase: "lending", Holds: []string{"unreconciled-work"}, GPUs: 1},
+		At:          h.now,
+		Incarnation: inc,
+	}
+	h.reports.mu.Unlock()
+	h.renew("n1")
+	h.at(time.Minute)
+	if q := h.gpuQuota("team-a", classes[0]); q != "0" {
+		t.Fatalf("quota %s from a machine with unreconciled work", q)
+	}
+	if !h.held("n1") {
+		t.Fatal("node with unreconciled work not tainted")
+	}
+}
+
 func TestRetiredSinceReportLendsNothing(t *testing.T) {
 	h := newHarness(t)
 	h.now = t0.Add(time.Minute)

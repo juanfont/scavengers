@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/juanfont/scavengers/internal/agent/state"
 	"github.com/juanfont/scavengers/internal/server/enrol"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -59,6 +60,7 @@ func TestLending(t *testing.T) {
 		{"quarantined", func(v *MachineView) { v.Phase = "quarantined" }, false, "quarantined"},
 		{"cooldown", func(v *MachineView) { v.Phase = "cooldown" }, false, "cooldown"},
 		{"empty phase", func(v *MachineView) { v.Phase = "" }, false, "unknown phase"},
+		{"unreconciled work", func(v *MachineView) { v.Holds = []string{"unreconciled-work"} }, false, "unreconciled work"},
 		{"no node", func(v *MachineView) { v.NodeFound = false; v.NodeReady = false }, false, "no node"},
 		{"node not ready", func(v *MachineView) { v.NodeReady = false }, false, "node not ready"},
 		{"no lease", func(v *MachineView) { v.LeaseRenewed = time.Time{} }, false, "no lease"},
@@ -127,5 +129,11 @@ func TestQuotaGPUsCappedByNode(t *testing.T) {
 	plain.Allocatable = corev1.ResourceList{}
 	if q := QuotaFrom([]MachineView{plain}, t0); q["team-a"]["rtx4090-24g"].GPUs != 4 {
 		t.Fatalf("GPUs %d with no allocatable entry, want 4", q["team-a"]["rtx4090-24g"].GPUs)
+	}
+}
+
+func TestUnreconciledHoldMatchesAgent(t *testing.T) {
+	if holdUnreconciled != string(state.UnreconciledWork) {
+		t.Fatalf("controller looks for %q, agent reports %q", holdUnreconciled, state.UnreconciledWork)
 	}
 }

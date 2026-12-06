@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"slices"
 	"time"
 
 	"github.com/juanfont/scavengers/internal/server/enrol"
@@ -14,7 +15,10 @@ const (
 	LeaseFresh = 40 * time.Second
 
 	phaseLending = "lending"
-	resourceGPU  = corev1.ResourceName("nvidia.com/gpu")
+	// holdUnreconciled is the hold the agent reports, with phase lending,
+	// until it has reconciled after a long silence.
+	holdUnreconciled = "unreconciled-work"
+	resourceGPU      = corev1.ResourceName("nvidia.com/gpu")
 )
 
 // MachineView is what the controller knows of one bound Node at one moment.
@@ -71,6 +75,10 @@ func Lending(m MachineView, now time.Time) (bool, string) {
 		return false, "admin hold"
 	case m.ReportAt.IsZero() || now.Sub(m.ReportAt) > ReportFresh:
 		return false, "no fresh report"
+	case slices.Contains(m.Holds, holdUnreconciled):
+		// Pods bound while the agent was silent may not be on the server's
+		// list yet. Lending now could get them killed as orphans.
+		return false, "unreconciled work"
 	case m.Phase == "":
 		return false, "unknown phase"
 	case m.Phase != phaseLending:
