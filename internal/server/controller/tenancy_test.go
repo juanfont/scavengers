@@ -2,14 +2,18 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"net/netip"
 	"reflect"
 	"slices"
 	"testing"
 
 	"github.com/juanfont/scavengers/internal/server/types"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stesting "k8s.io/client-go/testing"
 )
 
@@ -34,7 +38,7 @@ func field(t *testing.T, o *unstructured.Unstructured, path ...string) any {
 }
 
 func TestTenancyObjects(t *testing.T) {
-	egress := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}
+	egress := []netip.Prefix{netip.MustParsePrefix("192.168.0.0/16")}
 	cluster, namespaced := TenancyObjects(teams, "nvidia", egress)
 
 	role := find(t, cluster, "ClusterRole", "", "scav-tenant")
@@ -75,10 +79,15 @@ func TestTenancyObjects(t *testing.T) {
 		}
 		eg := find(t, namespaced, "NetworkPolicy", team, "scav-egress")
 		wantEg := []any{
-			map[string]any{"ports": []any{
-				map[string]any{"protocol": "UDP", "port": int64(53)},
-				map[string]any{"protocol": "TCP", "port": int64(53)}}},
-			map[string]any{"to": []any{map[string]any{"ipBlock": map[string]any{"cidr": "10.0.0.0/8"}}}},
+			map[string]any{
+				"to": []any{
+					map[string]any{"ipBlock": map[string]any{"cidr": "10.40.0.0/13"}},
+					map[string]any{"ipBlock": map[string]any{"cidr": "10.39.255.0/24"}},
+				},
+				"ports": []any{
+					map[string]any{"protocol": "UDP", "port": int64(53)},
+					map[string]any{"protocol": "TCP", "port": int64(53)}}},
+			map[string]any{"to": []any{map[string]any{"ipBlock": map[string]any{"cidr": "192.168.0.0/16"}}}},
 		}
 		if got := field(t, eg, "spec", "egress"); !reflect.DeepEqual(got, any(wantEg)) {
 			t.Fatalf("egress %v", got)
@@ -170,6 +179,99 @@ func TestApplyOrder(t *testing.T) {
 	for _, r := range []string{"rolebindings", "networkpolicies"} {
 		if firstOf(r) < 0 || firstOf(r) < lastOf("namespaces") {
 			t.Fatalf("%s not applied after the namespaces: %v", r, order)
+		}
+	}
+}
+
+func TestImpersonateNoTeams(t *testing.T) {
+	// An empty resourceNames list means every name, so no teams must mean
+	// no rule on groups at all.
+	cluster, _ := TenancyObjects(nil, "nvidia", nil)
+	imp := find(t, cluster, "ClusterRole", "", "scav-impersonate")
+	rules := field(t, imp, "rules").([]any)
+	if len(rules) != 1 {
+		t.Fatalf("rules %v, want only the users rule", rules)
+	}
+	for _, r := range rules {
+		if res := r.(map[string]any)["resources"]; !reflect.DeepEqual(res, any([]any{"users"})) {
+			t.Fatalf("rule on %v with no teams", res)
+		}
+	}
+}
+
+func TestRemovedTeamLeavesImpersonation(t *testing.T) {
+	groups := func(ts []types.Team) any {
+		cluster, _ := TenancyObjects(ts, "nvidia", nil)
+		imp := find(t, cluster, "ClusterRole", "", "scav-impersonate")
+		return field(t, imp, "rules").([]any)[1].(map[string]any)["resourceNames"]
+	}
+	if got := groups(teams); !reflect.DeepEqual(got, any([]any{"scav:team-a", "scav:team-b"})) {
+		t.Fatalf("both teams: %v", got)
+	}
+	if got := groups(teams[:1]); !reflect.DeepEqual(got, any([]any{"scav:team-a"})) {
+		t.Fatalf("after removing team-b: %v", got)
+	}
+}
+
+func rcObject(handler string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "node.k8s.io/v1", "kind": "RuntimeClass",
+		"metadata": map[string]any{"name": "scav"}, "handler": handler,
+	}}
+}
+
+func TestRuntimeHandlerChangeRecreates(t *testing.T) {
+	ctx := context.Background()
+	dyn := fakeDyn()
+	if _, err := dyn.Resource(runtimeClassGVR).Create(ctx, rcObject("nvidia"), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// The API server refuses to change a handler.
+	dyn.PrependReactor("patch", "runtimeclasses", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		cur, err := dyn.Tracker().Get(runtimeClassGVR, "", "scav")
+		if err == nil && cur.(*unstructured.Unstructured).Object["handler"] != "runc" {
+			var o unstructured.Unstructured
+			_ = json.Unmarshal(a.(k8stesting.PatchAction).GetPatch(), &o.Object)
+			if o.Object["handler"] != cur.(*unstructured.Unstructured).Object["handler"] {
+				return true, nil, apierrors.NewInvalid(schema.GroupKind{Group: "node.k8s.io", Kind: "RuntimeClass"}, "scav", nil)
+			}
+		}
+		return false, nil, nil
+	})
+	d := KueueObjects(teams, classes, testQuota(), false)
+	d.Cluster, d.Namespaced = TenancyObjects(teams, "runc", nil)
+	if err := ApplyKueue(ctx, dyn, d); err != nil {
+		t.Fatal(err)
+	}
+	got, err := dyn.Resource(runtimeClassGVR).Get(ctx, "scav", metav1.GetOptions{})
+	if err != nil || got.Object["handler"] != "runc" {
+		t.Fatalf("runtime class %v %v", got, err)
+	}
+}
+
+func TestRuntimeClassFailureDoesNotStopTheRest(t *testing.T) {
+	ctx := context.Background()
+	dyn := fakeDyn()
+	dyn.PrependReactor("patch", "runtimeclasses", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewInvalid(schema.GroupKind{Group: "node.k8s.io", Kind: "RuntimeClass"}, "scav", nil)
+	})
+	d := KueueObjects(teams, classes, testQuota(), false)
+	d.Cluster, d.Namespaced = TenancyObjects(teams, "runc", nil)
+	if err := ApplyKueue(ctx, dyn, d); err == nil {
+		t.Fatal("the runtime class error was swallowed")
+	}
+	for _, c := range []struct {
+		gvr  schema.GroupVersionResource
+		ns   string
+		name string
+	}{
+		{clusterQueueGVR, "", "team-a"},
+		{namespaceGVR, "", "team-b"},
+		{localQueueGVR, "team-a", "default"},
+		{roleBindingGVR, "team-a", "scav-tenant"},
+	} {
+		if _, err := dyn.Resource(c.gvr).Namespace(c.ns).Get(ctx, c.name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("%s %s not applied: %v", c.gvr.Resource, c.name, err)
 		}
 	}
 }

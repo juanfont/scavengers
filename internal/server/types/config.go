@@ -91,7 +91,7 @@ type Slot struct {
 
 // TenantConfig is what tenant pods may reach.
 type TenantConfig struct {
-	// EgressCIDRs are the ranges a tenant pod may reach besides the internet.
+	// EgressCIDRs are the ranges a tenant pod may reach besides DNS.
 	EgressCIDRs []netip.Prefix
 }
 

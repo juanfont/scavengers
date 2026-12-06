@@ -5,9 +5,11 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/juanfont/scavengers/internal/server/types"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -217,9 +219,12 @@ func StaleClusterQueues(ctx context.Context, dyn dynamic.Interface, teams []type
 // cluster queues, namespaces, namespaced objects, local queues. It never
 // deletes anything.
 func ApplyKueue(ctx context.Context, dyn dynamic.Interface, d Desired) error {
+	// A refused cluster object, as a changed RuntimeClass handler can be,
+	// must not stop quota and holds, so its error waits until the end.
+	var errs []error
 	for _, o := range d.Cluster {
 		if err := applyKind(ctx, dyn, o); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	for _, s := range []struct {
@@ -246,7 +251,7 @@ func ApplyKueue(ctx context.Context, dyn dynamic.Interface, d Desired) error {
 			return err
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func applyKind(ctx context.Context, dyn dynamic.Interface, o *unstructured.Unstructured) error {
@@ -254,5 +259,30 @@ func applyKind(ctx context.Context, dyn dynamic.Interface, o *unstructured.Unstr
 	if err != nil {
 		return err
 	}
+	if gvr == runtimeClassGVR {
+		if err := replaceStaleRuntimeClass(ctx, dyn, o); err != nil {
+			return err
+		}
+	}
 	return apply(ctx, dyn, gvr, o)
+}
+
+// replaceStaleRuntimeClass deletes the RuntimeClass when its handler differs
+// from o's, as the API server refuses to change it in place.
+func replaceStaleRuntimeClass(ctx context.Context, dyn dynamic.Interface, o *unstructured.Unstructured) error {
+	cur, err := dyn.Resource(runtimeClassGVR).Get(ctx, o.GetName(), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get runtimeclass %s: %w", o.GetName(), err)
+	}
+	if cur.Object["handler"] == o.Object["handler"] {
+		return nil
+	}
+	err = dyn.Resource(runtimeClassGVR).Delete(ctx, o.GetName(), metav1.DeleteOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete runtimeclass %s: %w", o.GetName(), err)
+	}
+	return nil
 }

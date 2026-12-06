@@ -5,6 +5,8 @@ import (
 	"net/netip"
 	"slices"
 
+	"github.com/juanfont/scavengers/internal/server/enrol"
+
 	"github.com/juanfont/scavengers/internal/server/types"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -69,6 +71,18 @@ func TenancyObjects(teams []types.Team, runtimeHandler string, egress []netip.Pr
 	}
 	slices.Sort(groups)
 
+	impersonateRules := []any{rule([]string{""}, []string{"users"}, []string{"impersonate"})}
+	// An empty resourceNames list means every name, so with no teams there
+	// is no rule on groups at all.
+	if len(groups) > 0 {
+		impersonateRules = append(impersonateRules, map[string]any{
+			"apiGroups":     strs(""),
+			"resources":     strs("groups"),
+			"verbs":         strs("impersonate"),
+			"resourceNames": strs(groups...),
+		})
+	}
+
 	all := []string{"get", "list", "watch", "create", "update", "patch", "delete", "deletecollection"}
 	cluster = append(cluster,
 		&unstructured.Unstructured{Object: map[string]any{
@@ -95,15 +109,7 @@ func TenancyObjects(teams []types.Team, runtimeHandler string, egress []netip.Pr
 			"apiVersion": rbacAPI,
 			"kind":       "ClusterRole",
 			"metadata":   meta(impersonator, ""),
-			"rules": []any{
-				rule([]string{""}, []string{"users"}, []string{"impersonate"}),
-				map[string]any{
-					"apiGroups":     strs(""),
-					"resources":     strs("groups"),
-					"verbs":         strs("impersonate"),
-					"resourceNames": strs(groups...),
-				},
-			},
+			"rules":      impersonateRules,
 		}},
 		&unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": rbacAPI,
@@ -157,8 +163,18 @@ func TenancyObjects(teams []types.Team, runtimeHandler string, egress []netip.Pr
 	return cluster, namespaced
 }
 
+// ServerPodCIDR is the range of the server node's own pods, outside the pool
+// agents draw from. CoreDNS runs there. The README tells operators to use it.
+var ServerPodCIDR = netip.MustParsePrefix("10.39.255.0/24")
+
+// egressRules lets a tenant pod ask DNS of the pod ranges only, which hold
+// CoreDNS and a node's own resolver, so port 53 is no tunnel out.
 func egressRules(egress []netip.Prefix) []any {
 	rules := []any{map[string]any{
+		"to": []any{
+			map[string]any{"ipBlock": map[string]any{"cidr": enrol.ClusterCIDR.String()}},
+			map[string]any{"ipBlock": map[string]any{"cidr": ServerPodCIDR.String()}},
+		},
 		"ports": []any{
 			map[string]any{"protocol": "UDP", "port": int64(53)},
 			map[string]any{"protocol": "TCP", "port": int64(53)},
