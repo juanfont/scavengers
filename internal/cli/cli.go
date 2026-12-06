@@ -32,8 +32,11 @@ const usage = `usage:
   scav exec -- CMD [ARGS...]  take the machine, run CMD, then give it back
   scav release                give the machine back, lending again in 10 minutes
   scav join --server URL [--ca FILE] [--k3s PATH] [--hook PATH]
-                              join a cluster (root), the token is read from stdin
-  scav leave                  leave the cluster and remove what join wrote (root)
+                              join a cluster (root), the token is read from stdin.
+                              --ca adds CAs for the portal only. The agent checks
+                              Headscale's certificate against the system's roots
+  scav leave                  kill borrowed containers, leave the cluster and
+                              remove what join wrote (root, agent stopped)
   scav agent [flags]          run the agent (root)
   scav hook                   OCI hook, reads the container state on stdin
 `
