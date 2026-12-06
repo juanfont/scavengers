@@ -654,11 +654,18 @@ func TestApprove(t *testing.T) {
 func TestApproveRetiredMachine(t *testing.T) {
 	h := newHarness(t)
 	m, _ := h.machine(t)
-	if _, err := h.enrolNew(t, m.ID); err != nil {
+	resp, err := h.enrolNew(t, m.ID)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if inc, err := h.store.IncarnationByNode(context.Background(), resp.NodeName); err != nil || inc.MachineRetired {
+		t.Fatalf("before retiring: %+v %v", inc, err)
 	}
 	if _, err := h.db.DB().Exec("UPDATE machines SET retired_at = ? WHERE id = ?", h.now, m.ID); err != nil {
 		t.Fatal(err)
+	}
+	if inc, err := h.store.IncarnationByNode(context.Background(), resp.NodeName); err != nil || !inc.MachineRetired {
+		t.Fatalf("after retiring: %+v %v", inc, err)
 	}
 	if _, err := h.store.Approve(context.Background(), m.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("approving on a retired machine: %v", err)

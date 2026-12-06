@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,7 +18,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/juanfont/scavengers/internal/joinproto"
 	"github.com/juanfont/scavengers/internal/server/database"
@@ -483,4 +487,104 @@ func TestDeleteBootstrapToken(t *testing.T) {
 
 func TestBootstrapAdapter(t *testing.T) {
 	var _ enrol.BootstrapTokens = (*Tokens)(nil)
+}
+
+// lastApply returns the body of the binder's most recent apply patch on node.
+func (h *harness) lastApply(t *testing.T, node string) map[string]any {
+	t.Helper()
+	acts := h.client.Actions()
+	for i := len(acts) - 1; i >= 0; i-- {
+		p, ok := acts[i].(k8stesting.PatchAction)
+		if !ok || p.GetPatchType() != types.ApplyPatchType || p.GetName() != node {
+			continue
+		}
+		var body map[string]any
+		if err := json.Unmarshal(p.GetPatch(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	t.Fatalf("no apply patch on %s", node)
+	return nil
+}
+
+// After the first apply scav-server owns the pod range. A later apply that left
+// it out would ask to remove it, which the API server refuses, so every apply
+// carries it.
+func TestRelabelKeepsPodRange(t *testing.T) {
+	h := newHarness(t)
+	resp := h.enrolled(t)
+	h.addNode(t, resp.NodeName)
+	if _, err := h.store.Approve(context.Background(), resp.MachineID); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := h.run(t, time.Hour)
+	eventually(t, "the node to be labelled", func() bool { return h.tokenID(t, resp.NodeName) == "" })
+
+	n := h.node(t, resp.NodeName)
+	delete(n.Labels, LabelMachine)
+	if _, err := h.client.CoreV1().Nodes().Update(context.Background(), n, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	h.client.ClearActions()
+	b.Kick()
+	eventually(t, "the label to come back", func() bool { return h.node(t, resp.NodeName).Labels[LabelMachine] == resp.MachineID })
+
+	body := h.lastApply(t, resp.NodeName)
+	spec, _ := body["spec"].(map[string]any)
+	if spec["podCIDR"] != resp.PodCIDR {
+		t.Fatalf("relabel apply has spec %v, want podCIDR %s", body["spec"], resp.PodCIDR)
+	}
+	if cidrs, _ := spec["podCIDRs"].([]any); len(cidrs) != 1 || cidrs[0] != resp.PodCIDR {
+		t.Fatalf("relabel apply has podCIDRs %v", spec["podCIDRs"])
+	}
+	wantPlacement(t, h.node(t, resp.NodeName), resp.MachineID, resp.PodCIDR)
+}
+
+// An incarnation whose machine is retired counts as retired, whatever its state.
+func TestRetiredMachineNodeDeleted(t *testing.T) {
+	h := newHarness(t)
+	resp := h.enrolled(t)
+	if _, err := h.store.Approve(context.Background(), resp.MachineID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.DB().Exec("UPDATE machines SET retired_at = CURRENT_TIMESTAMP WHERE id = ?", resp.MachineID); err != nil {
+		t.Fatal(err)
+	}
+	h.addNode(t, resp.NodeName)
+	h.client.ClearActions()
+	h.run(t, time.Hour)
+
+	eventually(t, "the node to be deleted", func() bool {
+		_, err := h.client.CoreV1().Nodes().Get(context.Background(), resp.NodeName, metav1.GetOptions{})
+		return apierrors.IsNotFound(err)
+	})
+	for _, a := range h.client.Actions() {
+		if a.GetVerb() == "patch" {
+			t.Fatalf("node of a retired machine was patched: %v", a)
+		}
+	}
+	if ids := h.runner.deleted(); len(ids) != 0 {
+		t.Fatalf("tokens deleted for a retired machine: %v", ids)
+	}
+}
+
+func TestDeleteBootstrapTokenErrors(t *testing.T) {
+	r := &fakeRunner{}
+	tok := &Tokens{Runner: r}
+	for _, err := range []error{
+		fmt.Errorf("k3s token delete: %w", exec.ErrNotFound),
+		fmt.Errorf("k3s token delete: %w: %s", &exec.Error{Name: "k3s", Err: exec.ErrNotFound}, ""),
+		errors.New(`k3s token delete: exit status 1: stat /etc/rancher/k3s/k3s.yaml: no such file or directory, kubeconfig not found`),
+		errors.New(`k3s token delete: exit status 1: secrets "bootstrap-token-zzz999" not found`),
+	} {
+		r.deleteErr = err
+		if got := tok.DeleteBootstrapToken(context.Background(), "abc123"); got == nil {
+			t.Errorf("error %q taken as the token being gone", err)
+		}
+	}
+	r.deleteErr = errors.New(`k3s token delete: exit status 1: failed to delete bootstrap token "abc123": secrets "bootstrap-token-abc123" not found`)
+	if err := tok.DeleteBootstrapToken(context.Background(), "abc123"); err != nil {
+		t.Fatalf("token already gone: %v", err)
+	}
 }

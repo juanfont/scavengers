@@ -30,11 +30,14 @@ type Incarnation struct {
 	CreatedAt        time.Time  `db:"created_at" json:"created_at"`
 	ApprovedAt       *time.Time `db:"approved_at" json:"approved_at,omitempty"`
 	Class            string     `db:"class" json:"class"`
+	// MachineRetired is set once the incarnation's machine is retired.
+	MachineRetired bool `db:"machine_retired" json:"machine_retired"`
 }
 
 const incarnationSelect = `
 	SELECT i.id, i.machine_id, i.seq, i.node_name, i.pod_cidr, i.hostname,
-		i.bootstrap_token_id, i.state, i.created_at, i.approved_at, m.class
+		i.bootstrap_token_id, i.state, i.created_at, i.approved_at, m.class,
+		m.retired_at IS NOT NULL AS machine_retired
 	FROM incarnations i JOIN machines m ON m.id = i.machine_id`
 
 func getIncarnation(ctx context.Context, q sqlx.QueryerContext, where string, args ...any) (Incarnation, error) {

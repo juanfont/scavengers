@@ -99,7 +99,10 @@ func (t *Tokens) DeleteBootstrapToken(ctx context.Context, id string) error {
 		return fmt.Errorf("deleting bootstrap token: %q is not a token id", id)
 	}
 	if _, err := t.Runner.Run(ctx, "token", "delete", id); err != nil {
-		if strings.Contains(err.Error(), "not found") {
+		// Only k3s saying this token's secret is gone means it is gone. A missing
+		// binary or kubeconfig also says "not found" and must not count.
+		if !errors.Is(err, exec.ErrNotFound) &&
+			strings.Contains(err.Error(), `"bootstrap-token-`+id+`" not found`) {
 			return nil
 		}
 		return fmt.Errorf("deleting bootstrap token %s: %w", id, err)

@@ -204,7 +204,12 @@ func (b *Binder) reconcile(ctx context.Context, logger zerolog.Logger, lister li
 		return fmt.Errorf("looking up incarnation: %w", err)
 	}
 
-	switch inc.State {
+	state := inc.State
+	if inc.MachineRetired {
+		// Defence in depth: a retired machine's installs are all retired.
+		state = enrol.StateRetired
+	}
+	switch state {
 	case enrol.StateRetired:
 		err := b.Client.CoreV1().Nodes().Delete(ctx, name, metav1.DeleteOptions{
 			Preconditions: &metav1.Preconditions{UID: &node.UID},
@@ -243,10 +248,12 @@ func (b *Binder) bind(ctx context.Context, logger zerolog.Logger, node *corev1.N
 
 	want := map[string]string{LabelGPUClass: inc.Class, LabelMachine: inc.MachineID}
 	if !placed(node, want, inc.PodCIDR) {
-		cfg := applycorev1.Node(node.Name).WithLabels(want)
-		if node.Spec.PodCIDR == "" {
-			cfg.WithSpec(applycorev1.NodeSpec().WithPodCIDR(inc.PodCIDR).WithPodCIDRs(inc.PodCIDR))
-		}
+		// The pod range is empty or already inc.PodCIDR here. Every apply carries
+		// it: once scav-server owns it, an apply without it would ask the API
+		// server to remove an immutable field, and be refused.
+		cfg := applycorev1.Node(node.Name).
+			WithLabels(want).
+			WithSpec(applycorev1.NodeSpec().WithPodCIDR(inc.PodCIDR).WithPodCIDRs(inc.PodCIDR))
 		if _, err := b.Client.CoreV1().Nodes().Apply(ctx, cfg, metav1.ApplyOptions{FieldManager: FieldManager, Force: true}); err != nil {
 			return fmt.Errorf("applying placement labels: %w", err)
 		}
