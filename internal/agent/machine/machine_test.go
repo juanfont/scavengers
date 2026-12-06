@@ -1,6 +1,8 @@
 package machine
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -445,4 +447,220 @@ func TestCorruptStateKeptAside(t *testing.T) {
 	if _, ok := s.Holds[state.UnknownState]; !ok {
 		t.Fatalf("replacement holds = %+v", s.Holds)
 	}
+}
+
+func TestSetAdmin(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	must(t, f.m.SetAdmin(true, "maintenance"))
+	s, err := state.Load(f.path)
+	must(t, err)
+	h, ok := s.Holds[state.Admin]
+	if !ok || h.Note != "maintenance" {
+		t.Fatalf("persisted holds = %+v", s.Holds)
+	}
+	f.wantPhase(state.Quarantined, false)
+
+	// Already on: nothing changes, not even the note.
+	f.now = f.now.Add(time.Minute)
+	must(t, f.m.SetAdmin(true, "other"))
+	if got := f.m.Snapshot().Holds[state.Admin]; got != h {
+		t.Fatalf("admin hold changed to %+v, want %+v", got, h)
+	}
+
+	// Clearing Admin leaves every other hold.
+	must(t, f.m.SetHold(state.Pause, "paused"))
+	must(t, f.m.SetAdmin(false, ""))
+	s, err = state.Load(f.path)
+	must(t, err)
+	if _, ok := s.Holds[state.Admin]; ok {
+		t.Fatal("admin hold still persisted")
+	}
+	if _, ok := s.Holds[state.Pause]; !ok {
+		t.Fatal("clearing admin dropped pause")
+	}
+	f.wantPhase(state.Quarantined, false)
+	must(t, f.m.ClearHold(state.Pause))
+	f.wantPhase(state.Lending, true)
+}
+
+func TestSetAdminOffSaveFailureKeepsShut(t *testing.T) {
+	f := newFixture(t)
+	must(t, f.m.SetAdmin(true, ""))
+	f.m.Start()
+	f.breakDir()
+	if err := f.m.SetAdmin(false, ""); err == nil {
+		t.Fatal("want error")
+	}
+	if f.g.IsOpen() {
+		t.Fatal("gate opened despite failed save")
+	}
+	if _, ok := f.m.Snapshot().Holds[state.Admin]; !ok {
+		t.Fatal("admin hold dropped in memory despite failed save")
+	}
+}
+
+func TestExchangedPersistedAtMostOncePerMinute(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	t0 := f.now
+	must(t, f.m.Exchanged(t0))
+	onDisk := func() time.Time {
+		s, err := state.Load(f.path)
+		must(t, err)
+		return s.LastExchange
+	}
+	if !onDisk().Equal(t0) {
+		t.Fatalf("first exchange not persisted: %v", onDisk())
+	}
+	must(t, f.m.Exchanged(t0.Add(5*time.Second)))
+	if !onDisk().Equal(t0) {
+		t.Fatalf("exchange 5 s later persisted: %v", onDisk())
+	}
+	if got := f.m.Snapshot().LastExchange; !got.Equal(t0.Add(5 * time.Second)) {
+		t.Fatalf("in memory = %v", got)
+	}
+	// Any other save carries the latest exchange.
+	must(t, f.m.SetHold(state.Pause, ""))
+	if !onDisk().Equal(t0.Add(5 * time.Second)) {
+		t.Fatalf("hold save did not carry the exchange: %v", onDisk())
+	}
+	must(t, f.m.Exchanged(t0.Add(70*time.Second)))
+	if !onDisk().Equal(t0.Add(70 * time.Second)) {
+		t.Fatalf("exchange a minute later not persisted: %v", onDisk())
+	}
+	f.restart()
+	if got := f.m.Snapshot().LastExchange; !got.Equal(t0.Add(70 * time.Second)) {
+		t.Fatalf("after restart = %v", got)
+	}
+}
+
+func TestHoldIfSilent(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	start := f.now
+	after := 5 * time.Minute
+
+	// No exchange yet: the start is the reference.
+	f.now = start.Add(4 * time.Minute)
+	set, err := f.m.HoldIfSilent(after, start)
+	must(t, err)
+	if set {
+		t.Fatal("held 4 min after start")
+	}
+	must(t, f.m.Exchanged(f.now))
+	f.now = f.now.Add(4 * time.Minute)
+	if set, _ := f.m.HoldIfSilent(after, start); set {
+		t.Fatal("held 4 min after an exchange")
+	}
+	f.now = f.now.Add(time.Minute)
+	set, err = f.m.HoldIfSilent(after, start)
+	must(t, err)
+	if !set {
+		t.Fatal("not held 5 min after the last exchange")
+	}
+	s, err := state.Load(f.path)
+	must(t, err)
+	if _, ok := s.Holds[state.UnreconciledWork]; !ok {
+		t.Fatal("unreconciled-work not persisted")
+	}
+	f.wantPhase(state.Quarantined, false)
+	// Held already: set again is false.
+	if set, _ := f.m.HoldIfSilent(after, start); set {
+		t.Fatal("set twice")
+	}
+}
+
+func TestReconcileNilLiveKeepsHold(t *testing.T) {
+	called := false
+	f := newFixture(t)
+	f.withOptions(WithOrphans(func(context.Context, map[string]bool) error {
+		called = true
+		return nil
+	}))
+	must(t, f.m.SetHold(state.UnreconciledWork, "silent"))
+	f.m.Start()
+	if err := f.m.Reconcile(context.Background(), nil); err == nil {
+		t.Fatal("want error for a nil live list")
+	}
+	if called {
+		t.Fatal("orphans killed without a live list")
+	}
+	if _, ok := f.m.Snapshot().Holds[state.UnreconciledWork]; !ok {
+		t.Fatal("hold cleared without a live list")
+	}
+	f.wantPhase(state.Quarantined, false)
+}
+
+func TestReconcileClearsOnlyUnreconciled(t *testing.T) {
+	var got map[string]bool
+	fail := errors.New("pid 7 still on gpu")
+	var err error
+	f := newFixture(t)
+	f.withOptions(WithOrphans(func(_ context.Context, live map[string]bool) error {
+		got = live
+		return err
+	}))
+	must(t, f.m.SetHold(state.UnreconciledWork, "silent"))
+	must(t, f.m.SetHold(state.Pause, "paused"))
+	f.m.Start()
+
+	// Verification fails: the hold stays.
+	err = fail
+	if e := f.m.Reconcile(context.Background(), map[string]bool{"uid-a": true}); !errors.Is(e, fail) {
+		t.Fatalf("err = %v, want %v", e, fail)
+	}
+	if !got["uid-a"] {
+		t.Fatalf("orphans got live %v", got)
+	}
+	if _, ok := f.m.Snapshot().Holds[state.UnreconciledWork]; !ok {
+		t.Fatal("hold cleared after failed verification")
+	}
+
+	err = nil
+	must(t, f.m.Reconcile(context.Background(), map[string]bool{}))
+	s, lerr := state.Load(f.path)
+	must(t, lerr)
+	if _, ok := s.Holds[state.UnreconciledWork]; ok {
+		t.Fatal("unreconciled-work still persisted")
+	}
+	if _, ok := s.Holds[state.Pause]; !ok {
+		t.Fatal("reconcile dropped pause")
+	}
+	f.wantPhase(state.Quarantined, false)
+}
+
+func TestReconcileWithoutOrphansKeepsHold(t *testing.T) {
+	f := newFixture(t)
+	must(t, f.m.SetHold(state.UnreconciledWork, "silent"))
+	if err := f.m.Reconcile(context.Background(), map[string]bool{}); err == nil {
+		t.Fatal("want error without a way to kill orphans")
+	}
+	if _, ok := f.m.Snapshot().Holds[state.UnreconciledWork]; !ok {
+		t.Fatal("hold cleared")
+	}
+}
+
+func TestCooldownOption(t *testing.T) {
+	f := newFixture(t)
+	f.withOptions(WithCooldown(30 * time.Second))
+	f.m.Start()
+	id, err := f.m.BeginSession()
+	must(t, err)
+	must(t, f.m.EndSession(id))
+	f.wantPhase(state.Cooldown, false)
+	f.now = f.now.Add(31 * time.Second)
+	f.m.Tick()
+	f.wantPhase(state.Lending, true)
+}
+
+// withOptions rebuilds the machine on the same state file with opts.
+func (f *fixture) withOptions(opts ...Option) {
+	f.t.Helper()
+	f.g = gate.New()
+	m, err := New(f.path, f.g, func() time.Time { return f.now }, opts...)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.m = m
 }

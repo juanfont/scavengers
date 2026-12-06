@@ -44,6 +44,9 @@ type State struct {
 	Holds         map[Reason]Hold
 	CooldownUntil time.Time
 	HostJobs      []HostJob
+	// LastExchange is the last report the server answered. Zero if none
+	// has since the state was made.
+	LastExchange time.Time
 }
 
 // Phase is the machine phase derived from State.

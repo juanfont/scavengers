@@ -10,6 +10,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -25,6 +26,7 @@ import (
 	"github.com/juanfont/scavengers/internal/agent/gpu/fake"
 	"github.com/juanfont/scavengers/internal/agent/hook"
 	"github.com/juanfont/scavengers/internal/agent/join"
+	"github.com/juanfont/scavengers/internal/agent/machine"
 	"github.com/juanfont/scavengers/internal/agent/proc"
 	"github.com/juanfont/scavengers/internal/agent/runtime"
 	"github.com/juanfont/scavengers/internal/cli"
@@ -65,61 +67,97 @@ func runHook() int {
 	return 0
 }
 
-func runAgent(args []string) int {
+// agentFlags are scav agent's flags.
+type agentFlags struct {
+	statePath, hookSocket, ownerSocket, criSocket, nriSocket string
+	gpuKind, fakeExtra, procRoot, cgroupRoot, k3s            string
+	reportInterval, cooldown, unreconciledAfter              time.Duration
+}
+
+// errFlagParse marks a flag the flag package could not parse. It has
+// printed the error and usage already.
+var errFlagParse = errors.New("bad flags")
+
+// parseAgentFlags parses and checks scav agent's flags.
+func parseAgentFlags(args []string) (agentFlags, error) {
+	var o agentFlags
 	fs := flag.NewFlagSet("scav agent", flag.ContinueOnError)
-	statePath := fs.String("state", "/var/lib/scav/state.json", "state file")
-	hookSocket := fs.String("hook-socket", defaultHookSocket, "hook socket")
-	ownerSocket := fs.String("owner-socket", cli.DefaultOwnerSocket, "owner socket")
-	criSocket := fs.String("cri", "/run/k3s/containerd/containerd.sock", "CRI socket")
-	nriSocket := fs.String("nri", "", "NRI socket, empty turns the NRI check off")
-	gpuKind := fs.String("gpu", "nvml", "GPU backend: nvml or fake-mirror")
-	fakeExtra := fs.String("gpu-fake-extra", "", "with fake-mirror, a file of extra GPU processes, one \"pid usedBytes compute\" per line")
-	procRoot := fs.String("proc-root", "/proc", "proc root")
-	cgroupRoot := fs.String("cgroup-root", "/sys/fs/cgroup", "cgroup v2 root")
-	k3s := fs.String("k3s", join.DefaultK3s, "k3s binary, run as the k3s agent once this machine has joined")
-	reportInterval := fs.Duration("report-interval", 5*time.Second, "time between reports to the server, once this machine has joined")
+	fs.StringVar(&o.statePath, "state", "/var/lib/scav/state.json", "state file")
+	fs.StringVar(&o.hookSocket, "hook-socket", defaultHookSocket, "hook socket")
+	fs.StringVar(&o.ownerSocket, "owner-socket", cli.DefaultOwnerSocket, "owner socket")
+	fs.StringVar(&o.criSocket, "cri", "/run/k3s/containerd/containerd.sock", "CRI socket")
+	fs.StringVar(&o.nriSocket, "nri", "", "NRI socket, empty turns the NRI check off")
+	fs.StringVar(&o.gpuKind, "gpu", "nvml", "GPU backend: nvml or fake-mirror")
+	fs.StringVar(&o.fakeExtra, "gpu-fake-extra", "", "with fake-mirror, a file of extra GPU processes, one \"pid usedBytes compute\" per line")
+	fs.StringVar(&o.procRoot, "proc-root", "/proc", "proc root")
+	fs.StringVar(&o.cgroupRoot, "cgroup-root", "/sys/fs/cgroup", "cgroup v2 root")
+	fs.StringVar(&o.k3s, "k3s", join.DefaultK3s, "k3s binary, run as the k3s agent once this machine has joined")
+	fs.DurationVar(&o.reportInterval, "report-interval", 5*time.Second, "time between reports to the server, once this machine has joined")
+	fs.DurationVar(&o.cooldown, "cooldown", machine.Cooldown, "quiet time after the owner leaves before lending again")
+	fs.DurationVar(&o.unreconciledAfter, "unreconciled-after", 5*time.Minute, "time without an answer from the server before the machine is held as unreconciled-work")
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return o, fmt.Errorf("%w: %w", errFlagParse, err)
 	}
-	if fs.NArg() != 0 {
-		fmt.Fprintf(os.Stderr, "scav agent: unexpected argument %q\n", fs.Arg(0))
-		return 2
+	switch {
+	case fs.NArg() != 0:
+		return o, fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	case o.gpuKind != "nvml" && o.gpuKind != "fake-mirror":
+		return o, fmt.Errorf("unknown --gpu %q, want nvml or fake-mirror", o.gpuKind)
+	case o.fakeExtra != "" && o.gpuKind != "fake-mirror":
+		return o, errors.New("--gpu-fake-extra needs --gpu=fake-mirror")
+	case o.cooldown <= 0:
+		return o, errors.New("--cooldown must be positive")
+	case o.unreconciledAfter <= 0:
+		return o, errors.New("--unreconciled-after must be positive")
 	}
-	if *gpuKind != "nvml" && *gpuKind != "fake-mirror" {
-		fmt.Fprintf(os.Stderr, "scav agent: unknown --gpu %q, want nvml or fake-mirror\n", *gpuKind)
-		return 2
+	return o, nil
+}
+
+// config is the daemon config the flags give, without the runtime and GPU.
+func (o agentFlags) config() daemon.Config {
+	return daemon.Config{
+		StatePath:         o.statePath,
+		HookSocket:        o.hookSocket,
+		OwnerSocket:       o.ownerSocket,
+		CRISocket:         o.criSocket,
+		NRISocket:         o.nriSocket,
+		ProcRoot:          o.procRoot,
+		CgroupRoot:        o.cgroupRoot,
+		K3s:               o.k3s,
+		ReportInterval:    o.reportInterval,
+		Cooldown:          o.cooldown,
+		UnreconciledAfter: o.unreconciledAfter,
 	}
-	if *fakeExtra != "" && *gpuKind != "fake-mirror" {
-		fmt.Fprintln(os.Stderr, "scav agent: --gpu-fake-extra needs --gpu=fake-mirror")
+}
+
+func runAgent(args []string) int {
+	o, err := parseAgentFlags(args)
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
+	if err != nil {
+		if !errors.Is(err, errFlagParse) {
+			fmt.Fprintf(os.Stderr, "scav agent: %v\n", err)
+		}
 		return 2
 	}
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 
 	ex := exempt.Default()
-	cri, err := runtime.NewCRI(*criSocket, *procRoot, ex)
+	cri, err := runtime.NewCRI(o.criSocket, o.procRoot, ex)
 	if err != nil {
 		log.Printf("scav agent: %v", err)
 		return 1
 	}
 	defer cri.Close()
 
-	cfg := daemon.Config{
-		StatePath:      *statePath,
-		HookSocket:     *hookSocket,
-		OwnerSocket:    *ownerSocket,
-		CRISocket:      *criSocket,
-		NRISocket:      *nriSocket,
-		ProcRoot:       *procRoot,
-		CgroupRoot:     *cgroupRoot,
-		Exempt:         ex,
-		Runtime:        cri,
-		Cached:         cri.Cached,
-		K3s:            *k3s,
-		ReportInterval: *reportInterval,
-	}
-	switch *gpuKind {
+	cfg := o.config()
+	cfg.Exempt = ex
+	cfg.Runtime = cri
+	cfg.Cached = cri.Cached
+	switch o.gpuKind {
 	case "nvml":
-		open := func() (gpu.GPU, func() (bool, error), func(), error) { return openNVML(*procRoot) }
+		open := func() (gpu.GPU, func() (bool, error), func(), error) { return openNVML(o.procRoot) }
 		g, check, closeFn, err := open()
 		if err != nil {
 			// The agent still runs, so the machine is held as
@@ -137,21 +175,21 @@ func runAgent(args []string) int {
 		cfg.DriverCheck = check
 	case "fake-mirror":
 		log.Printf("WARNING: fake GPU in use: this agent does not see real GPUs. --gpu=fake-mirror is for tests only")
-		if *fakeExtra != "" {
-			log.Printf("WARNING: fake GPU extra processes from %s, for tests only", *fakeExtra)
+		if o.fakeExtra != "" {
+			log.Printf("WARNING: fake GPU extra processes from %s, for tests only", o.fakeExtra)
 		}
 		// The fake GPU has its own CRI client, so its polling never
 		// refreshes the tenant cache the agent's reclaim falls back on.
 		// With NVML nothing does that either.
-		fcri, err := runtime.NewCRI(*criSocket, *procRoot, ex)
+		fcri, err := runtime.NewCRI(o.criSocket, o.procRoot, ex)
 		if err != nil {
 			log.Printf("scav agent: %v", err)
 			return 1
 		}
 		defer fcri.Close()
-		pids := func() []int { return tenantPIDs(fcri, *procRoot) }
-		if *fakeExtra != "" {
-			cfg.GPU = fake.MirrorWithExtra(fakeMirrorUUID, pids, fake.ExtraFile(*fakeExtra))
+		pids := func() []int { return tenantPIDs(fcri, o.procRoot) }
+		if o.fakeExtra != "" {
+			cfg.GPU = fake.MirrorWithExtra(fakeMirrorUUID, pids, fake.ExtraFile(o.fakeExtra))
 		} else {
 			cfg.GPU = fake.Mirror(fakeMirrorUUID, pids)
 		}

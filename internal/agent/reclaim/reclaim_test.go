@@ -920,3 +920,87 @@ func TestOnTenantsPanicOnCachedPath(t *testing.T) {
 		t.Fatalf("err %v, cgroup kills %v, result %+v", r.Err, killed, r)
 	}
 }
+
+func (f *fakeRT) setUID(id, uid string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ctrs[id].c.PodUID = uid
+}
+
+func keepLive(live map[string]bool) func(runtime.Container) bool {
+	return func(c runtime.Container) bool { return c.PodUID != "" && live[c.PodUID] }
+}
+
+func TestOrphansKillsOnlyOrphans(t *testing.T) {
+	card := fake.New(gpu.Device{UUID: dev})
+	rt := newFakeRT(card)
+	p := &pids{}
+	past := time.Now().Add(-time.Second)
+	rt.add("live", past, 10)
+	rt.setUID("live", "uid-live")
+	rt.add("gone", past, 11)
+	rt.setUID("gone", "uid-gone")
+	rt.add("nouid", past, 12)
+	for pid, id := range map[int]string{10: "live", 11: "gone", 12: "nouid"} {
+		p.set(pid, id)
+		card.Add(dev, gpu.Process{PID: pid, Compute: true})
+	}
+	g := gate.New()
+	res := Orphans(context.Background(), deps(g, rt, card, p), keepLive(map[string]bool{"uid-live": true}))
+	if res.Err != nil {
+		t.Fatalf("err = %v", res.Err)
+	}
+	if !slices.Equal(res.Killed, []string{"gone", "nouid"}) {
+		t.Fatalf("killed %v, want gone and nouid", res.Killed)
+	}
+	if slices.Contains(rt.stopped(), "live") {
+		t.Fatal("live container stopped")
+	}
+}
+
+func TestOrphansVerifyFails(t *testing.T) {
+	card := fake.New(gpu.Device{UUID: dev})
+	rt := newFakeRT(card)
+	p := &pids{}
+	rt.add("gone", time.Now().Add(-time.Second), 0)
+	rt.setUID("gone", "uid-gone")
+	// The pid lingers on the card after the stop.
+	p.set(11, "gone")
+	card.Add(dev, gpu.Process{PID: 11, Compute: true})
+	res := Orphans(context.Background(), deps(gate.New(), rt, card, p), keepLive(nil))
+	if res.Err == nil {
+		t.Fatal("verified with an orphan pid on the card")
+	}
+}
+
+func TestOrphansIgnoresLiveOnCard(t *testing.T) {
+	card := fake.New(gpu.Device{UUID: dev})
+	rt := newFakeRT(card)
+	p := &pids{}
+	rt.add("live", time.Now().Add(-time.Second), 10)
+	rt.setUID("live", "uid-live")
+	p.set(10, "live")
+	card.Add(dev, gpu.Process{PID: 10, Compute: true})
+	res := Orphans(context.Background(), deps(gate.New(), rt, card, p), keepLive(map[string]bool{"uid-live": true}))
+	if res.Err != nil || len(res.Killed) != 0 {
+		t.Fatalf("result %+v, want nothing killed and no error", res)
+	}
+}
+
+func TestOrphansFailWithoutRuntime(t *testing.T) {
+	card := fake.New(gpu.Device{UUID: dev})
+	rt := newFakeRT(card)
+	rt.setTenantsErr(errors.New("down"))
+	res := Orphans(context.Background(), deps(gate.New(), rt, card, &pids{}), keepLive(nil))
+	if res.Err == nil {
+		t.Fatal("reconciled without a tenant list")
+	}
+}
+
+func TestOrphansFailOnGPUError(t *testing.T) {
+	rt := newFakeRT(nil)
+	res := Orphans(context.Background(), deps(gate.New(), rt, brokenGPU{errors.New("nvml")}, &pids{}), keepLive(nil))
+	if res.Err == nil {
+		t.Fatal("verified with an unreadable gpu")
+	}
+}

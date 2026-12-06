@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"github.com/juanfont/scavengers/internal/agent/api"
 	"github.com/juanfont/scavengers/internal/agent/dnat"
 	"github.com/juanfont/scavengers/internal/agent/join"
+	"github.com/juanfont/scavengers/internal/agent/reclaim"
 	"github.com/juanfont/scavengers/internal/agent/state"
 	"github.com/juanfont/scavengers/internal/agent/tailnet"
 	"github.com/juanfont/scavengers/internal/joinproto"
@@ -395,5 +397,190 @@ func TestForwarderListensAgainAfterFailure(t *testing.T) {
 	})
 	if calls.Load() < 2 {
 		t.Fatalf("listened %d times, want 2", calls.Load())
+	}
+}
+
+// answerServer answers every report with its current answer, or fails
+// while err is set.
+type answerServer struct {
+	mu  sync.Mutex
+	ans joinproto.ReportAnswer
+	err error
+}
+
+func (s *answerServer) set(ans joinproto.ReportAnswer, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ans, s.err = ans, err
+}
+
+func (s *answerServer) post(context.Context, []byte) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return nil, s.err
+	}
+	return json.Marshal(s.ans)
+}
+
+// joinedWith sets up a joined machine that reports to srv every 20 ms.
+func joinedWith(t *testing.T, srv *answerServer) *fixture {
+	t.Helper()
+	f := newFixture(t)
+	nodes(t)
+	f.joined()
+	writeIdentity(t, f)
+	usePost(t, srv.post)
+	f.cfg.ReportInterval = 20 * time.Millisecond
+	return f
+}
+
+func (f *fixture) loadState() state.State {
+	f.t.Helper()
+	st, err := state.Load(f.cfg.StatePath)
+	must(f.t, err)
+	return st
+}
+
+func (f *fixture) waitHolds(want ...string) {
+	f.t.Helper()
+	slices.Sort(want)
+	eventually(f.t, "holds "+strings.Join(want, ","), func() bool {
+		got := f.do(api.OpStatus).Holds
+		return slices.Equal(got, want) || (len(got) == 0 && len(want) == 0)
+	})
+}
+
+const otherID = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+
+func TestAdminHoldFromAnswer(t *testing.T) {
+	srv := &answerServer{}
+	srv.set(joinproto.ReportAnswer{LivePods: []string{}}, nil)
+	f := joinedWith(t, srv)
+	var adminOnDisk atomic.Bool
+	reclaimed := make(chan struct{}, 4)
+	afterReclaim = func(reclaim.Result) {
+		if st, err := state.Load(f.cfg.StatePath); err == nil {
+			_, ok := st.Holds[state.Admin]
+			adminOnDisk.Store(ok)
+		}
+		reclaimed <- struct{}{}
+	}
+	t.Cleanup(func() { afterReclaim = nil })
+	f.rt.add(tenantID)
+	f.run()
+	f.waitPhase(state.Lending)
+
+	srv.set(joinproto.ReportAnswer{AdminHold: true, AdminNote: "maintenance", LivePods: []string{}}, nil)
+	select {
+	case <-reclaimed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("admin hold did not reclaim")
+	}
+	if !adminOnDisk.Load() {
+		t.Fatal("admin hold not on disk when the reclaim ran")
+	}
+	if !slices.Contains(f.rt.stopped(), tenantID) {
+		t.Fatal("tenant not stopped")
+	}
+	if h := f.loadState().Holds[state.Admin]; h.Note != "maintenance" {
+		t.Fatalf("admin note = %q", h.Note)
+	}
+	f.waitHolds("admin")
+
+	// A later answer clears Admin and nothing else.
+	if rep := f.do(api.OpPause); !rep.OK {
+		t.Fatalf("pause: %+v", rep)
+	}
+	srv.set(joinproto.ReportAnswer{LivePods: []string{}}, nil)
+	f.waitHolds("pause")
+	st := f.loadState()
+	if _, ok := st.Holds[state.Admin]; ok {
+		t.Fatal("admin hold still on disk")
+	}
+	if _, ok := st.Holds[state.Pause]; !ok {
+		t.Fatal("pause dropped")
+	}
+	f.waitPhase(state.Quarantined)
+}
+
+func TestUnreconciledSetWhenSilent(t *testing.T) {
+	srv := &answerServer{}
+	srv.set(joinproto.ReportAnswer{}, errors.New("down"))
+	clock := &testClock{now: time.Unix(1_000_000, 0)}
+	f := joinedWith(t, srv)
+	f.cfg.Clock = clock.Now
+	f.cfg.UnreconciledAfter = 5 * time.Minute
+	f.run()
+	// No exchange on disk: the start is the reference, so not held yet.
+	f.waitPhase(state.Lending)
+	clock.Add(4 * time.Minute)
+	time.Sleep(200 * time.Millisecond)
+	f.waitPhase(state.Lending)
+	clock.Add(2 * time.Minute)
+	f.waitHolds("unreconciled-work")
+	if _, ok := f.loadState().Holds[state.UnreconciledWork]; !ok {
+		t.Fatal("unreconciled-work not on disk")
+	}
+
+	// An answer without the live pods leaves the hold.
+	srv.set(joinproto.ReportAnswer{}, nil)
+	eventually(t, "an exchange", func() bool {
+		return f.loadState().LastExchange.Equal(clock.Now())
+	})
+	time.Sleep(200 * time.Millisecond)
+	f.waitHolds("unreconciled-work")
+
+	// One with them reconciles and clears it.
+	srv.set(joinproto.ReportAnswer{LivePods: []string{}}, nil)
+	f.waitPhase(state.Lending)
+	if _, ok := f.loadState().Holds[state.UnreconciledWork]; ok {
+		t.Fatal("unreconciled-work still on disk")
+	}
+}
+
+func TestUnreconciledSetAtStartFromDisk(t *testing.T) {
+	srv := &answerServer{}
+	srv.set(joinproto.ReportAnswer{}, errors.New("down"))
+	clock := &testClock{now: time.Unix(1_000_000, 0)}
+	f := joinedWith(t, srv)
+	f.cfg.Clock = clock.Now
+	f.cfg.UnreconciledAfter = 5 * time.Minute
+	must(t, state.Save(f.cfg.StatePath, state.State{LastExchange: clock.Now().Add(-10 * time.Minute)}))
+	f.rt.add(tenantID)
+	f.run()
+	// Held before the sockets accept, so the first status shows it, and
+	// the startup reclaim has stopped the tenant.
+	rep := f.do(api.OpStatus)
+	if rep.Phase != string(state.Quarantined) || !slices.Equal(rep.Holds, []string{"unreconciled-work"}) {
+		t.Fatalf("status %+v, want quarantined by unreconciled-work", rep)
+	}
+	if !slices.Contains(f.rt.stopped(), tenantID) {
+		t.Fatal("leftover tenant not stopped at start")
+	}
+}
+
+func TestReconcileKillsOrphans(t *testing.T) {
+	srv := &answerServer{}
+	srv.set(joinproto.ReportAnswer{}, errors.New("down"))
+	clock := &testClock{now: time.Unix(1_000_000, 0)}
+	f := joinedWith(t, srv)
+	f.cfg.Clock = clock.Now
+	f.cfg.UnreconciledAfter = 5 * time.Minute
+	// The reaper would stop every tenant while the gate is shut.
+	f.cfg.ReapInterval = time.Hour
+	f.rt.add(tenantID)
+	f.rt.uids[tenantID] = "uid-live"
+	f.rt.add(otherID)
+	f.rt.uids[otherID] = "uid-gone"
+	f.run()
+	f.waitPhase(state.Lending)
+	clock.Add(6 * time.Minute)
+	f.waitHolds("unreconciled-work")
+
+	srv.set(joinproto.ReportAnswer{LivePods: []string{"uid-live"}}, nil)
+	f.waitPhase(state.Lending)
+	if got := f.rt.stopped(); !slices.Equal(got, []string{otherID}) {
+		t.Fatalf("stopped %v, want only the orphan", got)
 	}
 }

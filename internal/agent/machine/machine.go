@@ -4,6 +4,7 @@
 package machine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -16,8 +17,29 @@ import (
 	"github.com/juanfont/scavengers/internal/agent/state"
 )
 
-// Cooldown is the quiet time after the owner leaves before lending resumes.
+// Cooldown is the default quiet time after the owner leaves before lending
+// resumes.
 const Cooldown = 10 * time.Minute
+
+// exchangeSaveEvery bounds how often a report exchange alone is written to
+// disk. A LastExchange read back after a restart may be this much older than
+// the real one, which only sets unreconciled-work sooner.
+const exchangeSaveEvery = time.Minute
+
+// Option configures a Machine.
+type Option func(*Machine)
+
+// WithCooldown sets the cooldown, Cooldown by default.
+func WithCooldown(d time.Duration) Option {
+	return func(m *Machine) { m.cooldown = d }
+}
+
+// WithOrphans sets how Reconcile kills tenant containers whose pod UID is
+// not in live and verifies they left the GPU. It returns an error unless
+// verified. Without it Reconcile never clears the hold.
+func WithOrphans(f func(ctx context.Context, live map[string]bool) error) Option {
+	return func(m *Machine) { m.orphans = f }
+}
 
 const (
 	hostJobNote = "host job"
@@ -42,14 +64,22 @@ type Machine struct {
 	// dirty is true after a failed save, until a save succeeds. The gate
 	// stays shut meanwhile.
 	dirty bool
+
+	cooldown time.Duration
+	orphans  func(ctx context.Context, live map[string]bool) error
+	// savedExchange is the LastExchange last written to disk.
+	savedExchange time.Time
 }
 
 // New loads the state at path. A missing file starts from an empty state. A
 // corrupt one is renamed to path.corrupt and sets the UnknownState hold.
 // Either way the result is saved, and the gate stays shut until Start. It
 // errors only if the state cannot be saved.
-func New(path string, g *gate.Gate, clock func() time.Time) (*Machine, error) {
-	m := &Machine{path: path, g: g, clock: clock, sessions: map[string]struct{}{}}
+func New(path string, g *gate.Gate, clock func() time.Time, opts ...Option) (*Machine, error) {
+	m := &Machine{path: path, g: g, clock: clock, sessions: map[string]struct{}{}, cooldown: Cooldown}
+	for _, o := range opts {
+		o(m)
+	}
 	g.Shut()
 	st, err := state.Load(path)
 	switch {
@@ -62,6 +92,7 @@ func New(path string, g *gate.Gate, clock func() time.Time) (*Machine, error) {
 		if m.st.Holds == nil {
 			m.st.Holds = map[state.Reason]state.Hold{}
 		}
+		m.savedExchange = st.LastExchange
 		return m, nil
 	case isMissing(err):
 		m.st = state.State{Holds: map[state.Reason]state.Hold{}}
@@ -99,6 +130,7 @@ func (m *Machine) Tick() {
 	defer m.mu.Unlock()
 	if m.dirty && state.Save(m.path, m.st) == nil {
 		m.dirty = false
+		m.savedExchange = m.st.LastExchange
 	}
 	m.syncGate()
 }
@@ -238,6 +270,92 @@ func (m *Machine) SetHostJobs(jobs []state.HostJob) error {
 	return m.commit(next)
 }
 
+// SetAdmin sets or clears the Admin hold. It does nothing if the hold is
+// already as asked, so a repeated answer writes nothing. Clearing it leaves
+// every other hold. Setting it only shuts the gate, as a pause does; the
+// caller reclaims.
+func (m *Machine) SetAdmin(on bool, note string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, held := m.st.Holds[state.Admin]; held == on {
+		return nil
+	}
+	next := m.cloneLocked()
+	if on {
+		setHold(&next, state.Admin, note, m.clock())
+	} else {
+		delete(next.Holds, state.Admin)
+	}
+	return m.commit(next)
+}
+
+// Exchanged records a report the server answered at t. It is written to
+// disk at most once a minute on its own; any other save carries it too.
+func (m *Machine) Exchanged(t time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.savedExchange.IsZero() && t.Sub(m.savedExchange) < exchangeSaveEvery {
+		m.st.LastExchange = t
+		return nil
+	}
+	next := m.cloneLocked()
+	next.LastExchange = t
+	return m.commit(next)
+}
+
+// HoldIfSilent sets the UnreconciledWork hold when no report has been
+// answered for after, counted from LastExchange, or from start when there
+// has been none. Kubernetes may have replaced the pods by then. It reports
+// whether it set the hold.
+func (m *Machine) HoldIfSilent(after time.Duration, start time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.st.Holds[state.UnreconciledWork]; ok {
+		return false, nil
+	}
+	ref, what := m.st.LastExchange, "last answer from the server"
+	if ref.IsZero() {
+		ref, what = start, "agent start, no answer from the server yet"
+	}
+	if m.clock().Sub(ref) < after {
+		return false, nil
+	}
+	next := m.cloneLocked()
+	setHold(&next, state.UnreconciledWork, fmt.Sprintf("%s at %s", what, ref.UTC().Format(time.RFC3339)), m.clock())
+	return true, m.commit(next)
+}
+
+// Reconcile kills every tenant container whose pod UID is not in live,
+// verifies as a reclaim does, and then clears UnreconciledWork and nothing
+// else. With no such hold it does nothing. A nil live, no WithOrphans, or a
+// failed verification leaves the hold and returns why.
+func (m *Machine) Reconcile(ctx context.Context, live map[string]bool) error {
+	m.mu.Lock()
+	h, ok := m.st.Holds[state.UnreconciledWork]
+	orphans := m.orphans
+	m.mu.Unlock()
+	switch {
+	case !ok:
+		return nil
+	case live == nil:
+		return errors.New("no live pod list, unreconciled-work stays")
+	case orphans == nil:
+		return errors.New("cannot kill orphans, unreconciled-work stays")
+	}
+	if err := orphans(ctx, live); err != nil {
+		return fmt.Errorf("unreconciled-work stays: %w", err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// A hold set again meanwhile is a new one, left for the next answer.
+	if cur, ok := m.st.Holds[state.UnreconciledWork]; !ok || !cur.Since.Equal(h.Since) {
+		return nil
+	}
+	next := m.cloneLocked()
+	delete(next.Holds, state.UnreconciledWork)
+	return m.commit(next)
+}
+
 // Phase derives the current phase.
 func (m *Machine) Phase(reclaiming bool) state.Phase {
 	m.mu.Lock()
@@ -254,7 +372,7 @@ func (m *Machine) Snapshot() state.State {
 
 func (m *Machine) endOwnerLocked(next *state.State) {
 	delete(next.Holds, state.Owner)
-	next.CooldownUntil = m.clock().Add(Cooldown)
+	next.CooldownUntil = m.clock().Add(m.cooldown)
 }
 
 func (m *Machine) cloneLocked() state.State {
@@ -262,6 +380,7 @@ func (m *Machine) cloneLocked() state.State {
 		Holds:         maps.Clone(m.st.Holds),
 		CooldownUntil: m.st.CooldownUntil,
 		HostJobs:      slices.Clone(m.st.HostJobs),
+		LastExchange:  m.st.LastExchange,
 	}
 }
 
@@ -281,6 +400,7 @@ func (m *Machine) commit(next state.State) error {
 	}
 	m.dirty = false
 	m.st = next
+	m.savedExchange = next.LastExchange
 	m.syncGate()
 	return nil
 }

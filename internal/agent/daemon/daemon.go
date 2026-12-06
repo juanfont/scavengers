@@ -55,6 +55,7 @@ import (
 	"github.com/juanfont/scavengers/internal/agent/runtime"
 	"github.com/juanfont/scavengers/internal/agent/state"
 	"github.com/juanfont/scavengers/internal/agent/statelock"
+	"github.com/juanfont/scavengers/internal/joinproto"
 )
 
 // OwnerGroup is the group that may use the owner socket.
@@ -105,6 +106,14 @@ type Config struct {
 	// reports, default 5 s.
 	IdentityPath   string
 	ReportInterval time.Duration
+	// UnreconciledAfter is how long a joined machine goes without an
+	// answer from the server before it sets unreconciled-work, default
+	// 5 min, the default not-ready toleration.
+	UnreconciledAfter time.Duration
+
+	// Cooldown is the quiet time after the owner leaves, default
+	// machine.Cooldown.
+	Cooldown time.Duration
 }
 
 func (c Config) withDefaults() Config {
@@ -134,6 +143,8 @@ func (c Config) withDefaults() Config {
 	}
 	def(&c.DNATInterval, 30*time.Second)
 	def(&c.ReportInterval, 5*time.Second)
+	def(&c.UnreconciledAfter, 5*time.Minute)
+	def(&c.Cooldown, machine.Cooldown)
 	dir := filepath.Dir(c.StatePath)
 	str := func(v *string, d string) {
 		if *v == "" {
@@ -178,6 +189,9 @@ type daemon struct {
 	// reporter is set once a joined machine starts reporting. Until then a
 	// reclaim reports nothing.
 	reporter atomic.Pointer[report.Reporter]
+	// start is when Run began, the reference for unreconciled-work until
+	// the server first answers.
+	start time.Time
 }
 
 // Run runs the agent until ctx is done, or a socket server fails.
@@ -208,14 +222,16 @@ func Run(ctx context.Context, c Config) error {
 	}
 
 	// (2) The machine. The gate stays shut until Start.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	g := gate.New()
-	m, err := machine.New(c.StatePath, g, c.Clock)
+	d := &daemon{cfg: c, ctx: ctx, g: g, rt: rt, start: c.Clock()}
+	m, err := machine.New(c.StatePath, g, c.Clock,
+		machine.WithCooldown(c.Cooldown), machine.WithOrphans(d.killOrphans))
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	d := &daemon{cfg: c, ctx: ctx, g: g, m: m, rt: rt}
+	d.m = m
 	d.deps = reclaim.Deps{
 		Gate:        g,
 		Runtime:     rt,
@@ -229,6 +245,13 @@ func Run(ctx context.Context, c Config) error {
 	}
 	st := m.Snapshot()
 	log.Printf("state loaded: %s, holds %v", m.Phase(false), holdNames(st))
+
+	// A joined machine silent for too long before this start may have had
+	// its pods replaced: hold it before the leftover tenants are killed.
+	jst, isJoined := loadJoin(c.JoinPath)
+	if isJoined {
+		d.checkSilence()
+	}
 
 	// (3) Not lending: tenants left from before must be gone before any
 	// socket accepts.
@@ -276,12 +299,15 @@ func Run(ctx context.Context, c Config) error {
 	// opens: the hook refuses tenants until then. The reporter starts with
 	// them; a reclaim before this point reports nothing. Run stops it all
 	// before it returns.
-	if st, ok := loadJoin(c.JoinPath); ok {
-		j := startJoined(ctx, c, st, d.snapshot)
+	if isJoined {
+		j := startJoined(ctx, c, jst, d.snapshot)
+		var answers <-chan joinproto.ReportAnswer
 		if j.rep != nil {
 			d.reporter.Store(j.rep)
+			answers = j.rep.Answers()
 		}
 		wg.Go(func() { j.run(ctx) })
+		wg.Go(func() { d.answers(answers) })
 	}
 
 	// (8) Last: open the gate if the machine is lending.

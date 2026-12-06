@@ -393,3 +393,112 @@ func sleep(ctx context.Context, d time.Duration) bool {
 		return true
 	}
 }
+
+// Orphans kills the running tenants that keep refuses and verifies that none
+// of their processes is left on the GPU. The pod UID is filled in from the
+// cgroup path before keep sees a container. Unlike Run it kills nothing
+// else and needs the runtime: without a tenant list it fails, since the
+// pods to keep cannot be told apart. Result.Phases has settle, kill, verify
+// and total.
+func Orphans(ctx context.Context, d Deps, keep func(runtime.Container) bool) Result {
+	r := newRun(d)
+	phases := map[string]time.Duration{}
+	start := time.Now()
+	orphans := map[string]bool{}
+	pick := func(cs []runtime.Container) []runtime.Container {
+		var out []runtime.Container
+		for _, c := range cs {
+			if c.PodUID == "" {
+				c.PodUID = runtime.PodUIDFromCgroup(c.CgroupPath)
+			}
+			if !keep(c) {
+				orphans[c.ID] = true
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+	done := func(err error) Result {
+		phases["total"] = time.Since(start)
+		killed, byCgroup := r.killedIDs()
+		return Result{Phases: phases, Killed: killed, CgroupKilled: byCgroup, Err: err}
+	}
+
+	t := time.Now()
+	r.settle(ctx)
+	phases["settle"] = time.Since(t)
+
+	t = time.Now()
+	tenants, err := r.tenants(ctx, time.Time{})
+	if err != nil {
+		phases["kill"] = time.Since(t)
+		return done(fmt.Errorf("list tenants: %w", err))
+	}
+	r.remember(tenants)
+	r.stopAll(ctx, pick(tenants), time.Time{})
+	phases["kill"] = time.Since(t)
+
+	t = time.Now()
+	err = r.verifyOrphans(ctx, orphans, pick)
+	phases["verify"] = time.Since(t)
+	return done(err)
+}
+
+// verifyOrphans loops until no orphan runs and none of their processes is on
+// the GPU, stopping again any that still runs. It gives up when Verify
+// elapses.
+func (r *run) verifyOrphans(ctx context.Context, orphans map[string]bool, pick func([]runtime.Container) []runtime.Container) error {
+	deadline := time.Now().Add(r.d.Verify)
+	for {
+		var why error
+		tenants, err := r.tenants(ctx, deadline)
+		if err != nil {
+			why = fmt.Errorf("list tenants: %w", err)
+		} else if left := pick(tenants); len(left) > 0 {
+			r.remember(left)
+			r.stopAll(ctx, left, deadline)
+			why = fmt.Errorf("container %s still running", left[0].ID)
+		}
+		if w := r.onCard(orphans); why == nil {
+			why = w
+		}
+		if why == nil {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("orphans not verified after %v: %w", r.d.Verify, why)
+		}
+		if !sleep(ctx, pollInterval) {
+			return fmt.Errorf("orphans not verified: %w", ctx.Err())
+		}
+	}
+}
+
+// onCard returns why a process of one of ids may still be on the GPU, or
+// nil. A GPU error, or no device at all, is never clean.
+func (r *run) onCard(ids map[string]bool) error {
+	devs, err := r.d.GPU.Devices()
+	if err != nil {
+		return fmt.Errorf("gpu devices: %w", err)
+	}
+	if len(devs) == 0 {
+		return errors.New("gpu reports no devices")
+	}
+	for _, dev := range devs {
+		procs, err := r.d.GPU.Processes(dev.UUID)
+		if err != nil {
+			return fmt.Errorf("gpu %s processes: %w", dev.UUID, err)
+		}
+		for _, p := range procs {
+			id, ok, err := r.d.ContainerOf(p.PID)
+			switch {
+			case err != nil && vanished(err):
+			case err != nil:
+				return fmt.Errorf("pid %d on gpu %s: %w", p.PID, dev.UUID, err)
+			case ok && ids[id]:
+				return fmt.Errorf("pid %d of container %s still on gpu %s", p.PID, id, dev.UUID)
+			}
+		}
+	}
+	return nil
+}

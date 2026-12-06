@@ -36,6 +36,8 @@ type fakeRT struct {
 	cached []runtime.Container
 	// listDelay slows every Tenants call down.
 	listDelay time.Duration
+	// uids gives containers a pod UID.
+	uids map[string]string
 }
 
 // Cached returns the last Tenants result.
@@ -45,7 +47,7 @@ func (f *fakeRT) Cached() []runtime.Container {
 	return slices.Clone(f.cached)
 }
 
-func newFakeRT() *fakeRT { return &fakeRT{running: map[string]bool{}} }
+func newFakeRT() *fakeRT { return &fakeRT{running: map[string]bool{}, uids: map[string]string{}} }
 
 func (f *fakeRT) add(id string) {
 	f.mu.Lock()
@@ -70,7 +72,7 @@ func (f *fakeRT) Tenants(ctx context.Context) ([]runtime.Container, error) {
 	for id, r := range f.running {
 		if r {
 			out = append(out, runtime.Container{ID: id, Namespace: "team", Pod: "p-" + id[:4], Running: true,
-				CgroupPath: "/kubepods/" + id})
+				CgroupPath: "/kubepods/" + id, PodUID: f.uids[id]})
 		}
 	}
 	f.cached = slices.Clone(out)

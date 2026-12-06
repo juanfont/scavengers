@@ -13,7 +13,10 @@ import (
 
 	"github.com/juanfont/scavengers/internal/agent/dnat"
 	"github.com/juanfont/scavengers/internal/agent/join"
+	"github.com/juanfont/scavengers/internal/agent/reclaim"
 	"github.com/juanfont/scavengers/internal/agent/report"
+	"github.com/juanfont/scavengers/internal/agent/runtime"
+	"github.com/juanfont/scavengers/internal/agent/state"
 	"github.com/juanfont/scavengers/internal/agent/tailnet"
 	"github.com/juanfont/scavengers/internal/joinproto"
 )
@@ -226,4 +229,107 @@ func (j *joined) stop() {
 	if err := j.node.Close(); err != nil {
 		log.Printf("joined: closing the tailnet node: %v", err)
 	}
+}
+
+// answers acts on the server's answers until the daemon stops, and checks
+// every tick that the server has answered recently. A nil ch, when the
+// machine cannot report, still sets unreconciled-work once the silence is
+// long enough.
+func (d *daemon) answers(ch <-chan joinproto.ReportAnswer) {
+	t := time.NewTicker(d.cfg.TickInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-d.ctx.Done():
+			return
+		case a := <-ch:
+			d.onAnswer(a)
+		case <-t.C:
+			d.checkSilence()
+		}
+	}
+}
+
+// onAnswer records the exchange, then applies the admin hold, then
+// reconciles if unreconciled-work is held and the answer lists the live
+// pods.
+func (d *daemon) onAnswer(a joinproto.ReportAnswer) {
+	if err := d.m.Exchanged(d.cfg.Clock()); err != nil {
+		log.Printf("report: save the last exchange: %v", err)
+	}
+	d.applyAdmin(a)
+	if a.LivePods == nil || !d.held(state.UnreconciledWork) {
+		return
+	}
+	live := make(map[string]bool, len(a.LivePods))
+	for _, uid := range a.LivePods {
+		live[uid] = true
+	}
+	if err := d.m.Reconcile(d.ctx, live); err != nil {
+		log.Printf("reconcile: %v", err)
+		return
+	}
+	log.Printf("reconcile: done, unreconciled-work cleared")
+}
+
+// applyAdmin sets or clears the Admin hold as the answer says. Set while
+// lending, it reclaims, as a pause does once the gate is shut. The hold is
+// saved before the reclaim starts. AdminHold false clears Admin whatever
+// set it, which is right while the server is the only thing that sets it.
+func (d *daemon) applyAdmin(a joinproto.ReportAnswer) {
+	if a.AdminHold == d.held(state.Admin) {
+		return
+	}
+	lending := d.m.Phase(false) == state.Lending
+	err := d.m.SetAdmin(a.AdminHold, a.AdminNote)
+	if err != nil {
+		// A failed save shuts the gate either way, so a reclaim still
+		// runs below.
+		log.Printf("admin: %v", err)
+	}
+	if !a.AdminHold {
+		if err != nil {
+			return
+		}
+		log.Printf("admin: hold cleared by the server")
+		return
+	}
+	log.Printf("admin: held by the server: %s", a.AdminNote)
+	if lending {
+		log.Printf("admin: reclaiming")
+		d.reclaimLocking()
+	}
+}
+
+// checkSilence sets unreconciled-work once the server has not answered for
+// UnreconciledAfter.
+func (d *daemon) checkSilence() {
+	set, err := d.m.HoldIfSilent(d.cfg.UnreconciledAfter, d.start)
+	if err != nil {
+		log.Printf("report: hold unreconciled-work: %v", err)
+	}
+	if set {
+		log.Printf("report: no answer from the server for %s, holding with unreconciled-work until it lists the live pods", d.cfg.UnreconciledAfter)
+	}
+}
+
+// killOrphans is the machine's WithOrphans. It kills every tenant whose pod
+// UID is not in live, and one with no pod UID, since it cannot be matched.
+// Exempt namespaces are never touched. It runs beside reclaims and the
+// reaper; all of them only stop containers.
+func (d *daemon) killOrphans(ctx context.Context, live map[string]bool) error {
+	res := reclaim.Orphans(ctx, d.deps, func(c runtime.Container) bool {
+		if d.cfg.Exempt[c.Namespace] {
+			return true
+		}
+		if c.PodUID == "" {
+			log.Printf("reconcile: container %s of %s/%s has no pod UID, killing it", short(c.ID), c.Namespace, c.Pod)
+			return false
+		}
+		return live[c.PodUID]
+	})
+	if len(res.Killed) > 0 {
+		log.Printf("reconcile: killed %v, their pods are not bound here", shortAll(res.Killed))
+	}
+	return res.Err
 }
