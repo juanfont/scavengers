@@ -6,7 +6,7 @@ The design's Kueue layout works on the pinned version, and all five prototype qu
 
 ## Layout
 
-`cluster/queues.yaml` validates against the v0.21.0 CRDs, which store `v1beta2`. In `v1beta2` the cohort field is `cohortName`. The layout has one ResourceFlavor per class, selected by the controller-owned label, one ClusterQueue per team in cohort `org` covering cpu, memory and GPU, and a LocalQueue named `default` per team namespace. `cluster/kueue-v0.21.0.yaml` is the release manifest with the configuration below and `imagePullPolicy: IfNotPresent`.
+The spike's `cluster/queues.yaml` validated against the v0.21.0 CRDs, which store `v1beta2`. In `v1beta2` the cohort field is `cohortName`. The layout has one ResourceFlavor per class, selected by the controller-owned label, one ClusterQueue per team in cohort `org` covering cpu, memory and GPU, and a LocalQueue named `default` per team namespace. The spike's `cluster/kueue-v0.21.0.yaml` was the release manifest with the configuration below and `imagePullPolicy: IfNotPresent`. Both files are in git history. What is live now is `deploy/kueue/kueue-v0.21.0.yaml` and `internal/server/controller/kueue.go`.
 
 ```yaml
 waitForPodsReady: {timeout: 120s, recoveryTimeout: 30s, requeuingStrategy: {timestamp: Eviction, backoffBaseSeconds: 5, backoffMaxSeconds: 60}}

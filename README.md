@@ -43,7 +43,7 @@ One tested combination per release. `scav join` checks for cgroup v2 and this ex
 - An owner job started without telling Scavengers is noticed within a poll and reclaimed the same way.
 - The agent holds no Kubernetes credential.
 - Once joined, the agent reports its phase and holds to the server every `--report-interval`, 5 seconds by default, over the tailnet. The server's answer carries any admin hold and the pods to mark as reclaimed. Reclaim never waits on a report or an answer.
-- Losing the server kills nothing. After `--unreconciled-after`, 5 minutes by default, without an answer, the agent reconciles its pods with the first answer that lists them. Quota on the server drops after 15 seconds without a report, and that only stops new admissions.
+- Losing the server kills nothing. After `--unreconciled-after`, 5 minutes by default, without an answer, the agent reconciles its pods with the first answer that lists them, and kills only containers whose pods are gone. Quota on the server drops after 15 seconds without a report, and that only stops new admissions.
 
 ## Running the server
 
@@ -151,7 +151,7 @@ Each ClusterQueue's quota is the sum over the team's lending machines, per class
 - It is not under an admin hold and its phase is `lending`.
 - Its node exists, is Ready and its Lease was renewed in the last 40 seconds.
 
-When one stops being true, the quota drops at the next pass. Lowering quota never evicts anything, so a running pod is killed only by a reclaim. After a server restart quota stays as it was until the warm-up ends, so a restart does not drop every team to zero.
+When one stops being true, the quota drops at the next pass. Lowering quota never evicts anything, so a running pod is killed only by a reclaim. For 15 seconds after the server starts nothing changes and quota stays as it was, so a restart does not drop every team to zero.
 
 The controller taints a node that doesn't lend with `scav.dev/held=true:NoSchedule` and removes the taint when it lends again. The `scav.dev/pending` taint of an unapproved node is separate.
 
