@@ -14,6 +14,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/juanfont/scavengers/internal/server/agentapi"
 	"github.com/juanfont/scavengers/internal/server/api"
+	"github.com/juanfont/scavengers/internal/server/authz"
 	"github.com/juanfont/scavengers/internal/server/controller"
 	"github.com/juanfont/scavengers/internal/server/database"
 	"github.com/juanfont/scavengers/internal/server/enrol"
@@ -214,6 +215,12 @@ func (a *App) Run(ctx context.Context) (err error) {
 	}
 	srv := &http.Server{Handler: router, ReadHeaderTimeout: 10 * time.Second}
 
+	authzLn, err := net.Listen("tcp", a.config.K3s.AuthzListen)
+	if err != nil {
+		return fmt.Errorf("authorization webhook: %w", err)
+	}
+	authzSrv := &http.Server{Handler: authz.Handler(store, log.Logger), ReadHeaderTimeout: 5 * time.Second}
+
 	g := newGroup(ctx)
 	g.Go("headscale", func(ctx context.Context) error {
 		select {
@@ -256,6 +263,23 @@ func (a *App) Run(ctx context.Context) (err error) {
 		return nil
 	})
 
+	g.Go("authorization webhook", func(ctx context.Context) error {
+		if err := authzSrv.Serve(authzLn); !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	})
+	g.Go("authorization webhook shutdown", func(ctx context.Context) error {
+		<-ctx.Done()
+		sctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := authzSrv.Shutdown(sctx); err != nil {
+			log.Error().Err(err).Msg("Shutting down the authorization webhook")
+		}
+		return nil
+	})
+
+	log.Info().Str("addr", authzLn.Addr().String()).Msg("Authorization webhook listening")
 	log.Info().Str("addr", ln.Addr().String()).Bool("tls", portalTLS != nil).Msg("Portal listening")
 	close(a.ready)
 

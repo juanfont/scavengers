@@ -30,4 +30,5 @@ func init() {
 	rootCmd.AddCommand(machineCmd)
 	rootCmd.AddCommand(holdCmd)
 	rootCmd.AddCommand(releaseCmd)
+	rootCmd.AddCommand(k3sCmd)
 }
