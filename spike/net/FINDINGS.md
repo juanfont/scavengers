@@ -6,7 +6,7 @@ Machines that already run Tailscale can join, as long as Scav's tailnet never to
 
 ## Tun mode fails
 
-tailscaled hardcodes its Linux routing. Table 52, the ip rules from priority 5200 up, its firewall mark and its iptables chain names are constants in `wgengine/router/osrouter/router_linux.go`. A second instance shares all of them with the first. `t-two-tun.sh` shows the result:
+tailscaled hardcodes its Linux routing. Table 52, the ip rules from priority 5200 up, its firewall mark and its iptables chain names are constants in `wgengine/router/osrouter/router_linux.go`. A second instance shares all of them with the first. `t-two-tun.sh`, deleted since and still in git history, shows the result:
 
 | Step | Table 52 on the host |
 | --- | --- |
