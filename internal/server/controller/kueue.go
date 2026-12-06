@@ -161,7 +161,8 @@ func apply(ctx context.Context, dyn dynamic.Interface, gvr schema.GroupVersionRe
 
 // StaleClusterQueues lists the ClusterQueues the controller made for teams no
 // longer in the config and returns them with zero quota for every resource
-// and stopPolicy None, to be applied. They are not deleted, so the workloads
+// and stopPolicy Hold, to be applied. Hold stops new admissions, so a removed
+// team can't borrow from the cohort. They are not deleted, so the workloads
 // they admitted keep running.
 func StaleClusterQueues(ctx context.Context, dyn dynamic.Interface, teams []types.Team) ([]*unstructured.Unstructured, error) {
 	list, err := dyn.Resource(clusterQueueGVR).List(ctx, metav1.ListOptions{
@@ -183,7 +184,7 @@ func StaleClusterQueues(ctx context.Context, dyn dynamic.Interface, teams []type
 		if err != nil || spec == nil {
 			return nil, fmt.Errorf("clusterqueue %s has no spec", cq.GetName())
 		}
-		spec["stopPolicy"] = "None"
+		spec["stopPolicy"] = "Hold"
 		groups, _ := spec["resourceGroups"].([]any)
 		for _, g := range groups {
 			gm, _ := g.(map[string]any)

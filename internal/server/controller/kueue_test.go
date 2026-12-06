@@ -257,8 +257,8 @@ func TestRemovedTeamQueueZeroed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v, _, _ := unstructured.NestedString(o.Object, "spec", "stopPolicy"); v != "None" {
-		t.Errorf("team-old stopPolicy %q, want None", v)
+	if v, _, _ := unstructured.NestedString(o.Object, "spec", "stopPolicy"); v != "Hold" {
+		t.Errorf("team-old stopPolicy %q, want Hold", v)
 	}
 	groups, _, _ := unstructured.NestedSlice(o.Object, "spec", "resourceGroups")
 	n := 0
