@@ -410,6 +410,10 @@ func sleep(ctx context.Context, d time.Duration) bool {
 // the running orphans in the first list, and the tenants with a process on
 // the card in the first full look at it. A container first seen later is
 // left alone, live list or not.
+// ErrNoTenantList is Orphans' error when it could not list the tenants. It
+// killed nothing then.
+var ErrNoTenantList = errors.New("list tenants")
+
 func Orphans(ctx context.Context, d Deps, live map[string]bool) Result {
 	r := newRun(d)
 	o := &orphanRun{run: r, live: live, uids: map[string]string{}, targets: map[string]bool{}, logged: map[string]bool{}}
@@ -429,7 +433,7 @@ func Orphans(ctx context.Context, d Deps, live map[string]bool) Result {
 	tenants, err := r.tenants(ctx, time.Time{})
 	if err != nil {
 		phases["kill"] = time.Since(t)
-		return done(fmt.Errorf("list tenants: %w", err))
+		return done(fmt.Errorf("%w: %w", ErrNoTenantList, err))
 	}
 	r.remember(tenants)
 	r.stopAll(ctx, o.pick(tenants), time.Time{})

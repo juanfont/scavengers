@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/juanfont/scavengers/internal/agent/dnat"
 	"github.com/juanfont/scavengers/internal/agent/join"
+	"github.com/juanfont/scavengers/internal/agent/machine"
 	"github.com/juanfont/scavengers/internal/agent/reclaim"
 	"github.com/juanfont/scavengers/internal/agent/report"
 	"github.com/juanfont/scavengers/internal/agent/state"
@@ -326,6 +328,9 @@ func (d *daemon) killOrphans(ctx context.Context, live map[string]bool) error {
 	res := reclaim.Orphans(ctx, d.deps, live)
 	if len(res.Killed) > 0 {
 		log.Printf("reconcile: killed %v, their pods are not bound here", shortAll(res.Killed))
+	}
+	if errors.Is(res.Err, reclaim.ErrNoTenantList) && len(res.Killed) == 0 {
+		return fmt.Errorf("%w, %w", machine.ErrNothingKilled, res.Err)
 	}
 	return res.Err
 }

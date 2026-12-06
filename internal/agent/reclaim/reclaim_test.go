@@ -1091,8 +1091,8 @@ func TestOrphansFailWithoutRuntime(t *testing.T) {
 	rt := newFakeRT(card)
 	rt.setTenantsErr(errors.New("down"))
 	res := Orphans(context.Background(), orphanDeps(rt, card, &pids{}, &cgroups{}), map[string]bool{})
-	if res.Err == nil {
-		t.Fatal("reconciled without a tenant list")
+	if !errors.Is(res.Err, ErrNoTenantList) || len(res.Killed) != 0 {
+		t.Fatalf("result %+v, want ErrNoTenantList and nothing killed", res)
 	}
 }
 

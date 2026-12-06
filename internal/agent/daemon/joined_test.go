@@ -632,6 +632,43 @@ func TestReconcileKillsOrphans(t *testing.T) {
 	f.waitPhase(state.Lending)
 }
 
+// TestReconcileRuntimeDownRetries checks a reconcile that cannot list the
+// tenants, as when the agent starts before containerd, kills nothing and
+// quarantines nothing. It keeps the flag and succeeds on a later answer.
+func TestReconcileRuntimeDownRetries(t *testing.T) {
+	f, srv, clock := silentFixture(t)
+	f.rt.add(otherID)
+	f.rt.uids[otherID] = "uid-gone"
+	f.run()
+	f.waitPhase(state.Lending)
+	f.rt.mu.Lock()
+	f.rt.listErr = errors.New("containerd not up")
+	f.rt.mu.Unlock()
+	clock.Add(time.Hour)
+	eventually(t, "NeedsReconcile on disk", func() bool { return f.loadState().NeedsReconcile })
+
+	srv.set(joinproto.ReportAnswer{LivePods: []string{}}, nil)
+	time.Sleep(time.Second)
+	st := f.loadState()
+	if len(st.Holds) != 0 || !st.NeedsReconcile {
+		t.Fatalf("with the runtime down: holds %v, flag %v, want no hold and the flag", st.Holds, st.NeedsReconcile)
+	}
+	if rep := f.do(api.OpStatus); rep.Phase != string(state.Lending) {
+		t.Fatalf("phase %s with the runtime down, want lending", rep.Phase)
+	}
+
+	f.rt.mu.Lock()
+	f.rt.listErr = nil
+	f.rt.mu.Unlock()
+	eventually(t, "the flag cleared", func() bool { return !f.loadState().NeedsReconcile })
+	if got := f.rt.stopped(); !slices.Equal(got, []string{otherID}) {
+		t.Fatalf("stopped %v, want the orphan", got)
+	}
+	if st := f.loadState(); len(st.Holds) != 0 {
+		t.Fatalf("holds %v after the reconcile", st.Holds)
+	}
+}
+
 // TestReconcileVerifyFailedQuarantines checks an orphan process that stays
 // on the card sets verify-failed and keeps the flag.
 func TestReconcileVerifyFailedQuarantines(t *testing.T) {

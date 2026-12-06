@@ -3,6 +3,7 @@ package machine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -659,6 +660,23 @@ func TestReconcileFailureSetsVerifyFailed(t *testing.T) {
 		t.Fatal("flag cleared after a failed verify")
 	}
 	f.wantPhase(state.Quarantined, false)
+}
+
+func TestReconcileNothingKilledKeepsFlagWithoutHold(t *testing.T) {
+	fail := fmt.Errorf("%w: list tenants: containerd down", ErrNothingKilled)
+	f := newFixture(t)
+	f.withOptions(WithOrphans(func(context.Context, map[string]bool) error { return fail }))
+	f.m.Start()
+	f.markSilent()
+	if err := f.m.Reconcile(context.Background(), map[string]bool{}); !errors.Is(err, ErrNothingKilled) {
+		t.Fatalf("err = %v, want ErrNothingKilled", err)
+	}
+	s, err := state.Load(f.path)
+	must(t, err)
+	if len(s.Holds) != 0 || !s.NeedsReconcile {
+		t.Fatalf("holds %v, flag %v, want no hold and the flag", s.Holds, s.NeedsReconcile)
+	}
+	f.wantPhase(state.Lending, true)
 }
 
 func TestReconcileWithoutOrphansKeepsFlag(t *testing.T) {

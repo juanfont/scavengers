@@ -34,9 +34,14 @@ func WithCooldown(d time.Duration) Option {
 	return func(m *Machine) { m.cooldown = d }
 }
 
+// ErrNothingKilled is what an orphans function wraps when it failed before
+// killing anything, as when containerd is not up yet. Reconcile then keeps
+// the flag, sets no hold and tries again on the next answer.
+var ErrNothingKilled = errors.New("nothing killed")
+
 // WithOrphans sets how Reconcile kills tenant containers whose pod UID is
 // not in live and verifies they left the GPU. It returns an error unless
-// verified. Without it Reconcile never clears the hold.
+// verified. Without it Reconcile never clears the flag.
 func WithOrphans(f func(ctx context.Context, live map[string]bool) error) Option {
 	return func(m *Machine) { m.orphans = f }
 }
@@ -329,8 +334,9 @@ func (m *Machine) MarkIfSilent(after time.Duration, start time.Time) (bool, erro
 // Reconcile kills every tenant container whose pod UID is not in live,
 // verifies they left the GPU, and then clears NeedsReconcile. Without the
 // flag it does nothing. A nil live, or no WithOrphans, leaves the flag and
-// kills nothing. A failed verification sets the VerifyFailed hold, which
-// quarantines the machine, and leaves the flag.
+// kills nothing. So does a failure before anything was killed. A failed
+// verification sets the VerifyFailed hold, which quarantines the machine,
+// and leaves the flag.
 func (m *Machine) Reconcile(ctx context.Context, live map[string]bool) error {
 	m.mu.Lock()
 	needed := m.st.NeedsReconcile
@@ -345,6 +351,9 @@ func (m *Machine) Reconcile(ctx context.Context, live map[string]bool) error {
 		return errors.New("cannot kill orphans, still needs reconcile")
 	}
 	if err := orphans(ctx, live); err != nil {
+		if errors.Is(err, ErrNothingKilled) {
+			return err
+		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		next := m.cloneLocked()

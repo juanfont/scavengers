@@ -38,6 +38,8 @@ type fakeRT struct {
 	listDelay time.Duration
 	// uids gives containers a pod UID.
 	uids map[string]string
+	// listErr fails every Tenants call.
+	listErr error
 }
 
 // Cached returns the last Tenants result.
@@ -68,6 +70,9 @@ func (f *fakeRT) Tenants(ctx context.Context) ([]runtime.Container, error) {
 	time.Sleep(delay)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
 	var out []runtime.Container
 	for id, r := range f.running {
 		if r {
