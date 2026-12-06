@@ -48,6 +48,8 @@ oidc:
 tailnet:
   server_url: "https://scav.example.com:8443"
   listen_addr: "0.0.0.0:8443"
+  # Server state, back it up with the database. Agents dial the server at the
+  # tailnet address kept in server-tsnet under it.
   data_dir: "/var/lib/scav-server/tailnet"
   tls_cert: "/etc/scav-server/tls/cert.pem"
   tls_key: "/etc/scav-server/tls/key.pem"
@@ -63,6 +65,10 @@ tailnet:
 #   --kube-controller-manager-arg=allocate-node-cidrs=false
 #   --cluster-cidr=10.40.0.0/13
 # The server, not k3s, hands each node its pod range from 10.40.0.0/13.
+# Before k3s starts, put 198.18.0.1/32 on a dummy interface on this host, and
+# give this host's own node a bridge CNI config on a range outside
+# 10.40.0.0/13, like 10.39.255.0/24, so it never overlaps the agents' pool.
+# README.md has the commands.
 k3s:
   # Runs k3s token create and k3s token delete.
   binary: "k3s"
