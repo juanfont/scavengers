@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -66,6 +67,10 @@ func loginCmd(args []string, stdout, stderr io.Writer) int {
 		}
 		ca = string(b)
 	}
+	if err := checkHTTPS(*server); err != nil {
+		fmt.Fprintf(stderr, "login failed: %v\n", err)
+		return 1
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 	ctx, cancel2 := context.WithTimeout(ctx, loginTimeout)
@@ -78,6 +83,33 @@ func loginCmd(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stdout, msg)
 	return 0
+}
+
+// checkHTTPS refuses a plain http server, except on the loopback so local
+// setups and tests work.
+func checkHTTPS(server string) error {
+	u, err := url.Parse(server)
+	if err != nil {
+		return err
+	}
+	switch u.Hostname() {
+	case "127.0.0.1", "::1", "localhost":
+		if u.Scheme == "http" || u.Scheme == "https" {
+			return nil
+		}
+	}
+	if u.Scheme != "https" {
+		return errors.New("--server must be https")
+	}
+	return nil
+}
+
+// ctxErr says why a flow stopped waiting.
+func ctxErr(ctx context.Context) error {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return errors.New("login cancelled")
+	}
+	return errors.New("timed out waiting for the browser")
 }
 
 func login(ctx context.Context, server, ca string, device bool, kubeconfig string, stderr io.Writer) (string, error) {
@@ -94,10 +126,8 @@ func login(ctx context.Context, server, ca string, device bool, kubeconfig strin
 	if err != nil {
 		return "", fmt.Errorf("identity provider: %w", err)
 	}
-	// The proxy decides access from the ID token. The CLI config does not
-	// carry the groups claim name, so the teams in the login message come from
-	// "groups". For an IdP that names it otherwise the message is the only
-	// thing that changes.
+	// The proxy decides access from the ID token, and the teams in the login
+	// message come from the proxy too.
 	conf := &oauth2.Config{
 		ClientID: cfg.ClientID,
 		Endpoint: prov.Endpoint(),
@@ -105,10 +135,14 @@ func login(ctx context.Context, server, ca string, device bool, kubeconfig strin
 	}
 
 	var tok *oauth2.Token
+	nonce := ""
 	if device {
 		tok, err = deviceFlow(octx, conf, stderr)
 	} else {
-		tok, err = pkceFlow(octx, conf, stderr)
+		if nonce, err = randomString(24); err != nil {
+			return "", err
+		}
+		tok, err = pkceFlow(octx, conf, nonce, stderr)
 	}
 	if err != nil {
 		return "", err
@@ -121,9 +155,11 @@ func login(ctx context.Context, server, ca string, device bool, kubeconfig strin
 	if err != nil {
 		return "", fmt.Errorf("ID token: %w", err)
 	}
+	if !device && idt.Nonce != nonce {
+		return "", errors.New("ID token: nonce does not match")
+	}
 	var claims struct {
-		Email  string   `json:"email"`
-		Groups []string `json:"groups"`
+		Email string `json:"email"`
 	}
 	if err := idt.Claims(&claims); err != nil {
 		return "", fmt.Errorf("ID token: %w", err)
@@ -133,7 +169,7 @@ func login(ctx context.Context, server, ca string, device bool, kubeconfig strin
 	}
 
 	f := &session.File{
-		Server: server, CA: ca, Issuer: cfg.Issuer, ClientID: cfg.ClientID,
+		Server: server, APIServer: cfg.APIServer, CA: ca, Issuer: cfg.Issuer, ClientID: cfg.ClientID,
 		IDToken: raw, RefreshToken: tok.RefreshToken, Expiry: idt.Expiry,
 	}
 	if err := f.Save(); err != nil {
@@ -143,16 +179,11 @@ func login(ctx context.Context, server, ca string, device bool, kubeconfig strin
 		return "", err
 	}
 
-	var teams []string
-	for _, t := range cfg.Teams {
-		for _, g := range claims.Groups {
-			if g == t {
-				teams = append(teams, t)
-				break
-			}
-		}
-	}
-	if len(teams) == 0 {
+	teams, err := f.Teams(ctx)
+	switch {
+	case err != nil:
+		return fmt.Sprintf("logged in as %s, teams unknown: %v", claims.Email, err), nil
+	case len(teams) == 0:
 		return fmt.Sprintf("logged in as %s, in no team", claims.Email), nil
 	}
 	return fmt.Sprintf("logged in as %s, teams %s", claims.Email, strings.Join(teams, ", ")), nil
@@ -189,7 +220,7 @@ func randomString(n int) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-func pkceFlow(ctx context.Context, conf *oauth2.Config, stderr io.Writer) (*oauth2.Token, error) {
+func pkceFlow(ctx context.Context, conf *oauth2.Config, nonce string, stderr io.Writer) (*oauth2.Token, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
@@ -238,7 +269,7 @@ func pkceFlow(ctx context.Context, conf *oauth2.Config, stderr io.Writer) (*oaut
 	go srv.Serve(ln)
 	defer srv.Close()
 
-	url := conf.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier))
+	url := conf.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier), oidc.Nonce(nonce))
 	fmt.Fprintf(stderr, "open this URL to log in\n%s\n", url)
 	openBrowser(url)
 
@@ -249,7 +280,7 @@ func pkceFlow(ctx context.Context, conf *oauth2.Config, stderr io.Writer) (*oaut
 		}
 		return conf.Exchange(ctx, res.code, oauth2.VerifierOption(verifier))
 	case <-ctx.Done():
-		return nil, errors.New("timed out waiting for the browser")
+		return nil, ctxErr(ctx)
 	}
 }
 
@@ -266,7 +297,11 @@ func deviceFlow(ctx context.Context, conf *oauth2.Config, stderr io.Writer) (*oa
 	} else {
 		fmt.Fprintf(stderr, "go to %s and enter the code %s\n", da.VerificationURI, da.UserCode)
 	}
-	return conf.DeviceAccessToken(ctx, da)
+	tok, err := conf.DeviceAccessToken(ctx, da)
+	if err != nil && ctx.Err() != nil {
+		return nil, ctxErr(ctx)
+	}
+	return tok, err
 }
 
 // writeKubeconfig merges the scav cluster, user and context into the file and
@@ -311,8 +346,42 @@ func writeKubeconfig(path, apiServer, ca string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	if err := clientcmd.WriteToFile(*kc, path); err != nil {
+	b, err := clientcmd.Write(*kc)
+	if err != nil {
 		return err
 	}
-	return os.Chmod(path, 0o600)
+	return writeFileAtomic(path, b)
+}
+
+// writeFileAtomic replaces path through a 0600 temp file in the same
+// directory, so a crash leaves the old kubeconfig whole.
+func writeFileAtomic(path string, b []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".scav-kubeconfig-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		d.Sync()
+		d.Close()
+	}
+	return nil
 }
