@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -37,7 +38,7 @@ func byName(objs []*unstructured.Unstructured, name string) *unstructured.Unstru
 }
 
 func TestKueueObjectsLayout(t *testing.T) {
-	d := KueueObjects(teams, classes, testQuota())
+	d := KueueObjects(teams, classes, testQuota(), false)
 
 	if len(d.Flavors) != 2 || len(d.ClusterQueues) != 2 || len(d.Namespaces) != 2 || len(d.LocalQueues) != 2 {
 		t.Fatalf("counts %d %d %d %d", len(d.Flavors), len(d.ClusterQueues), len(d.Namespaces), len(d.LocalQueues))
@@ -54,20 +55,16 @@ func TestKueueObjectsLayout(t *testing.T) {
 		t.Fatalf("namespace labels %v", ns.GetLabels())
 	}
 
-	lq := byName(d.LocalQueues, "default")
-	if lq == nil {
-		t.Fatal("no local queue")
-	}
-	for _, q := range d.LocalQueues {
+	for i, q := range d.LocalQueues {
 		cq, _, _ := unstructured.NestedString(q.Object, "spec", "clusterQueue")
-		if q.GetName() != "default" || q.GetNamespace() != cq {
+		if q.GetName() != "default" || q.GetNamespace() != teams[i].Name || cq != teams[i].Name {
 			t.Fatalf("local queue %v", q.Object)
 		}
 	}
 }
 
 func TestKueueObjectsClusterQueue(t *testing.T) {
-	d := KueueObjects(teams, classes, testQuota())
+	d := KueueObjects(teams, classes, testQuota(), false)
 	for _, name := range []string{"team-a", "team-b"} {
 		cq := byName(d.ClusterQueues, name)
 		o := cq.Object
@@ -158,7 +155,7 @@ func newFake() *dynamicfake.FakeDynamicClient {
 func TestKueueObjectsValidate(t *testing.T) {
 	ctx := context.Background()
 	dyn := fakeDyn()
-	d := KueueObjects(teams, classes, testQuota())
+	d := KueueObjects(teams, classes, testQuota(), false)
 	for i := 0; i < 2; i++ {
 		if err := ApplyKueue(ctx, dyn, d); err != nil {
 			t.Fatal(err)
@@ -174,32 +171,58 @@ func TestKueueObjectsValidate(t *testing.T) {
 		{namespaceGVR, "", "team-b"},
 		{localQueueGVR, "team-a", "default"},
 	} {
-		if _, err := dyn.Resource(c.gvr).Namespace(c.ns).Get(ctx, c.name, metav1GetOptions()); err != nil {
+		if _, err := dyn.Resource(c.gvr).Namespace(c.ns).Get(ctx, c.name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("%s %s: %v", c.gvr.Resource, c.name, err)
 		}
 	}
 }
 
-func TestHoldAll(t *testing.T) {
+func TestStopPolicyIsDeclarative(t *testing.T) {
 	ctx := context.Background()
 	dyn := fakeDyn()
-	if err := ApplyKueue(ctx, dyn, KueueObjects(teams, classes, testQuota())); err != nil {
-		t.Fatal(err)
-	}
+	more := append([]types.Team{}, teams...)
+	more = append(more, types.Team{Name: "team-c"})
 	for _, c := range []struct {
-		on   bool
+		hold bool
 		want string
 	}{{true, "Hold"}, {false, "None"}} {
-		if err := HoldAll(ctx, dyn, c.on); err != nil {
+		if err := ApplyKueue(ctx, dyn, KueueObjects(more, classes, testQuota(), c.hold)); err != nil {
 			t.Fatal(err)
 		}
-		for _, n := range []string{"team-a", "team-b"} {
-			o, err := dyn.Resource(clusterQueueGVR).Get(ctx, n, metav1GetOptions())
+		for _, n := range []string{"team-a", "team-b", "team-c"} {
+			o, err := dyn.Resource(clusterQueueGVR).Get(ctx, n, metav1.GetOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
 			if v, _, _ := unstructured.NestedString(o.Object, "spec", "stopPolicy"); v != c.want {
 				t.Fatalf("%s stopPolicy %q, want %q", n, v, c.want)
+			}
+		}
+	}
+}
+
+func TestManagedByLabel(t *testing.T) {
+	d := KueueObjects(teams, classes, testQuota(), false)
+	for _, l := range [][]*unstructured.Unstructured{d.Flavors, d.ClusterQueues, d.Namespaces, d.LocalQueues} {
+		for _, o := range l {
+			if o.GetLabels()["app.kubernetes.io/managed-by"] != "scav-controller" {
+				t.Fatalf("%s %s labels %v", o.GetKind(), o.GetName(), o.GetLabels())
+			}
+		}
+	}
+	if byName(d.Namespaces, "team-a").GetLabels()["scav.dev/tenant"] != "true" {
+		t.Fatal("tenant label lost")
+	}
+}
+
+func TestClusterQueueFlavorsMatchFlavorObjects(t *testing.T) {
+	d := KueueObjects(teams, classes, testQuota(), false)
+	for _, cq := range d.ClusterQueues {
+		groups, _, _ := unstructured.NestedSlice(cq.Object, "spec", "resourceGroups")
+		fl := groups[0].(map[string]any)["flavors"].([]any)
+		for i, f := range fl {
+			if f.(map[string]any)["name"] != d.Flavors[i].GetName() || d.Flavors[i].GetName() != classes[i] {
+				t.Fatalf("flavor %d is %v", i, f)
 			}
 		}
 	}

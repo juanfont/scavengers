@@ -30,6 +30,25 @@ var (
 	namespaceGVR    = schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}
 )
 
+func meta(name, namespace string) map[string]any {
+	m := map[string]any{
+		"name":   name,
+		"labels": map[string]any{"app.kubernetes.io/managed-by": fieldManager},
+	}
+	if namespace != "" {
+		m["namespace"] = namespace
+	}
+	return m
+}
+
+func withLabels(m, extra map[string]any) map[string]any {
+	l := m["labels"].(map[string]any)
+	for k, v := range extra {
+		l[k] = v
+	}
+	return m
+}
+
 // Amount is what a team may use of one class.
 type Amount struct {
 	GPUs        int64
@@ -44,8 +63,6 @@ type Desired struct {
 	Namespaces, LocalQueues, ClusterQueues, Flavors []*unstructured.Unstructured
 }
 
-func metav1GetOptions() metav1.GetOptions { return metav1.GetOptions{} }
-
 func quantity(q resource.Quantity) string {
 	if q.IsZero() {
 		return "0"
@@ -54,14 +71,19 @@ func quantity(q resource.Quantity) string {
 }
 
 // KueueObjects builds the flavors, queues and namespaces for the teams and
-// classes. Every team lists every class.
-func KueueObjects(teams []types.Team, classes []string, quota Quota) Desired {
+// classes. Every team lists every class. With hold every team ClusterQueue
+// carries stopPolicy Hold, so a queue made during a hold starts held.
+func KueueObjects(teams []types.Team, classes []string, quota Quota, hold bool) Desired {
+	stopPolicy := "None"
+	if hold {
+		stopPolicy = "Hold"
+	}
 	var d Desired
 	for _, class := range classes {
 		d.Flavors = append(d.Flavors, &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": kueueAPI,
 			"kind":       "ResourceFlavor",
-			"metadata":   map[string]any{"name": class},
+			"metadata":   meta(class, ""),
 			"spec": map[string]any{
 				"nodeLabels": map[string]any{classLabel: class},
 			},
@@ -85,9 +107,10 @@ func KueueObjects(teams []types.Team, classes []string, quota Quota) Desired {
 		d.ClusterQueues = append(d.ClusterQueues, &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": kueueAPI,
 			"kind":       "ClusterQueue",
-			"metadata":   map[string]any{"name": t.Name},
+			"metadata":   meta(t.Name, ""),
 			"spec": map[string]any{
 				"cohortName": cohortName,
+				"stopPolicy": stopPolicy,
 				"namespaceSelector": map[string]any{
 					"matchLabels": map[string]any{"scav.dev/team": t.Name},
 				},
@@ -106,19 +129,16 @@ func KueueObjects(teams []types.Team, classes []string, quota Quota) Desired {
 		d.Namespaces = append(d.Namespaces, &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "v1",
 			"kind":       "Namespace",
-			"metadata": map[string]any{
-				"name": t.Name,
-				"labels": map[string]any{
-					"scav.dev/tenant": "true",
-					"scav.dev/team":   t.Name,
-				},
-			},
+			"metadata": withLabels(meta(t.Name, ""), map[string]any{
+				"scav.dev/tenant": "true",
+				"scav.dev/team":   t.Name,
+			}),
 		}})
 
 		d.LocalQueues = append(d.LocalQueues, &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": kueueAPI,
 			"kind":       "LocalQueue",
-			"metadata":   map[string]any{"name": "default", "namespace": t.Name},
+			"metadata":   meta("default", t.Name),
 			"spec":       map[string]any{"clusterQueue": t.Name},
 		}})
 	}
@@ -155,27 +175,6 @@ func ApplyKueue(ctx context.Context, dyn dynamic.Interface, d Desired) error {
 			if err := apply(ctx, dyn, s.gvr, o); err != nil {
 				return err
 			}
-		}
-	}
-	return nil
-}
-
-// HoldAll sets spec.stopPolicy to Hold or None on every team ClusterQueue.
-func HoldAll(ctx context.Context, dyn dynamic.Interface, on bool) error {
-	policy := "None"
-	if on {
-		policy = "Hold"
-	}
-	list, err := dyn.Resource(clusterQueueGVR).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return fmt.Errorf("list cluster queues: %w", err)
-	}
-	patch := []byte(fmt.Sprintf(`{"spec":{"stopPolicy":%q}}`, policy))
-	for _, cq := range list.Items {
-		_, err := dyn.Resource(clusterQueueGVR).Patch(ctx, cq.GetName(), k8stypes.MergePatchType, patch,
-			metav1.PatchOptions{FieldManager: fieldManager})
-		if err != nil {
-			return fmt.Errorf("hold cluster queue %s: %w", cq.GetName(), err)
 		}
 	}
 	return nil
