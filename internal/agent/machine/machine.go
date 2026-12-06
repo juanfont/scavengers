@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"os"
 	"slices"
@@ -295,11 +296,12 @@ func (m *Machine) SetAdmin(on bool, note string) error {
 }
 
 // Exchanged records a report the server answered at t. It is written to
-// disk at most once a minute on its own; any other save carries it too.
+// disk at most once a minute on its own, and at once when t is before the
+// value on disk; any other save carries it too.
 func (m *Machine) Exchanged(t time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.savedExchange.IsZero() && t.Sub(m.savedExchange) < exchangeSaveEvery {
+	if !m.savedExchange.IsZero() && !t.Before(m.savedExchange) && t.Sub(m.savedExchange) < exchangeSaveEvery {
 		m.st.LastExchange = t
 		return nil
 	}
@@ -319,11 +321,19 @@ func (m *Machine) MarkIfSilent(after time.Duration, start time.Time) (bool, erro
 	if m.st.NeedsReconcile {
 		return false, nil
 	}
+	now := m.clock()
+	if m.st.LastExchange.After(now) {
+		// The clock went back, or the file was written with a wrong one.
+		// Counting from the future would hold off detection until the clock
+		// catches up, so count from now. The next save carries it.
+		log.Printf("machine: last exchange %s is in the future, counting silence from now", m.st.LastExchange.Format(time.RFC3339))
+		m.st.LastExchange = now
+	}
 	ref := m.st.LastExchange
 	if ref.IsZero() {
 		ref = start
 	}
-	if m.clock().Sub(ref) < after {
+	if now.Sub(ref) < after {
 		return false, nil
 	}
 	next := m.cloneLocked()

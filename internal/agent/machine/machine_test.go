@@ -577,6 +577,44 @@ func TestMarkIfSilent(t *testing.T) {
 	}
 }
 
+// A LastExchange in the future, as after the clock went back, counts from
+// now instead of holding off silence detection until the clock catches up.
+func TestMarkIfSilentFutureExchange(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	start := f.now
+	after := 5 * time.Minute
+	must(t, f.m.Exchanged(start.Add(time.Hour)))
+
+	if set, _ := f.m.MarkIfSilent(after, start); set {
+		t.Fatal("marked at once")
+	}
+	f.now = start.Add(4 * time.Minute)
+	if set, _ := f.m.MarkIfSilent(after, start); set {
+		t.Fatal("marked 4 min after the clamp")
+	}
+	f.now = start.Add(5 * time.Minute)
+	set, err := f.m.MarkIfSilent(after, start)
+	must(t, err)
+	if !set {
+		t.Fatal("not marked 5 min after a LastExchange in the future was clamped")
+	}
+}
+
+// An exchange earlier than the one on disk, as after the clock went back, is
+// written at once, so the future value does not stay on disk.
+func TestExchangedBeforeSavedPersisted(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	must(t, f.m.Exchanged(f.now.Add(time.Hour)))
+	must(t, f.m.Exchanged(f.now))
+	s, err := state.Load(f.path)
+	must(t, err)
+	if !s.LastExchange.Equal(f.now) {
+		t.Fatalf("on disk %v, want %v", s.LastExchange, f.now)
+	}
+}
+
 func (f *fixture) needsReconcile() bool {
 	f.t.Helper()
 	s, err := state.Load(f.path)
