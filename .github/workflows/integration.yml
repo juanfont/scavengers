@@ -36,6 +36,9 @@ jobs:
         id: suite
         env:
           EXPECT: "7"
+        # An explicit bash runs with pipefail, so a failing go test fails the
+        # step even through tee and jq.
+        shell: bash
         run: |
           go test -tags integration -json -timeout 60m ./test/integration/ -run "$AGENT_TESTS" \
             | tee "$RUNNER_TEMP/suite.json" | jq -rj 'select(.Action == "output") | .Output'
@@ -78,6 +81,9 @@ jobs:
         id: suite
         env:
           EXPECT: "6"
+        # An explicit bash runs with pipefail, so a failing go test fails the
+        # step even through tee and jq.
+        shell: bash
         run: |
           go test -tags integration -json -timeout 60m ./test/integration/ -run "$SERVER_TESTS" \
             | tee "$RUNNER_TEMP/suite.json" | jq -rj 'select(.Action == "output") | .Output'
