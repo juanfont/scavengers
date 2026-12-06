@@ -62,12 +62,16 @@ tailnet:
 #   --flannel-backend=none
 #   --advertise-address=198.18.0.1
 #   --tls-san=198.18.0.1
+#   --bind-address=198.18.0.1
 #   --kube-controller-manager-arg=allocate-node-cidrs=false
 #   --cluster-cidr=10.40.0.0/13
 # The server, not k3s, hands each node its pod range from 10.40.0.0/13.
 # Before k3s starts, put 198.18.0.1/32 on a dummy interface on this host, and
 # give this host's own node a bridge CNI config on a range outside
 # 10.40.0.0/13, like 10.39.255.0/24, so it never overlaps the agents' pool.
+# Load the nftables table from README.md too. It drops TCP to 6443 and 6444
+# from anywhere but this host and its pods. Without it a retired machine can
+# still reach the API server with its old certificates.
 # README.md has the commands.
 k3s:
   # Runs k3s token create and k3s token delete.

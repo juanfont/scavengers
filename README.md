@@ -54,9 +54,9 @@ Copy `config.example.yml` to `config.yml` and fill it in. The keys that matter:
 - `tailnet.*` for Headscale. It listens on its own port, `tailnet.listen_addr`, and agents reach it at `tailnet.server_url`. It needs a real TLS certificate, `tailnet.tls_cert` and `tailnet.tls_key`, for that address.
 - `k3s.binary`, `k3s.kubeconfig` and `k3s.api_upstream` say how the server talks to k3s.
 
-Run k3s with the flags listed in `config.example.yml`. The server, not k3s, hands each node its pod range from `10.40.0.0/13`.
+Run k3s with the flags listed in `config.example.yml`. The server, not k3s, hands each node its pod range from `10.40.0.0/13`. With `--bind-address=198.18.0.1`, k3s listens on that address and on loopback, and its kubeconfig points at `https://198.18.0.1:6443`.
 
-The server host needs two more things before k3s starts:
+The server host needs three more things before k3s starts:
 
 - The API server's virtual address, `198.18.0.1`, on a dummy interface. Every agent reaches the API server at that address through Scav's tailnet.
 
@@ -65,6 +65,21 @@ The server host needs two more things before k3s starts:
   ip addr add 198.18.0.1/32 dev scav-vip
   ip link set scav-vip up
   ```
+
+- A firewall that keeps the API server off the network. Agents reach it only through Scav's tailnet, which ends on this host at `127.0.0.1:6443`. A retired machine keeps valid client certificates, since Kubernetes can't revoke them, so the network must not be a second way in. `--bind-address=198.18.0.1` keeps k3s off the host's other addresses, but Linux takes a packet for any local address on any interface, and kube-proxy forwards the `kubernetes` service's cluster IP to `198.18.0.1:6443` whatever interface it came in on. A neighbour that routes either address through this host would get in. This nftables table drops TCP to 6443 and 6444 unless it comes from this host or from the server node's pods on `cni0`:
+
+  ```
+  nft -f - <<'NFT'
+  table inet scav-apiserver {
+    chain input {
+      type filter hook input priority filter; policy accept;
+      iifname != { "lo", "cni0" } tcp dport { 6443, 6444 } drop
+    }
+  }
+  NFT
+  ```
+
+  Load it at boot, before k3s starts, for example from `/etc/nftables.conf`. It is a table of its own, so k3s and kube-proxy don't touch it, and a drop there holds whatever their chains accept. Port 6444 is kube-apiserver itself on `127.0.0.1`, and kube-proxy turns on `route_localnet`, so it is dropped too. It needs `nft`, which hosts on iptables-nft have too. Use the bridge name from the CNI config below if yours differs. From another machine, `nc -z -w 3 <server> 6443` must fail.
 
 - A CNI config for the server's own node, since flannel is off. Use a bridge with host-local on a range outside `10.40.0.0/13`, so it never overlaps the agents' pool. The tests use `10.39.255.0/24`:
 
