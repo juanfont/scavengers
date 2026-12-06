@@ -22,6 +22,7 @@ import (
 type fakeOwner struct {
 	mu       sync.Mutex
 	reclaim  api.Reply
+	release  api.Reply
 	ops      []string
 	ended    chan string
 	sessions int
@@ -37,9 +38,17 @@ func (f *fakeOwner) Status() api.Reply {
 	f.record("status")
 	return api.Reply{OK: true, Phase: "owner-held", Holds: []string{"owner", "pause"}, Inflight: 2}
 }
-func (f *fakeOwner) Pause() api.Reply   { f.record("pause"); return api.Reply{OK: true} }
-func (f *fakeOwner) Resume() api.Reply  { f.record("resume"); return api.Reply{OK: true} }
-func (f *fakeOwner) Release() api.Reply { f.record("release"); return api.Reply{OK: true} }
+func (f *fakeOwner) Pause() api.Reply  { f.record("pause"); return api.Reply{OK: true} }
+func (f *fakeOwner) Resume() api.Reply { f.record("resume"); return api.Reply{OK: true} }
+func (f *fakeOwner) Release() api.Reply {
+	f.record("release")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.release.OK && f.release.Error == "" {
+		return api.Reply{OK: true, Cooldown: "10m0s"}
+	}
+	return f.release
+}
 func (f *fakeOwner) Reclaim(context.Context) api.Reply {
 	f.record("reclaim")
 	return f.reclaim
@@ -260,6 +269,25 @@ func TestShortCommands(t *testing.T) {
 		code, out, _ := run(cmd)
 		if code != 0 || out != want {
 			t.Fatalf("%s: exit %d, out %q", cmd, code, out)
+		}
+	}
+}
+
+// scav release says the agent's own cooldown.
+func TestReleaseSaysCooldown(t *testing.T) {
+	f := serve(t)
+	for cooldown, want := range map[string]string{
+		"5s":    "released, lending again in 5 seconds\n",
+		"1m0s":  "released, lending again in 1 minute\n",
+		"1m30s": "released, lending again in 1m30s\n",
+		"":      "released\n",
+	} {
+		f.mu.Lock()
+		f.release = api.Reply{OK: true, Cooldown: cooldown}
+		f.mu.Unlock()
+		code, out, _ := run("release")
+		if code != 0 || out != want {
+			t.Fatalf("cooldown %q: exit %d, out %q, want %q", cooldown, code, out, want)
 		}
 	}
 }

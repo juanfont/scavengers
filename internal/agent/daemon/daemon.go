@@ -732,10 +732,11 @@ func (d *daemon) EndExec(session string) {
 func (d *daemon) Release() api.Reply {
 	log.Printf("owner: release")
 	err := d.m.Release()
-	if err == nil {
-		d.setVerified(time.Time{})
+	if err != nil {
+		return replyErr(err)
 	}
-	return replyErr(err)
+	d.setVerified(time.Time{})
+	return api.Reply{OK: true, Cooldown: d.cfg.Cooldown.String()}
 }
 
 func replyErr(err error) api.Reply {

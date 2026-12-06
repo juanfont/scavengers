@@ -32,6 +32,8 @@ type Reply struct {
 	Holds    []string          `json:"holds,omitempty"`
 	Inflight int               `json:"inflight,omitempty"`
 	Phases   map[string]string `json:"phases,omitempty"`
+	// Cooldown is the agent's cooldown, on a release, as a Go duration.
+	Cooldown string `json:"cooldown,omitempty"`
 }
 
 // OwnerHandler is what the owner socket routes to. The api package only

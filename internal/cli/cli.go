@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/juanfont/scavengers/internal/agent/api"
 )
@@ -30,7 +31,7 @@ const usage = `usage:
   scav resume                 lend again after pause
   scav reclaim --wait         take the machine back and wait until it is yours
   scav exec -- CMD [ARGS...]  take the machine, run CMD, then give it back
-  scav release                give the machine back, lending again in 10 minutes
+  scav release                give the machine back, lending again after the cooldown
   scav join --server URL [--ca FILE] [--k3s PATH] [--hook PATH]
                               join a cluster (root), the token is read from stdin.
                               --ca adds CAs for the portal only. The agent checks
@@ -117,14 +118,37 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	case "resume":
 		op, msg = api.OpResume, "lending resumed"
 	case "release":
-		op, msg = api.OpRelease, "released, lending again in 10 minutes"
+		op, msg = api.OpRelease, "released"
 	}
 	rep, ok := do(c, op, stderr)
 	if !ok || !replyOK(rep, stderr) {
 		return 1
 	}
+	if cmd == "release" {
+		if d, err := time.ParseDuration(rep.Cooldown); err == nil {
+			msg += ", lending again in " + humanDuration(d)
+		}
+	}
 	fmt.Fprintln(stdout, msg)
 	return 0
+}
+
+// humanDuration says whole minutes and whole seconds in words, and anything
+// else as Go does.
+func humanDuration(d time.Duration) string {
+	unit := func(n int64, word string) string {
+		if n == 1 {
+			return "1 " + word
+		}
+		return fmt.Sprintf("%d %ss", n, word)
+	}
+	switch {
+	case d >= time.Minute && d%time.Minute == 0:
+		return unit(int64(d/time.Minute), "minute")
+	case d > 0 && d < time.Minute && d%time.Second == 0:
+		return unit(int64(d/time.Second), "second")
+	}
+	return d.String()
 }
 
 func badUsage(stderr io.Writer) int {

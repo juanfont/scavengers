@@ -328,6 +328,7 @@ func TestReclaimFailureQuarantines(t *testing.T) {
 
 func TestOwnerCommands(t *testing.T) {
 	f := newFixture(t)
+	f.cfg.Cooldown = 7 * time.Minute
 	f.rt.add(tenantID)
 	f.start()
 	f.waitPhase(state.Lending)
@@ -356,8 +357,8 @@ func TestOwnerCommands(t *testing.T) {
 	}
 	f.waitPhase(state.OwnerHeld)
 
-	if rep := f.do(api.OpRelease); !rep.OK {
-		t.Fatalf("release = %+v", rep)
+	if rep := f.do(api.OpRelease); !rep.OK || rep.Cooldown != "7m0s" {
+		t.Fatalf("release = %+v, want ok and cooldown %s", rep, f.cfg.Cooldown)
 	}
 	f.waitPhase(state.Cooldown)
 }
