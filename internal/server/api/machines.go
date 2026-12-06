@@ -122,6 +122,54 @@ func (a *App) CreateMachineHandler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, createMachineResponse{Machine: m, Token: token})
 }
 
+type machineTokenResponse struct {
+	// Token is shown once. The server keeps only its hash.
+	Token string `json:"token"`
+}
+
+// MachineTokenHandler serves POST /api/machines/{id}/token: a new join token for
+// a machine that is not retired, for its owner or an admin in admin mode. A
+// machine the caller may not see answers 404, as if it did not exist. An install
+// that enrols with the new token replaces the machine's current one.
+func (a *App) MachineTokenHandler(w http.ResponseWriter, r *http.Request) {
+	user := auth.GetUserFromContext(r.Context())
+	machineID := mux.Vars(r)["id"]
+	notFound := func() { http.Error(w, "no such machine", http.StatusNotFound) }
+	m, err := a.enrol.Machine(r.Context(), machineID)
+	if errors.Is(err, enrol.ErrNotFound) {
+		notFound()
+		return
+	}
+	if err != nil {
+		a.logger.Error().Err(err).Str("machine", machineID).Msg("Looking up machine")
+		http.Error(w, "could not issue a token", http.StatusInternalServerError)
+		return
+	}
+	if m.RetiredAt != nil || (m.OwnerEmail != enrol.NormalEmail(user.Email) && !a.inAdminMode(r)) {
+		notFound()
+		return
+	}
+	token, err := a.enrol.IssueToken(r.Context(), machineID)
+	if errors.Is(err, enrol.ErrNotFound) {
+		notFound()
+		return
+	}
+	if err != nil {
+		a.logger.Error().Err(err).Str("machine", machineID).Msg("Issuing join token")
+		http.Error(w, "could not issue a token", http.StatusInternalServerError)
+		return
+	}
+
+	entry := auth.NewAuditLogWithContext(r.Context(), "machine.token", "machine", m.ID).
+		WithChanges(map[string]interface{}{"owner_email": m.OwnerEmail}).
+		WithIPAddress(clientip.FromRequest(r)).
+		WithUserAgent(r.UserAgent())
+	if err := a.db.CreateAuditLog(r.Context(), entry); err != nil {
+		a.logger.Error().Err(err).Msg("Writing audit log")
+	}
+	writeJSON(w, http.StatusOK, machineTokenResponse{Token: token})
+}
+
 // EnrolHandler serves POST /api/enrol. It needs no session: the join token is the
 // credential, and the request must be signed by the incarnation key it carries.
 // Each client address, or IPv6 /64, gets 10 requests a minute.

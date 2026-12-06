@@ -738,3 +738,36 @@ func TestControlURLInEnrol(t *testing.T) {
 		t.Fatalf("ControlURL %q, want https://hs.example.com", resp.ControlURL)
 	}
 }
+
+// An owner's email matches whatever case it was typed in, at machine add and at
+// sign in.
+func TestOwnerEmailCase(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	m, _, err := h.store.CreateMachine(ctx, " Alice@Example.COM ", "rtx4090-24g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.OwnerEmail != "alice@example.com" {
+		t.Fatalf("stored owner %q, want alice@example.com", m.OwnerEmail)
+	}
+	for _, signedIn := range []string{"alice@example.com", "Alice@example.com"} {
+		mine, err := h.store.MachinesOf(ctx, signedIn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(mine) != 1 || mine[0].ID != m.ID {
+			t.Fatalf("MachinesOf(%q) = %+v", signedIn, mine)
+		}
+	}
+	got, err := h.store.Machine(ctx, m.ID)
+	if err != nil || got.ID != m.ID || got.OwnerEmail != "alice@example.com" {
+		t.Fatalf("Machine = %+v, %v", got, err)
+	}
+	if _, err := h.store.Machine(ctx, "nosuchid"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Machine of an unknown id: %v, want ErrNotFound", err)
+	}
+	if _, _, err := h.store.CreateMachine(ctx, "  ", "rtx4090-24g"); !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("blank owner: %v, want ErrBadRequest", err)
+	}
+}

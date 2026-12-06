@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -25,7 +26,7 @@ type App struct {
 	oidcProvider *auth.OIDCProvider
 	router       *mux.Router
 
-	sessionStore      *sqlitestore.SqliteStore
+	sessionStore      *sessionStore
 	sessionMiddleware *auth.SessionMiddleware
 	oidcHandlers      *auth.OIDCHandlers
 	adminHandlers     *admin.Handlers
@@ -66,7 +67,7 @@ func NewApp(ctx context.Context, config *types.Config, database *database.Databa
 	}
 
 	// Setup session store
-	sessionStore, err := sqlitestore.NewSqliteStoreFromConnection(
+	sqlStore, err := sqlitestore.NewSqliteStoreFromConnection(
 		database.DB().DB,
 		"sessions",
 		"/",
@@ -78,11 +79,14 @@ func NewApp(ctx context.Context, config *types.Config, database *database.Databa
 		return nil, err
 	}
 
+	sessionStore := &sessionStore{sqlStore}
 	sessionStore.Options = &sessions.Options{
 		Path:     "/",
 		MaxAge:   int(config.Session.CookieExpiry.Seconds()),
 		HttpOnly: true,
-		Secure:   false,
+		// Secure whenever browsers reach the portal over HTTPS, itself or
+		// through a proxy.
+		Secure:   (config.Portal.TLSCert != "" && config.Portal.TLSKey != "") || strings.HasPrefix(config.AdvertiseURL, "https://"),
 		SameSite: http.SameSiteLaxMode,
 	}
 
@@ -136,6 +140,24 @@ func NewApp(ctx context.Context, config *types.Config, database *database.Databa
 	app.registerRoutes()
 
 	return app, nil
+}
+
+// sessionStore gives each new session every cookie option of the store.
+// sqlitestore copies only Path and MaxAge, which drops HttpOnly, Secure and
+// SameSite.
+type sessionStore struct{ *sqlitestore.SqliteStore }
+
+func (s *sessionStore) Get(r *http.Request, name string) (*sessions.Session, error) {
+	return sessions.GetRegistry(r).Get(s, name)
+}
+
+func (s *sessionStore) New(r *http.Request, name string) (*sessions.Session, error) {
+	sess, err := s.SqliteStore.New(r, name)
+	if sess != nil {
+		opts := *s.Options
+		sess.Options = &opts
+	}
+	return sess, err
 }
 
 func (a *App) registerRoutes() {
@@ -201,6 +223,8 @@ func (a *App) registerRoutes() {
 		a.sessionMiddleware.RequireAuth(a.CreateMachineHandler)).Methods("POST")
 	a.router.HandleFunc("/api/machines/{id}/approve",
 		a.sessionMiddleware.RequireAuth(a.ApproveMachineHandler)).Methods("POST")
+	a.router.HandleFunc("/api/machines/{id}/token",
+		a.sessionMiddleware.RequireAuth(a.MachineTokenHandler)).Methods("POST")
 	a.router.HandleFunc("/api/machines/{id}/retire",
 		a.sessionMiddleware.RequireAuth(a.RetireMachineHandler)).Methods("POST")
 	a.router.HandleFunc("/api/enrol", a.EnrolHandler).Methods("POST")

@@ -138,6 +138,7 @@ func newMachineID() (string, error) {
 // CreateMachine registers a machine for owner and returns it with its first join
 // token. The token is returned only here; the store keeps its hash.
 func (s *Store) CreateMachine(ctx context.Context, owner, class string) (Machine, string, error) {
+	owner = NormalEmail(owner)
 	if owner == "" {
 		return Machine{}, "", fmt.Errorf("%w: owner required", ErrBadRequest)
 	}
@@ -176,6 +177,22 @@ func (s *Store) CreateMachine(ctx context.Context, owner, class string) (Machine
 		return Machine{}, "", err
 	}
 	return m, token, nil
+}
+
+// NormalEmail is how an owner's email is stored: trimmed and lower case. Sign in
+// keeps the email the identity provider gives, so owners are matched without
+// regard to case.
+func NormalEmail(email string) string { return strings.ToLower(strings.TrimSpace(email)) }
+
+// Machine returns one machine, retired or not, with the state and node name of
+// its newest install. ErrNotFound means no such machine.
+func (s *Store) Machine(ctx context.Context, id string) (Machine, error) {
+	var m Machine
+	err := s.db.GetContext(ctx, &m, machineSelect+" WHERE m.id = ?", id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Machine{}, ErrNotFound
+	}
+	return m, err
 }
 
 // IssueToken returns a new join token for a machine that is not retired.
@@ -230,7 +247,7 @@ func (s *Store) Machines(ctx context.Context) ([]Machine, error) {
 func (s *Store) MachinesOf(ctx context.Context, owner string) ([]Machine, error) {
 	ms := []Machine{}
 	err := s.db.SelectContext(ctx, &ms,
-		machineSelect+" WHERE m.owner_email = ? ORDER BY m.created_at DESC, m.id", owner)
+		machineSelect+" WHERE lower(m.owner_email) = ? ORDER BY m.created_at DESC, m.id", NormalEmail(owner))
 	return ms, err
 }
 

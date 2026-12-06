@@ -43,6 +43,12 @@ type testEnv struct {
 
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
+	return newTestEnvWith(t, nil)
+}
+
+// newTestEnvWith is newTestEnv with change applied to the config first.
+func newTestEnvWith(t *testing.T, change func(*types.Config)) *testEnv {
+	t.Helper()
 	db, err := database.New(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -58,6 +64,9 @@ func newTestEnv(t *testing.T) *testEnv {
 			CookieExpiry:      time.Hour,
 		},
 		OIDC: types.OIDCConfig{Issuer: fakeIssuer(t), ClientID: "id", ClientSecret: "secret"},
+	}
+	if change != nil {
+		change(cfg)
 	}
 	store := enrol.New(db.DB(), enrol.Config{Keys: stubKeys{}, Bootstrap: stubBoot{}, ServerTailnetIP: "100.64.0.1", ControlURL: "https://hs.example.com"})
 	router := mux.NewRouter()
