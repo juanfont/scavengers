@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"sort"
 	"sync"
@@ -227,11 +228,17 @@ func (r *run) kill(ctx context.Context) {
 }
 
 // tell hands the tenants about to be killed to OnTenants, with the pod UID
-// taken from the cgroup path where the runtime gave none.
+// taken from the cgroup path where the runtime gave none. A panic in the
+// callback is logged and the reclaim goes on.
 func (r *run) tell(cs []runtime.Container) {
 	if r.d.OnTenants == nil {
 		return
 	}
+	defer func() {
+		if p := recover(); p != nil {
+			log.Printf("reclaim: tenants callback panicked, reclaim goes on: %v", p)
+		}
+	}()
 	out := make([]runtime.Container, len(cs))
 	for i, c := range cs {
 		if c.PodUID == "" {

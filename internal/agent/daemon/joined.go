@@ -210,6 +210,10 @@ func (j *joined) stop() {
 		<-j.k3sDone
 	}
 	<-j.repDone
+	if j.rep != nil {
+		// Posts of reclaimed pods end within their 2 s window.
+		j.rep.Wait()
+	}
 	j.stopFwd()
 	j.fwdWG.Wait()
 	if j.installed {

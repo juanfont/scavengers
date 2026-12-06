@@ -2,13 +2,16 @@
 // at once when a reclaim is about to kill borrowed pods.
 //
 // Nothing here is on the reclaim path. Reclaimed only starts a goroutine, and
-// a server that is down or slow costs the reclaim nothing.
+// a server that is down or slow costs the reclaim nothing. Reclaimed pods
+// ride every post for 2 s, since the server drops a post whose Seq is not
+// above the last one it stored, and a periodic post may overtake them.
 package report
 
 import (
 	"context"
 	"encoding/json"
 	"log"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,6 +48,15 @@ type Reporter struct {
 	cfg Config
 	seq atomic.Uint64
 
+	// pending holds reclaimed pods until their window ends. Every post made
+	// in the window carries them, periodic ones too, so the server gets
+	// them even when it drops a post by its Seq.
+	pendingMu sync.Mutex
+	pending   map[string]pendingPod
+
+	// sends tracks the goroutines Reclaimed starts.
+	sends sync.WaitGroup
+
 	// answers holds the latest answer only. A newer one replaces an unread
 	// one, so the reporter never blocks on a reader.
 	answersMu sync.Mutex
@@ -55,9 +67,18 @@ type Reporter struct {
 	failing bool
 }
 
+type pendingPod struct {
+	pod   joinproto.PodRef
+	until time.Time
+}
+
 // New returns a Reporter. Run starts the periodic reports.
 func New(cfg Config) *Reporter {
-	return &Reporter{cfg: cfg, answers: make(chan joinproto.ReportAnswer, 1)}
+	return &Reporter{
+		cfg:     cfg,
+		pending: map[string]pendingPod{},
+		answers: make(chan joinproto.ReportAnswer, 1),
+	}
 }
 
 // Answers delivers the server's answers. Only the latest unread one is kept.
@@ -71,7 +92,7 @@ func (r *Reporter) Run(ctx context.Context) error {
 	defer t.Stop()
 	for {
 		pctx, cancel := context.WithTimeout(ctx, PostTimeout)
-		_, err := r.send(pctx, nil)
+		_, err := r.send(pctx)
 		cancel()
 		switch {
 		case err != nil && ctx.Err() == nil && !r.failing:
@@ -89,18 +110,44 @@ func (r *Reporter) Run(ctx context.Context) error {
 	}
 }
 
+// Wait waits for the posts Reclaimed started. Each ends within its 2 s
+// window when Post honours its context.
+func (r *Reporter) Wait() { r.sends.Wait() }
+
 // Reclaimed reports pods a reclaim is about to kill. It returns at once and
-// posts on its own goroutine, up to three times within 2 s, then drops them.
+// posts on its own goroutine, up to three times within 2 s. Every other post
+// in those 2 s carries the pods too. Then they are dropped.
 func (r *Reporter) Reclaimed(pods []joinproto.PodRef) {
-	if len(pods) == 0 {
-		return
-	}
 	pods = append([]joinproto.PodRef(nil), pods...)
-	go r.sendReclaimed(pods)
+	r.ReclaimedFrom(func() []joinproto.PodRef { return pods })
+}
+
+// ReclaimedFrom is Reclaimed with the pods worked out by pods, which runs
+// on the new goroutine and not the caller's.
+func (r *Reporter) ReclaimedFrom(pods func() []joinproto.PodRef) {
+	r.sends.Go(func() {
+		if ps := pods(); len(ps) > 0 {
+			r.sendReclaimed(ps)
+		}
+	})
+}
+
+// key names a pod by its UID, or by namespace and name without one.
+func key(p joinproto.PodRef) string {
+	if p.UID != "" {
+		return "uid/" + p.UID
+	}
+	return "name/" + p.Namespace + "/" + p.Name
 }
 
 func (r *Reporter) sendReclaimed(pods []joinproto.PodRef) {
 	deadline := time.Now().Add(reclaimedWindow)
+	r.pendingMu.Lock()
+	for _, p := range pods {
+		r.pending[key(p)] = pendingPod{pod: p, until: deadline}
+	}
+	r.pendingMu.Unlock()
+
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 	var err error
@@ -108,7 +155,7 @@ func (r *Reporter) sendReclaimed(pods []joinproto.PodRef) {
 		// Split what is left of the window between the attempts left, so
 		// a server that hangs still gets three tries.
 		actx, acancel := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(left))
-		_, err = r.send(actx, pods)
+		_, err = r.send(actx)
 		acancel()
 		if err == nil {
 			return
@@ -125,18 +172,44 @@ func (r *Reporter) sendReclaimed(pods []joinproto.PodRef) {
 			break
 		}
 	}
-	log.Printf("report: dropped %d reclaimed pods, the server did not take them within %s: %v", len(pods), reclaimedWindow, err)
+	log.Printf("report: %d reclaimed pods not taken within %s, dropped once their window ends: %v", len(pods), reclaimedWindow, err)
 }
 
-// send posts one report with the next Seq.
-func (r *Reporter) send(ctx context.Context, reclaimed []joinproto.PodRef) (joinproto.ReportAnswer, error) {
+// current returns the pending pods whose window has not ended, removing the
+// rest, and the earliest end among them.
+func (r *Reporter) current() ([]joinproto.PodRef, time.Time) {
+	r.pendingMu.Lock()
+	defer r.pendingMu.Unlock()
+	now := time.Now()
+	out := []joinproto.PodRef{}
+	var first time.Time
+	for k, p := range r.pending {
+		if !now.Before(p.until) {
+			delete(r.pending, k)
+			continue
+		}
+		out = append(out, p.pod)
+		if first.IsZero() || p.until.Before(first) {
+			first = p.until
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return key(out[i]) < key(out[j]) })
+	return out, first
+}
+
+// send posts one report with the next Seq and the pending pods. A post that
+// carries pods ends with the earliest of their windows, so none lands late.
+func (r *Reporter) send(ctx context.Context) (joinproto.ReportAnswer, error) {
 	rep := r.cfg.Snapshot()
 	if rep.Holds == nil {
 		rep.Holds = []string{}
 	}
-	rep.Reclaimed = reclaimed
-	if rep.Reclaimed == nil {
-		rep.Reclaimed = []joinproto.PodRef{}
+	var until time.Time
+	rep.Reclaimed, until = r.current()
+	if !until.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, until)
+		defer cancel()
 	}
 	rep.Seq = r.seq.Add(1)
 	body, err := json.Marshal(rep)

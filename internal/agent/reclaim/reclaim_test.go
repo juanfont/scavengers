@@ -881,3 +881,22 @@ func TestOnTenantsBeforeCgroupKill(t *testing.T) {
 		t.Fatalf("OnTenants saw %+v", seen)
 	}
 }
+
+func TestOnTenantsPanicKeepsResult(t *testing.T) {
+	run := func(onTenants func([]runtime.Container)) Result {
+		card := fake.New(gpu.Device{UUID: dev})
+		rt := newFakeRT(card)
+		rt.add("a", time.Now(), 0)
+		d := deps(shutGate(t), rt, card, &pids{})
+		d.OnTenants = onTenants
+		return Run(context.Background(), d)
+	}
+	want := run(nil)
+	got := run(func([]runtime.Container) { panic("callback bug") })
+	if !slices.Equal(got.Killed, want.Killed) || !slices.Equal(got.CgroupKilled, want.CgroupKilled) || (got.Err == nil) != (want.Err == nil) {
+		t.Fatalf("with a panicking callback %+v, without %+v", got, want)
+	}
+	if !slices.Equal(got.Killed, []string{"a"}) {
+		t.Fatalf("killed %v", got.Killed)
+	}
+}

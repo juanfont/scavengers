@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -172,8 +173,8 @@ func TestReclaimedNeverBlocks(t *testing.T) {
 			t.Fatalf("reclaimed pods sent %s after Reclaimed", x.at.Sub(t0))
 		}
 	}
-	if attempts == 0 || attempts > 3 {
-		t.Fatalf("%d attempts to send the reclaimed pods", attempts)
+	if attempts == 0 {
+		t.Fatal("the reclaimed pods were never sent")
 	}
 }
 
@@ -191,11 +192,126 @@ func TestReclaimedRetriesThreeTimes(t *testing.T) {
 		return nil, errors.New("connection refused")
 	}
 	r := start(t, Config{Interval: time.Hour, Snapshot: snapshot, Post: post})
+	// Let the first periodic post go first, so only the immediate posts
+	// carry the pods.
+	time.Sleep(50 * time.Millisecond)
 	r.Reclaimed([]joinproto.PodRef{{Namespace: "team", Name: "job-1", UID: "u1"}})
 	time.Sleep(2500 * time.Millisecond)
 	mu.Lock()
 	defer mu.Unlock()
 	if tries != 3 {
 		t.Fatalf("%d tries, want 3", tries)
+	}
+}
+
+// TestPendingRideEveryPost checks reclaimed pods go out with every post in
+// their window, so a periodic post with a higher Seq that reaches the server
+// first still carries them, and no post after the window does.
+func TestPendingRideEveryPost(t *testing.T) {
+	var mu sync.Mutex
+	var posts []posted
+	blockedSeq := uint64(0)
+	post := func(ctx context.Context, body []byte) ([]byte, error) {
+		var rep joinproto.Report
+		if err := json.Unmarshal(body, &rep); err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		posts = append(posts, posted{at: time.Now(), rep: rep})
+		block := len(rep.Reclaimed) > 0 && blockedSeq == 0
+		if block {
+			blockedSeq = rep.Seq
+		}
+		mu.Unlock()
+		if block {
+			// The immediate post is slow: the server stores the next
+			// periodic one first and would drop this one by its Seq.
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return []byte(`{}`), nil
+	}
+	r := start(t, Config{Interval: 50 * time.Millisecond, Snapshot: snapshot, Post: post})
+	time.Sleep(20 * time.Millisecond)
+	pod := joinproto.PodRef{Namespace: "team", Name: "job-1", UID: "u1"}
+	t0 := time.Now()
+	r.Reclaimed([]joinproto.PodRef{pod})
+	time.Sleep(2300 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	later := false
+	for _, x := range posts {
+		// The first immediate attempt holds a third of the window, about
+		// 666 ms, so a carrier before 500 ms is a periodic post.
+		if x.rep.Seq > blockedSeq && blockedSeq != 0 && slices.Contains(x.rep.Reclaimed, pod) && x.at.Before(t0.Add(500*time.Millisecond)) {
+			later = true
+		}
+		if x.at.After(t0.Add(2*time.Second+20*time.Millisecond)) && len(x.rep.Reclaimed) > 0 {
+			t.Fatalf("post %s after Reclaimed carries %v", x.at.Sub(t0), x.rep.Reclaimed)
+		}
+	}
+	if !later {
+		t.Fatalf("no periodic post with a Seq above %d carried the pod", blockedSeq)
+	}
+	for _, x := range posts {
+		n := 0
+		for _, p := range x.rep.Reclaimed {
+			if p == pod {
+				n++
+			}
+		}
+		if n > 1 {
+			t.Fatalf("seq %d carries the pod %d times", x.rep.Seq, n)
+		}
+	}
+}
+
+func TestPendingDedup(t *testing.T) {
+	s := &server{}
+	r := start(t, Config{Interval: time.Hour, Snapshot: snapshot, Post: s.post})
+	waitPosts(t, s, 1, time.Second)
+	r.Reclaimed([]joinproto.PodRef{{Namespace: "team", Name: "a", UID: "u1"}, {Namespace: "team", Name: "b"}})
+	r.Reclaimed([]joinproto.PodRef{{Namespace: "team", Name: "a", UID: "u1"}, {Namespace: "team", Name: "b"}, {Namespace: "team", Name: "c", UID: "u3"}})
+	r.Wait()
+	for _, x := range s.all() {
+		if len(x.rep.Reclaimed) > 3 {
+			t.Fatalf("seq %d carries %v", x.rep.Seq, x.rep.Reclaimed)
+		}
+	}
+}
+
+func TestReclaimedFromRunsOffCaller(t *testing.T) {
+	s := &server{}
+	r := start(t, Config{Interval: time.Hour, Snapshot: snapshot, Post: s.post})
+	release := make(chan struct{})
+	t0 := time.Now()
+	r.ReclaimedFrom(func() []joinproto.PodRef {
+		<-release
+		return []joinproto.PodRef{{Namespace: "team", Name: "a", UID: "u1"}}
+	})
+	if d := time.Since(t0); d > time.Millisecond {
+		t.Fatalf("ReclaimedFrom took %s", d)
+	}
+	close(release)
+	r.Wait()
+	found := false
+	for _, x := range s.all() {
+		found = found || len(x.rep.Reclaimed) == 1
+	}
+	if !found {
+		t.Fatal("the pods from ReclaimedFrom were never sent")
+	}
+}
+
+func TestWaitBoundedByWindow(t *testing.T) {
+	s := &server{hang: true}
+	r := start(t, Config{Interval: time.Hour, Snapshot: snapshot, Post: s.post})
+	r.Reclaimed([]joinproto.PodRef{{Namespace: "team", Name: "a", UID: "u1"}})
+	t0 := time.Now()
+	r.Wait()
+	d := time.Since(t0)
+	if d < 1500*time.Millisecond || d > 2500*time.Millisecond {
+		t.Fatalf("Wait returned after %s, want the 2 s window", d)
 	}
 }

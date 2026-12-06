@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -72,16 +73,17 @@ func (d *daemon) snapshot(nodeName string) joinproto.Report {
 	}
 }
 
-// onTenants is reclaim's OnTenants: it hands the pods about to be killed to
-// the reporter, which sends them on its own goroutine. Without a reporter,
-// on a machine that has not joined or before the reporter starts, it does
-// nothing.
+// onTenants is reclaim's OnTenants. It copies the tenants and hands them to
+// the reporter, which maps them to pods and sends them on its own
+// goroutine. Without a reporter, on a machine that has not joined or before
+// the reporter starts, it does nothing.
 func (d *daemon) onTenants(cs []runtime.Container) {
 	r := d.reporter.Load()
 	if r == nil || len(cs) == 0 {
 		return
 	}
-	r.Reclaimed(podRefs(cs))
+	cs = slices.Clone(cs)
+	r.ReclaimedFrom(func() []joinproto.PodRef { return podRefs(cs) })
 }
 
 // podRefs maps containers to their pods, each pod once. A container with no
