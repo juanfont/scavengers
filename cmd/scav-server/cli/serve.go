@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -21,6 +20,8 @@ var serveCmd = &cobra.Command{
 	Use:   "serve",
 	Short: "Start the server",
 	RunE:  runServe,
+	// A component that stopped is not a usage error.
+	SilenceUsage: true,
 }
 
 func init() {
@@ -41,37 +42,18 @@ func runServe(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// Create app
 	app, err := server.New(config)
 	if err != nil {
 		return err
 	}
 
-	// Handle shutdown signals
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-
-	// Start server in background
-	errChan := make(chan error, 1)
-	go func() {
-		if err := app.Serve(); err != nil && err != http.ErrServerClosed {
-			errChan <- err
-		}
-	}()
-
-	// Wait for signal or error
-	select {
-	case sig := <-sigChan:
-		log.Info().Str("signal", sig.String()).Msg("Received signal, shutting down gracefully")
-	case err := <-errChan:
-		log.Error().Err(err).Msg("Server error")
+	// SIGINT and SIGTERM stop every component. A component that stops on its
+	// own makes Run return an error, and the process exits non-zero.
+	ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := app.Run(ctx); err != nil {
+		return err
 	}
-
-	// Graceful shutdown (closes HTTP server + checkpoints WAL)
-	if err := app.Close(); err != nil {
-		log.Error().Err(err).Msg("Error during shutdown")
-	}
-
 	log.Info().Msg("Shutdown complete")
 	return nil
 }

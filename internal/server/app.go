@@ -2,7 +2,12 @@ package server
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -10,22 +15,63 @@ import (
 	"github.com/juanfont/scavengers/internal/server/database"
 	"github.com/juanfont/scavengers/internal/server/enrol"
 	"github.com/juanfont/scavengers/internal/server/frontend"
+	"github.com/juanfont/scavengers/internal/server/k3s"
 	"github.com/juanfont/scavengers/internal/server/middleware"
+	"github.com/juanfont/scavengers/internal/server/tailnet"
 	"github.com/juanfont/scavengers/internal/server/tasks"
 	"github.com/juanfont/scavengers/internal/server/types"
 	"github.com/juanfont/scavengers/web"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/rs/zerolog/log"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/clientcmd"
 )
 
-type App struct {
-	config     *types.Config
-	db         *database.Database
-	taskClient *tasks.Client
-	server     *http.Server
+// shutdownTimeout bounds the portal's graceful shutdown.
+const shutdownTimeout = 10 * time.Second
+
+// Deps are what serve takes from the host's k3s. New builds them from the
+// config; tests pass fakes to NewWithDeps.
+type Deps struct {
+	// K3s runs the k3s binary, for bootstrap tokens.
+	K3s k3s.Runner
+	// Kube is the client of the k3s API server, for the binder and retirement.
+	Kube kubernetes.Interface
 }
 
+// App is scav-server serve: the database, the embedded Headscale, the server's
+// tailnet node, the binder, the retirer and the portal, in one process.
+type App struct {
+	config     *types.Config
+	deps       Deps
+	db         *database.Database
+	taskClient *tasks.Client
+
+	tailnet  *tailnet.Tailnet
+	serverIP netip.Addr
+	// stopHeadscale ends Headscale's own context. Tests use it to kill it.
+	stopHeadscale context.CancelFunc
+	ready         chan struct{}
+}
+
+// New opens the database and builds the k3s client from k3s.kubeconfig.
 func New(config *types.Config) (*App, error) {
+	restConfig, err := clientcmd.BuildConfigFromFlags("", config.K3s.Kubeconfig)
+	if err != nil {
+		return nil, fmt.Errorf("reading k3s kubeconfig: %w", err)
+	}
+	kube, err := kubernetes.NewForConfig(restConfig)
+	if err != nil {
+		return nil, fmt.Errorf("k3s client: %w", err)
+	}
+	return NewWithDeps(config, Deps{K3s: k3s.ExecRunner{Binary: config.K3s.Binary}, Kube: kube})
+}
+
+// NewWithDeps opens the database. Run starts everything else.
+func NewWithDeps(config *types.Config, deps Deps) (*App, error) {
+	if deps.K3s == nil || deps.Kube == nil {
+		return nil, errors.New("serve needs a k3s runner and a k3s client")
+	}
 	db, err := database.New(config.Database.Path)
 	if err != nil {
 		return nil, err
@@ -42,71 +88,155 @@ func New(config *types.Config) (*App, error) {
 
 	return &App{
 		config:     config,
+		deps:       deps,
 		db:         db,
 		taskClient: taskClient,
+		ready:      make(chan struct{}),
 	}, nil
 }
 
-func (a *App) Shutdown(ctx context.Context) error {
-	var err error
+// Ready is closed once every component is up and the portal listens.
+func (a *App) Ready() <-chan struct{} { return a.ready }
 
-	if a.server != nil {
-		log.Info().Msg("Shutting down HTTP server")
-		if shutdownErr := a.server.Shutdown(ctx); shutdownErr != nil {
-			log.Error().Err(shutdownErr).Msg("Error during HTTP server shutdown")
-			err = shutdownErr
-		}
+// ServerTailnetIP is the server node's tailnet address. It is valid once Ready
+// is closed.
+func (a *App) ServerTailnetIP() netip.Addr { return a.serverIP }
+
+// Run starts Headscale, the server's tailnet node, enrolment, the binder, the
+// retirer and the portal, in that order, and runs them until ctx ends or one of
+// them stops. It returns nil after ctx ends and an error when a component
+// stopped on its own, so the process exits and its supervisor restarts it. Run
+// closes everything it started, the database included, before it returns. An
+// App runs once.
+func (a *App) Run(ctx context.Context) (err error) {
+	defer a.closeStores()
+
+	hsCtx, stopHeadscale := context.WithCancel(ctx)
+	defer stopHeadscale()
+	a.stopHeadscale = stopHeadscale
+	tn, err := tailnet.Start(hsCtx, tailnet.Config{
+		ServerURL:      a.config.Tailnet.ServerURL,
+		ListenAddr:     a.config.Tailnet.ListenAddr,
+		DataDir:        a.config.Tailnet.DataDir,
+		TLSCertFile:    a.config.Tailnet.TLSCert,
+		TLSKeyFile:     a.config.Tailnet.TLSKey,
+		STUNAddr:       a.config.Tailnet.STUNAddr,
+		ServerNodePort: a.config.Tailnet.NodePort,
+	})
+	if err != nil {
+		return fmt.Errorf("starting headscale: %w", err)
 	}
-
-	if a.taskClient != nil {
-		log.Info().Msg("Closing task client")
-		if closeErr := a.taskClient.Close(); closeErr != nil {
-			log.Error().Err(closeErr).Msg("Error closing task client")
-			if err == nil {
-				err = closeErr
-			}
+	a.tailnet = tn
+	defer func() {
+		// After a clean shutdown Headscale reports why its context ended. That
+		// is not a failure.
+		if closeErr := tn.Close(); closeErr != nil && err == nil && ctx.Err() == nil {
+			err = closeErr
 		}
-	}
+	}()
+	log.Info().Str("addr", a.config.Tailnet.ListenAddr).Msg("Headscale started")
 
-	if a.db != nil {
-		log.Info().Msg("Closing database connection")
-		if closeErr := a.db.Close(); closeErr != nil {
-			log.Error().Err(closeErr).Msg("Error closing database")
-			if err == nil {
-				err = closeErr
-			}
+	ip, err := tn.ServeAPI(ctx, a.config.K3s.APIUpstream)
+	if err != nil {
+		return fmt.Errorf("starting the server tailnet node: %w", err)
+	}
+	a.serverIP = ip
+	log.Info().Str("ip", ip.String()).Str("upstream", a.config.K3s.APIUpstream).Msg("Server tailnet node up")
+
+	tokens := &k3s.Tokens{Runner: a.deps.K3s}
+	store := enrol.New(a.db.DB(), enrol.Config{
+		Keys:            tn,
+		Bootstrap:       tokens,
+		ServerTailnetIP: ip.String(),
+		Nodes:           &k3s.Nodes{Client: a.deps.Kube},
+		Tailnet:         tn,
+		Tokens:          tokens,
+	})
+	binder := &k3s.Binder{Client: a.deps.Kube, Store: store, Tokens: tokens}
+	retirer := &enrol.Retirer{Store: store}
+
+	router := mux.NewRouter()
+	apiApp, err := a.routes(ctx, router, store)
+	if err != nil {
+		return err
+	}
+	apiApp.OnApprove(binder.Kick)
+
+	ln, err := net.Listen("tcp", a.config.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("portal: %w", err)
+	}
+	srv := &http.Server{Handler: router, ReadHeaderTimeout: 10 * time.Second}
+
+	g := newGroup(ctx)
+	g.Go("headscale", func(ctx context.Context) error {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-tn.Done():
+			return stopped(tn.Err())
 		}
-	}
+	})
+	g.Go("server tailnet node", func(ctx context.Context) error {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-tn.APIDone():
+			return stopped(nil)
+		}
+	})
+	g.Go("binder", binder.Run)
+	g.Go("retirer", func(ctx context.Context) error {
+		retirer.Run(ctx)
+		return nil
+	})
+	g.Go("portal", func(ctx context.Context) error {
+		if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	})
+	g.Go("portal shutdown", func(ctx context.Context) error {
+		<-ctx.Done()
+		sctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := srv.Shutdown(sctx); err != nil {
+			log.Error().Err(err).Msg("Shutting down the portal")
+		}
+		return nil
+	})
 
+	log.Info().Str("addr", ln.Addr().String()).Msg("Portal listening")
+	close(a.ready)
+
+	if err := g.Wait(); err != nil {
+		log.Error().Err(err).Msg("A component stopped. Shutting down")
+		return err
+	}
+	log.Info().Msg("Shutting down")
+	return nil
+}
+
+// stopped is the error of a component that stopped on its own.
+func stopped(err error) error {
+	if err == nil {
+		return errors.New("stopped")
+	}
 	return err
 }
 
-func (a *App) Close() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	return a.Shutdown(ctx)
-}
-
-func (a *App) Serve() error {
-	router := mux.NewRouter()
-
-	// Apply middleware
+// routes sets up the portal: metrics, the API and the frontend.
+func (a *App) routes(ctx context.Context, router *mux.Router, store *enrol.Store) (*api.App, error) {
 	router.Use(middleware.Metrics())
 	router.Use(middleware.Logging(log.Logger))
 	router.Use(middleware.Recovery())
 	router.Use(middleware.NoFrames())
 
-	// Metrics endpoint
-	router.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
-		promhttp.Handler().ServeHTTP(w, r)
-	})
+	router.Handle("/metrics", promhttp.Handler())
 
-	// Setup API routes
-	ctx := context.Background()
-	// Enrolment answers 503 until the tailnet and k3s are wired in.
-	enrolStore := enrol.New(a.db.DB(), enrol.Config{})
-	if _, err := api.NewApp(ctx, a.config, a.db, a.taskClient, enrolStore, router); err != nil {
-		return err
+	apiApp, err := api.NewApp(ctx, a.config, a.db, a.taskClient, store, router)
+	if err != nil {
+		return nil, err
 	}
 
 	// Signing in makes nobody an admin. While there is none, say how to get one.
@@ -116,18 +246,64 @@ func (a *App) Serve() error {
 		log.Warn().Msg("No admin yet. Sign in once, then run: scav-server make-admin <email>")
 	}
 
-	// Serve frontend
 	frontend.Setup(router, web.FS, "dist")
+	return apiApp, nil
+}
 
-	// Create HTTP server
-	a.server = &http.Server{
-		Addr:    a.config.ListenAddr,
-		Handler: router,
+// closeStores closes the task client and the database.
+func (a *App) closeStores() {
+	if a.taskClient != nil {
+		if err := a.taskClient.Close(); err != nil {
+			log.Error().Err(err).Msg("Closing task client")
+		}
 	}
+	if err := a.db.Close(); err != nil {
+		log.Error().Err(err).Msg("Closing database")
+	}
+}
 
-	log.Info().
-		Str("addr", a.config.ListenAddr).
-		Msg("Server starting")
+// group runs components bound to one context. The first to stop while the
+// context is live cancels it for all; Wait returns that component's error.
+type group struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+	once   sync.Once
+	err    error
+}
 
-	return a.server.ListenAndServe()
+func newGroup(ctx context.Context) *group {
+	ctx, cancel := context.WithCancel(ctx)
+	return &group{ctx: ctx, cancel: cancel}
+}
+
+// Go runs fn. fn must return once its context ends; returning before that, with
+// or without an error, counts as the component failing.
+func (g *group) Go(name string, fn func(context.Context) error) {
+	g.wg.Add(1)
+	go func() {
+		defer g.wg.Done()
+		err := fn(g.ctx)
+		if g.ctx.Err() != nil {
+			if err != nil {
+				log.Debug().Err(err).Str("component", name).Msg("Stopped during shutdown")
+			}
+			return
+		}
+		if err == nil {
+			err = errors.New("stopped")
+		}
+		g.once.Do(func() {
+			g.err = fmt.Errorf("%s: %w", name, err)
+			g.cancel()
+		})
+	}()
+}
+
+// Wait waits for every component and returns the first failure, nil when the
+// context ended first.
+func (g *group) Wait() error {
+	g.wg.Wait()
+	g.cancel()
+	return g.err
 }
