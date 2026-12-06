@@ -74,6 +74,15 @@ type agentFlags struct {
 	reportInterval, cooldown, unreconciledAfter              time.Duration
 }
 
+const (
+	// serverReportFresh is how old a report the server still counts, as
+	// controller.ReportFresh.
+	serverReportFresh = 15 * time.Second
+	// reportIntervalWarn is the longest interval that leaves the server two
+	// lost reports before it stops counting the machine.
+	reportIntervalWarn = 5 * time.Second
+)
+
 // errFlagParse marks a flag the flag package could not parse. It has
 // printed the error and usage already.
 var errFlagParse = errors.New("bad flags")
@@ -92,7 +101,7 @@ func parseAgentFlags(args []string) (agentFlags, error) {
 	fs.StringVar(&o.procRoot, "proc-root", "/proc", "proc root")
 	fs.StringVar(&o.cgroupRoot, "cgroup-root", "/sys/fs/cgroup", "cgroup v2 root")
 	fs.StringVar(&o.k3s, "k3s", join.DefaultK3s, "k3s binary, run as the k3s agent once this machine has joined")
-	fs.DurationVar(&o.reportInterval, "report-interval", 5*time.Second, "time between reports to the server, once this machine has joined")
+	fs.DurationVar(&o.reportInterval, "report-interval", 5*time.Second, "time between reports to the server, once this machine has joined. The server treats a report older than "+serverReportFresh.String()+" as stale and stops lending the machine, so keep this at "+reportIntervalWarn.String()+" or less")
 	fs.DurationVar(&o.cooldown, "cooldown", machine.Cooldown, "quiet time after the owner leaves before lending again")
 	fs.DurationVar(&o.unreconciledAfter, "unreconciled-after", 5*time.Minute, "time without an answer from the server before the agent reconciles its pods with the next answer that lists them. Nothing is killed meanwhile")
 	if err := fs.Parse(args); err != nil {
@@ -105,12 +114,23 @@ func parseAgentFlags(args []string) (agentFlags, error) {
 		return o, fmt.Errorf("unknown --gpu %q, want nvml or fake-mirror", o.gpuKind)
 	case o.fakeExtra != "" && o.gpuKind != "fake-mirror":
 		return o, errors.New("--gpu-fake-extra needs --gpu=fake-mirror")
+	case o.reportInterval <= 0:
+		return o, errors.New("--report-interval must be positive")
 	case o.cooldown <= 0:
 		return o, errors.New("--cooldown must be positive")
 	case o.unreconciledAfter <= 0:
 		return o, errors.New("--unreconciled-after must be positive")
 	}
 	return o, nil
+}
+
+// warnings are what the agent logs at startup about flags it accepted.
+func (o agentFlags) warnings() []string {
+	var w []string
+	if o.reportInterval > reportIntervalWarn {
+		w = append(w, fmt.Sprintf("WARNING: --report-interval %s is above %s. The server treats a report older than %s as stale, so a lost report or two stops this machine lending", o.reportInterval, reportIntervalWarn, serverReportFresh))
+	}
+	return w
 }
 
 // config is the daemon config the flags give, without the runtime and GPU.
@@ -142,6 +162,9 @@ func runAgent(args []string) int {
 		return 2
 	}
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	for _, w := range o.warnings() {
+		log.Print(w)
+	}
 
 	ex := exempt.Default()
 	cri, err := runtime.NewCRI(o.criSocket, o.procRoot, ex)
