@@ -175,7 +175,7 @@ func TestJoinRefusesK3sLeftovers(t *testing.T) {
 	k3sLeftovers(t, root)
 	withStdin(t, "scav_TOKEN\n")
 	code, out, errOut := run("join", "--server", srv.URL)
-	if code != 1 || out != "" || !strings.HasPrefix(errOut, "join failed: k3s's node identity from an earlier install is on this machine") ||
+	if code != 1 || out != "" || !strings.HasPrefix(errOut, "join failed: k3s's node identity files are on this machine") ||
 		!strings.Contains(errOut, "--force-clean") {
 		t.Fatalf("exit %d, out %q, err %q", code, out, errOut)
 	}

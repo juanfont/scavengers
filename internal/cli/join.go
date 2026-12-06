@@ -36,7 +36,7 @@ func joinCmd(args []string, stdout, stderr io.Writer) int {
 	k3s := fs.String("k3s", join.DefaultK3s, "k3s binary")
 	ca := fs.String("ca", "", "PEM file of CAs to trust for the portal, on top of the system's. The agent's tailnet node checks Headscale against the system's roots only")
 	hook := fs.String("hook", join.DefaultHookPath, "where scav is installed, run by the base spec as the OCI hook")
-	forceClean := fs.Bool("force-clean", false, "remove k3s's node identity and the cni0 bridge left by an earlier install first")
+	forceClean := fs.Bool("force-clean", false, "remove k3s's node identity files, and Scav's own cni0 bridge if it is there, before joining")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *server == "" {
 		return badUsage(stderr)
 	}

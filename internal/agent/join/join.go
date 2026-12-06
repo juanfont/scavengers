@@ -336,7 +336,7 @@ func Join(ctx context.Context, o Options, readToken func() (string, error)) (Sta
 
 // Preflight checks the machine before join changes anything: a valid server
 // address, cgroup v2, the pinned k3s, not joined already, no k3s node identity
-// left from an earlier install unless ForceClean, and no file in the way that
+// on the machine unless ForceClean, and no file in the way that
 // join did not write. It returns install.json as it stands, empty if
 // there is none.
 func Preflight(ctx context.Context, o Options) (Manifest, error) {

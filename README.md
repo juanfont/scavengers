@@ -218,7 +218,7 @@ Stopping the agent stops k3s, but borrowed containers keep running. Leave kills 
 
 Then it tells the server, which deletes the node and expires the tailnet node, and removes what join wrote. It also removes k3s's node identity, the certificates, keys and kubeconfigs in `/var/lib/rancher/k3s/agent` and `/etc/rancher/node/password`, deletes the `cni0` bridge and removes the island network's address leases in `/var/lib/cni/networks/scav-island`, so the machine can join again as a new node. It deletes `cni0` only when Scav's island CNI config or leases are there, since otherwise the bridge may be another network's, and says so when it keeps it. The rest of `/var/lib/rancher/k3s`, images and containerd's data among it, and k3s's iptables chains stay. Remove them by hand if you won't run k3s again.
 
-Join refuses to start when it finds k3s's node identity and the machine has not joined, as after a manual k3s install. `scav join --force-clean` removes the identity and the bridge first.
+Join refuses to start when it finds k3s's node identity files and the machine has not joined. It names the files. `scav join --force-clean` removes them, and Scav's own `cni0` bridge if it is there. If you run k3s yourself on the machine, stop or remove it before you join.
 
 When leave cannot reach the server it says so and goes on. An admin then retires the machine with Retire on the portal's Machines page, or:
 

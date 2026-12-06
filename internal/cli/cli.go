@@ -36,8 +36,8 @@ const usage = `usage:
                               join a cluster (root), the token is read from stdin.
                               --ca adds CAs for the portal only. The agent checks
                               Headscale's certificate against the system's roots.
-                              --force-clean first removes k3s's node identity and
-                              the cni0 bridge left by an earlier install
+                              --force-clean first removes k3s's node identity
+                              files, and Scav's own cni0 bridge if it is there
   scav leave                  kill borrowed containers, leave the cluster, remove
                               what join wrote, k3s's node identity and the cni0
                               bridge (root, agent stopped)

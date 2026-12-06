@@ -130,14 +130,14 @@ func cleanK3s(ctx context.Context, o Options) error {
 	return nil
 }
 
-// refuseK3sLeftovers refuses k3s's node identity left by an older leave or a
-// manual install. join.json is not there when this runs.
+// refuseK3sLeftovers refuses k3s's node identity left by an older leave or
+// by a k3s the owner runs. join.json is not there when this runs.
 func refuseK3sLeftovers(o Options) error {
 	l := FindK3sLeftovers(o)
 	if len(l.Files) == 0 {
 		return nil
 	}
-	return fmt.Errorf("k3s's node identity from an earlier install is on this machine, at %s. The server refuses it for a new node. Run scav join with --force-clean to remove it and the %s bridge first",
+	return fmt.Errorf("k3s's node identity files are on this machine, at %s. The server refuses them for a new node. scav join --force-clean removes those files, and Scav's own %s bridge if it is there. If you run k3s yourself on this machine, stop or remove it first",
 		strings.Join(l.Files, ", "), Bridge)
 }
 

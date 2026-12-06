@@ -232,10 +232,13 @@ func TestJoinRefusesK3sLeftovers(t *testing.T) {
 	if err == nil {
 		t.Fatal("join succeeded over k3s's leftover identity")
 	}
-	for _, s := range []string{"--force-clean", K3sIdentity[0], "cni0"} {
+	for _, s := range []string{"--force-clean", K3sIdentity[0], "Scav's own cni0", "run k3s yourself"} {
 		if !strings.Contains(err.Error(), s) {
 			t.Errorf("error does not name %s: %v", s, err)
 		}
+	}
+	if strings.Contains(err.Error(), "earlier install") {
+		t.Errorf("error calls the owner's k3s an earlier install: %v", err)
 	}
 	if asked {
 		t.Error("asked for the token before refusing")
