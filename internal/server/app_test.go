@@ -2,9 +2,19 @@ package server
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -171,5 +181,97 @@ func TestServeExitsWhenHeadscaleDies(t *testing.T) {
 		t.Logf("Run: %v", r.err)
 	case <-time.After(30 * time.Second):
 		t.Fatal("Run still running after Headscale died")
+	}
+}
+
+// selfSigned writes a self-signed certificate for 127.0.0.1 and returns the
+// cert and key paths and a pool trusting it.
+func selfSigned(t *testing.T) (certPath, keyPath string, pool *x509.CertPool) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "scav test"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certPath, keyPath = filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool = x509.NewCertPool()
+	pool.AddCert(cert)
+	return certPath, keyPath, pool
+}
+
+// With portal.tls_cert and portal.tls_key the portal serves HTTPS, which is all
+// scav join speaks.
+func TestServePortalTLS(t *testing.T) {
+	cfg := testConfig(t)
+	var pool *x509.CertPool
+	cfg.Portal.TLSCert, cfg.Portal.TLSKey, pool = selfSigned(t)
+	startApp(t, cfg)
+
+	c := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
+	resp, err := c.Get("https://" + cfg.ListenAddr + "/api/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("health over HTTPS %d", resp.StatusCode)
+	}
+	if resp, err := http.Get("http://" + cfg.ListenAddr + "/api/health"); err == nil {
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			t.Fatal("portal answers plain HTTP with TLS configured")
+		}
+	}
+}
+
+// A certificate that does not load stops serve before it is ready.
+func TestServePortalBadCert(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Portal.TLSCert = filepath.Join(t.TempDir(), "missing.pem")
+	cfg.Portal.TLSKey = cfg.Portal.TLSCert
+	a, err := NewWithDeps(cfg, Deps{K3s: fakeK3s{}, Kube: fake.NewClientset()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- a.Run(context.Background()) }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "portal TLS") {
+			t.Fatalf("Run = %v, want a portal TLS error", err)
+		}
+	case <-a.Ready():
+		t.Fatal("ready with a certificate that does not load")
+	case <-time.After(120 * time.Second):
+		t.Fatal("Run neither failed nor got ready")
 	}
 }

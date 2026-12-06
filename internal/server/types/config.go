@@ -59,6 +59,14 @@ type TailnetConfig struct {
 	NodePort uint16 `mapstructure:"node_port"`
 }
 
+// PortalConfig is the portal's own TLS. With both set the portal serves HTTPS
+// on listen_addr. scav join speaks only HTTPS, so without them a TLS proxy must
+// sit in front.
+type PortalConfig struct {
+	TLSCert string `mapstructure:"tls_cert"`
+	TLSKey  string `mapstructure:"tls_key"`
+}
+
 // K3sConfig is how the server reaches the k3s server on this host.
 type K3sConfig struct {
 	// Binary runs `k3s token create` and `k3s token delete`.
@@ -85,6 +93,7 @@ type Config struct {
 	Redis    RedisConfig    `mapstructure:"redis"`
 	OIDC     OIDCConfig     `mapstructure:"oidc"`
 	Logging  LogConfig      `mapstructure:"logging"`
+	Portal   PortalConfig   `mapstructure:"portal"`
 	Tailnet  TailnetConfig  `mapstructure:"tailnet"`
 	K3s      K3sConfig      `mapstructure:"k3s"`
 }
@@ -162,6 +171,10 @@ func GetConfig() (*Config, error) {
 			Issuer:       viper.GetString("oidc.issuer"),
 			Scopes:       viper.GetStringSlice("oidc.scopes"),
 		},
+		Portal: PortalConfig{
+			TLSCert: viper.GetString("portal.tls_cert"),
+			TLSKey:  viper.GetString("portal.tls_key"),
+		},
 		Tailnet: TailnetConfig{
 			ServerURL:  viper.GetString("tailnet.server_url"),
 			ListenAddr: viper.GetString("tailnet.listen_addr"),
@@ -226,6 +239,10 @@ func validateConfig() error {
 		if _, _, err := net.ParseCIDR(cidr); err != nil {
 			errorText += fmt.Sprintf("trusted_proxies: %q is not a CIDR\n", cidr)
 		}
+	}
+
+	if (viper.GetString("portal.tls_cert") == "") != (viper.GetString("portal.tls_key") == "") {
+		errorText += "portal.tls_cert and portal.tls_key go together, set both or neither\n"
 	}
 
 	errorText += validateTailnet()

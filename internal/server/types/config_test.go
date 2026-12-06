@@ -111,3 +111,39 @@ func TestTailnetInsecureForTests(t *testing.T) {
 		t.Fatalf("tls_cert = %q", cfg.Tailnet.TLSCert)
 	}
 }
+
+func TestPortalTLS(t *testing.T) {
+	t.Setenv("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR", "127.0.0.1:0")
+	cfg, err := loadConfig(t, baseConfig+`
+portal:
+  tls_cert: "/etc/scav/portal.pem"
+  tls_key: "/etc/scav/portal.key"
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := PortalConfig{TLSCert: "/etc/scav/portal.pem", TLSKey: "/etc/scav/portal.key"}
+	if cfg.Portal != want {
+		t.Fatalf("portal = %+v, want %+v", cfg.Portal, want)
+	}
+
+	cfg, err = loadConfig(t, baseConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Portal != (PortalConfig{}) {
+		t.Fatalf("portal without TLS = %+v", cfg.Portal)
+	}
+
+	for name, yml := range map[string]string{
+		"cert only": "portal:\n  tls_cert: c\n",
+		"key only":  "portal:\n  tls_key: k\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := loadConfig(t, baseConfig+yml)
+			if err == nil || !strings.Contains(err.Error(), "portal.tls_cert and portal.tls_key go together") {
+				t.Fatalf("err = %v", err)
+			}
+		})
+	}
+}

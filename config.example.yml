@@ -3,6 +3,13 @@
 listen_addr: ":8080"
 advertise_url: "http://localhost:8080"
 
+# The portal's certificate. With both set the portal serves HTTPS on
+# listen_addr. scav join speaks only HTTPS, so without them put a TLS proxy in
+# front and set advertise_url to its address.
+# portal:
+#   tls_cert: "/etc/scav-server/tls/portal.pem"
+#   tls_key: "/etc/scav-server/tls/portal.key"
+
 # Admin mode timeout (how long admin mode stays active)
 admin_mode_timeout: 30m
 

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -111,6 +112,16 @@ func (a *App) ServerTailnetIP() netip.Addr { return a.serverIP }
 func (a *App) Run(ctx context.Context) (err error) {
 	defer a.closeStores()
 
+	// A certificate that does not load stops serve before anything starts.
+	var portalTLS *tls.Config
+	if a.config.Portal.TLSCert != "" {
+		cert, err := tls.LoadX509KeyPair(a.config.Portal.TLSCert, a.config.Portal.TLSKey)
+		if err != nil {
+			return fmt.Errorf("portal TLS: %w", err)
+		}
+		portalTLS = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	}
+
 	hsCtx, stopHeadscale := context.WithCancel(ctx)
 	defer stopHeadscale()
 	a.stopHeadscale = stopHeadscale
@@ -167,6 +178,11 @@ func (a *App) Run(ctx context.Context) (err error) {
 	if err != nil {
 		return fmt.Errorf("portal: %w", err)
 	}
+	if portalTLS != nil {
+		ln = tls.NewListener(ln, portalTLS)
+	} else {
+		log.Warn().Msg("The portal serves plain HTTP. scav join needs HTTPS: set portal.tls_cert and portal.tls_key, or put a TLS proxy in front")
+	}
 	srv := &http.Server{Handler: router, ReadHeaderTimeout: 10 * time.Second}
 
 	g := newGroup(ctx)
@@ -207,7 +223,7 @@ func (a *App) Run(ctx context.Context) (err error) {
 		return nil
 	})
 
-	log.Info().Str("addr", ln.Addr().String()).Msg("Portal listening")
+	log.Info().Str("addr", ln.Addr().String()).Bool("tls", portalTLS != nil).Msg("Portal listening")
 	close(a.ready)
 
 	if err := g.Wait(); err != nil {
