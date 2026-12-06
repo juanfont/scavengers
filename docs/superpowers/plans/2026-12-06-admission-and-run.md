@@ -150,7 +150,7 @@ Objects:
 
 **Interfaces:**
 - Consumes: `types.Slot`, `Config.Slots`, `Config.SmallestSlot()`.
-- Produces: `func PolicyObjects(slots map[string]types.Slot) []*unstructured.Unstructured` returning ValidatingAdmissionPolicy `scav-job-rules` and binding, ValidatingAdmissionPolicy `scav-no-bare-pods` and binding, MutatingAdmissionPolicy `scav-pin-runtime` and binding. `func JobRules(slots map[string]types.Slot) []Rule` with `type Rule struct { ID, Expression, Message string }`. `package celtest` at `internal/server/controller/celtest` with `func Failing(t testing.TB, rules []controller.Rule, object map[string]any) []string` returning the ids of rules that fail, used here and by Task 8.
+- Produces: `func PolicyObjects(slots map[string]types.Slot) []*unstructured.Unstructured` returning ValidatingAdmissionPolicy `scav-job-rules` and binding, ValidatingAdmissionPolicy `scav-no-bare-pods` and binding, MutatingAdmissionPolicy `scav-pin-runtime` and binding. `scav-pin-runtime` also sets `dnsPolicy: Default` on every tenant pod, so pods use the node resolver the agent serves (Task 9b). `func JobRules(slots map[string]types.Slot) []Rule` with `type Rule struct { ID, Expression, Message string }`. `package celtest` at `internal/server/controller/celtest` with `func Failing(t testing.TB, rules []controller.Rule, object map[string]any) []string` returning the ids of rules that fail, used here and by Task 8.
 - Create also: `internal/server/controller/celtest/celtest.go`.
 
 `scav-job-rules` uses `failurePolicy: Fail`, `matchConstraints` on tenant namespaces and jobs, `matchConditions: [{name: users-only, expression: "!request.userInfo.username.startsWith('system:')"}]`, `validationActions: [Deny]`, and one validation per rule in Global Constraints order. Slot values are written into the expression as quantity strings and compared with `quantity(...)`. The `restricted` rule requires on the container: `securityContext.runAsNonRoot == true` (container or pod), `allowPrivilegeEscalation == false`, `capabilities.drop` contains `ALL`, `seccompProfile.type` `RuntimeDefault` (container or pod).
@@ -283,6 +283,27 @@ Chain `SCAV-PODS` in the `filter` table, for iptables and ip6tables, jumped to f
 
 ---
 
+### Task 9b: DNS for island pods
+
+Island pods can't reach CoreDNS on the server, and the host's own resolver may be anywhere (or `127.0.0.53` with systemd-resolved). The agent serves DNS on the bridge gateway and kubelet hands that to pods.
+
+**Files:**
+- Create: `internal/agent/podns/podns.go`, `internal/agent/podns/podns_test.go`
+- Modify: `internal/agent/daemon/joined.go` (start it once `cni0` has the gateway address, before the gate first opens), `internal/agent/join/join.go` or wherever the k3s agent flags are written (add `--resolv-conf=/run/scav/resolv.conf`), the matching leave cleanup.
+
+**Interfaces:**
+- Produces: `func Upstreams(paths ...string) ([]netip.AddrPort, error)` reading the first file that exists of `/run/systemd/resolve/resolv.conf`, `/etc/resolv.conf`, keeping loopback servers only when they are the host's (`127.0.0.53` is fine, the agent runs on the host), port 53. `func Serve(ctx context.Context, listen netip.Addr, upstreams []netip.AddrPort, log zerolog.Logger) error` forwarding UDP and TCP on `listen:53` to the upstreams in order, 2 s per try. `func WriteResolvConf(path string, gateway netip.Addr) error` writing `nameserver <gateway>` with mode 0644 by temp file and rename.
+
+A forwarder that fails to start keeps the machine held with hold `podns`, cleared on a later success, like `podfw`.
+
+- [ ] **Step 1: Write the failing tests:** `Upstreams` from fixture files (systemd one preferred, comments and `search` ignored, IPv6 servers kept); `Serve` against an in-process upstream answers an A query over UDP and over TCP and falls through to the second upstream when the first times out; `WriteResolvConf` content and mode; the daemon sets hold `podns` when `Serve` can't bind.
+- [ ] **Step 2: Run, expect FAIL**
+- [ ] **Step 3: Implement** with plain sockets (copy the query, relay the answer, keep the ID). No new dependency.
+- [ ] **Step 4: Run, expect PASS**, plus the agent integration suite (7 pass).
+- [ ] **Step 5: Commit** `agent: serve DNS to island pods on the bridge gateway`
+
+---
+
 ### Task 10: End-to-end admission suite
 
 **Files:**
@@ -298,7 +319,7 @@ Tests (name, pass condition):
 4. `TestRetiredNodeRefused`: copy the agent's kubelet kubeconfig out before retirement; after `scav-server machine retire`, a request with it from the server host (no network fence involved) is refused within 10 s with `scav: node <name> is retired`.
 5. `TestProxyCannotImpersonateSystem`: a token for `scav-proxy` impersonating `system:kube-controller-manager` is refused; impersonating `oidc:x` with `scav:team-a` works.
 6. `TestWebhookDownFailsSafe`: stop scav-server; the agent node stays Ready for 60 s and `kubectl` with the admin kubeconfig works; the proxy SA can do nothing.
-7. `TestPodsOffTailnet`: from a tenant pod, the donor tailnet peer is unreachable, DNS resolves.
+7. `TestPodsOffTailnet`: from a tenant pod, the donor tailnet peer is unreachable, a name resolves through the gateway forwarder, and a DNS query sent straight to an outside address times out.
 
 - [ ] **Step 1: Write the tests and harness changes.** Run `go test -tags integration ./test/integration/ -run 'TestLoginAndKubectl|TestScavRun|TestRules|TestRetired|TestProxyCannot|TestWebhookDown|TestPodsOff' -v` and see each fail for the reason it should before the wiring exists, where that's possible.
 - [ ] **Step 2: Make them pass.** Fix product code only through the task that owns it, noting the fix in the report.
