@@ -4,7 +4,7 @@ Scavengers shares idle GPUs inside an organisation. Machines join one Kubernetes
 
 It runs on workstations and servers people already have. An organisation runs one small server, and joining a machine takes one command.
 
-Scavengers is early. What exists today is the agent that runs on each machine, the server and the join flow. The controller is next. Nothing here is ready for production.
+Scavengers is early. What exists today is the agent that runs on each machine, the server, the join flow and the controller that turns lending machines into Kueue quota. Admission is next. Nothing here is ready for production.
 
 ## The promise
 
@@ -30,7 +30,7 @@ One tested combination per release. `scav join` checks for cgroup v2 and this ex
 | k3s | v1.37.3+k3s1 (containerd 2.3.7) |
 | cgroups | v2 only |
 | GPUs | NVIDIA compute cards that don't drive a display |
-| Kueue | v0.21.0 (for the controller, not yet built) |
+| Kueue | v0.21.0 |
 | Headscale | main at v0.29.1-0.20261204150413-9597398856d5, embedded in the server |
 | Tailscale | the `tailscale.com` that Headscale pins, v1.105.0-pre.0.20261112091541-a2da5fbcaa53, in the server and the agent |
 | Donor's own Tailscale | tested against tailscaled v1.106.4 and Headscale v0.29.8 |
@@ -42,6 +42,8 @@ One tested combination per release. `scav join` checks for cgroup v2 and this ex
 - Reclaim is gate, settle, kill, verify. Kill goes through containerd and falls back to `cgroup.kill` when containerd is unreachable. Verify asks NVML which processes hold each card.
 - An owner job started without telling Scavengers is noticed within a poll and reclaimed the same way.
 - The agent holds no Kubernetes credential.
+- Once joined, the agent reports its phase and holds to the server every `--report-interval`, 5 seconds by default, over the tailnet. The server's answer carries any admin hold and the pods to mark as reclaimed. Reclaim never waits on a report or an answer.
+- Losing the server kills nothing. After `--unreconciled-after`, 5 minutes by default, without an answer, the agent reconciles its pods with the first answer that lists them. Quota on the server drops after 15 seconds without a report, and that only stops new admissions.
 
 ## Running the server
 
@@ -53,6 +55,7 @@ Copy `config.example.yml` to `config.yml` and fill it in. The keys that matter:
 - `oidc.*` for sign-in, and `session.authentication_key` and `session.encryption_key`.
 - `tailnet.*` for Headscale. It listens on its own port, `tailnet.listen_addr`, and agents reach it at `tailnet.server_url`. It needs a real TLS certificate, `tailnet.tls_cert` and `tailnet.tls_key`, for that address.
 - `k3s.binary`, `k3s.kubeconfig` and `k3s.api_upstream` say how the server talks to k3s.
+- `classes` and `teams`, described under Teams and classes.
 
 Run k3s with the flags listed in `config.example.yml`. The server, not k3s, hands each node its pod range from `10.40.0.0/13`. With `--bind-address=198.18.0.1`, k3s listens on that address and on loopback, and its kubeconfig points at `https://198.18.0.1:6443`.
 
@@ -112,12 +115,71 @@ scav-server make-admin you@example.com -c config.yml
 
 `scav-server list-admins` and `scav-server remove-admin` do the rest.
 
+## Teams and classes
+
+`classes` lists the GPU classes a machine may have, such as `rtx4090-24g`. `teams` lists the teams that share quota. A team's name is its namespace, so it can't be one that exists already, like `default` or `kube-system`. `group` is the identity provider group of the team's members. Mapping groups to users comes with admission.
+
+```
+classes:
+  - rtx4090-24g
+teams:
+  - name: team-a
+    group: team-a
+```
+
+A machine gets one team at `machine add --team`, or later with:
+
+```
+scav-server machine team <machine id> <team> -c config.yml
+```
+
+An empty team clears it. A machine with no team, or with a team or class that is not in the config, lends nothing.
+
+The server creates, for each class, a Kueue ResourceFlavor named after it that selects the class's nodes. For each team it creates a Namespace labelled `scav.dev/tenant` and `scav.dev/team`, a ClusterQueue in the cohort `org` and a LocalQueue named `default`. It never deletes any of them, so removing a team from the config leaves its objects in place.
+
+## Installing Kueue
+
+Apply `deploy/kueue/kueue-v0.21.0.yaml` before starting the server. See [deploy/kueue/README.md](deploy/kueue/README.md). Its controller config manages Jobs in labelled team namespaces and waits for pods to be ready for 120 seconds.
+
+## Quota
+
+Each ClusterQueue's quota is the sum over the team's lending machines, per class, of `nvidia.com/gpu`, CPU and memory. CPU and memory are the node's allocatable, which already has the owner's reservation taken out. A machine lends only when all of these hold:
+
+- Its last report is under 15 seconds old.
+- It is approved and its install is active.
+- Its team and class are in the config.
+- It is not under an admin hold and its phase is `lending`.
+- Its node exists, is Ready and its Lease was renewed in the last 40 seconds.
+
+When one stops being true, the quota drops at the next pass. Lowering quota never evicts anything, so a running pod is killed only by a reclaim. After a server restart quota stays as it was until the warm-up ends, so a restart does not drop every team to zero.
+
+The controller taints a node that doesn't lend with `scav.dev/held=true:NoSchedule` and removes the taint when it lends again. The `scav.dev/pending` taint of an unapproved node is separate.
+
+## Jobs
+
+A pod killed by a reclaim gets the condition `scav.dev/Reclaimed`. A Job that should keep its retry then, instead of counting it against `backoffLimit`, sets:
+
+```
+spec:
+  backoffLimit: 6
+  podFailurePolicy:
+    rules:
+      - action: Ignore
+        onPodConditions:
+          - type: scav.dev/Reclaimed
+  template:
+    spec:
+      restartPolicy: Never
+```
+
+`restartPolicy: Never` is required with a `podFailurePolicy`. The Job goes in a team namespace with the label `kueue.x-k8s.io/queue-name: default`. The server marks only pods bound to the node that reported them. Pods killed by the agent's startup reclaim are not reported, so they count against `backoffLimit`.
+
 ## Adding a machine
 
 An admin adds a machine in the portal, or from the server:
 
 ```
-scav-server machine add --owner alice@example.com --class rtx4090-24g -c config.yml
+scav-server machine add --owner alice@example.com --class rtx4090-24g --team team-a -c config.yml
 ```
 
 It prints a one-time join token, valid for 15 minutes. For a new token for a machine that already exists, use New join token on the portal's Machines page, or:
@@ -175,7 +237,7 @@ scav-server machine hold <machine id> --note "disk swap" -c config.yml
 scav-server machine release <machine id> -c config.yml
 ```
 
-A held machine lends nothing. Its agent takes it back on its next report, and the owner sees the note. The hold stays across installs until it is released.
+A held machine lends nothing. Its quota goes at once and its agent takes it back on its next report, and the owner sees the note. The hold stays across installs until it is released.
 
 To stop every new admission at once, with running pods left alone:
 
@@ -184,7 +246,11 @@ scav-server hold --all -c config.yml
 scav-server release --all -c config.yml
 ```
 
-The global hold is kept in the database, so it outlasts a server restart.
+The global hold stops every team queue and is kept in the database, so it outlasts a server restart.
+
+## The Machines page
+
+The page lists each machine with its class, team, owner for admins, state, lending and node. Lending says `lending`, or the reason it doesn't, such as `no team`, `team not configured`, `class not configured`, `not approved`, `admin hold`, `no fresh report`, `no node` or the agent's phase. It also shows the admin's note, the holds its agent reported and the time of its last report.
 
 ## Building
 
@@ -200,6 +266,8 @@ On a lending machine, as root:
 ```
 scav agent
 ```
+
+Flags worth knowing are `--report-interval` (5s), `--cooldown` (10m) and `--unreconciled-after` (5m). `scav agent -h` lists the rest.
 
 As the machine's owner (member of the `scav` group):
 
@@ -218,7 +286,7 @@ scav resume
 go test -race ./...
 ```
 
-The integration suite runs the real binary on k3s in Docker with a fake GPU. It covers acceptance tests 1 to 7 of the agent and the server tests: join, approval, reclaim, leave and retirement. See [test/integration/README.md](test/integration/README.md) for the images it needs.
+The integration suite runs the real binary on k3s in Docker with a fake GPU. It has 7 agent tests, 6 controller tests and 7 server tests. They cover reclaim, quota, taints, reclaimed pods, holds, join, approval, leave, re-joining and retirement. The donor tailnet in the harness can take up to about 2 minutes to warm up, which makes some runs flaky. See [test/integration/README.md](test/integration/README.md) for the images it needs.
 
 ```
 SCAV_IT_IMAGES=/path/to/images go test -tags integration -timeout 60m ./test/integration/
@@ -232,7 +300,8 @@ SCAV_IT_IMAGES=/path/to/images go test -tags integration -timeout 60m ./test/int
 | `cmd/scav-server` | the server binary |
 | `internal/agent` | the agent's packages |
 | `internal/cli` | owner commands, join and leave |
-| `internal/server` | the portal, enrolment, embedded Headscale and k3s glue |
+| `internal/server` | the portal, enrolment, controller, agent API, embedded Headscale and k3s glue |
+| `deploy/kueue` | Kueue manifest with Scavengers' config |
 | `internal/joinproto` | the join and leave protocol |
 | `web` | the portal frontend |
 | `deploy/k3s` | containerd drop-in and base runtime spec for the gate hook |

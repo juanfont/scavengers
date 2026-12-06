@@ -4,7 +4,7 @@ Guidance for coding agents working in this repository.
 
 ## What this is
 
-Scavengers lends idle GPUs to a k3s cluster and gives a machine back to its owner within seconds. The repo holds the per-machine agent and owner CLI (`scav`, including `scav join` and `scav leave`) and the server (`scav-server`). The controller and admission come in a later plan.
+Scavengers lends idle GPUs to a k3s cluster and gives a machine back to its owner within seconds. The repo holds the per-machine agent and owner CLI (`scav`, including `scav join` and `scav leave`) and the server (`scav-server`). The controller sets Kueue quota from lending machines. Admission comes in a later plan.
 
 ## Rules that are not negotiable
 
@@ -49,6 +49,7 @@ Headscale's main module pins `tailscale.com`, wireguard-go and gvisor to version
 - `internal/agent/tailnet` the tsnet node and the forwarder to the API server
 - `internal/agent/dnat` the DNAT rule for the API server's virtual address
 - `internal/agent/daemon` wiring and startup order, and the supervised k3s agent
+- `internal/agent/report` the report to the server and the pods it marks as reclaimed
 - `internal/agent/join` scav join and scav leave
 - `internal/agent/statelock` the lock that keeps the agent, join and leave from running together
 - `internal/cli`, `cmd/scav` owner commands and the binary
@@ -60,6 +61,8 @@ The server lives under `internal/server`:
 - `tailnet` the embedded Headscale and the server's own node
 - `enrol` machines, incarnations, pod ranges and retirement
 - `k3s` join tokens, node labels and node deletion
+- `agentapi` the signed report endpoint agents call over the tailnet
+- `controller` quota, taints and reclaimed marks from lending machines
 - `api` the portal and join HTTP handlers
 - `auth`, `admin`, `middleware`, `clientip`, `frontend`, `database`, `types`, `tasks` copied from juango v0.5.0, with the changes listed in `internal/server/README.md`
 

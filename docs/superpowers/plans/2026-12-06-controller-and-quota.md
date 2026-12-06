@@ -40,7 +40,7 @@
 - CPU and memory quota is the sum of the lending nodes' allocatable, which already has the owner's kubelet reservation taken out, instead of a separate budget record.
 - Quota drops as soon as a report goes stale, at 15 s, not at the 5 minute pod eviction. Lowering quota never evicts anything, so this only stops new admissions sooner.
 - Reclaimed pods are reported after settle and before kill, on their own goroutine. The Kueue spike showed a mark before the kill works.
-- Left for later plans: the slot size check and the retired-node authorization webhook (admission), the unknown-version hold and `hold --all --drain` (release tooling).
+- Left for later plans: the slot size check and the retired-node authorization webhook (admission), the unknown-version hold and `hold --all --drain` (release tooling), reporting pods killed by the startup reclaim, and the donor-tailnet warm-up in the integration harness, which can take up to about 2 minutes and makes runs flaky.
 
 ---
 

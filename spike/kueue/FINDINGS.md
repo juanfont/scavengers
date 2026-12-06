@@ -59,16 +59,4 @@ What it needs:
 
 ## Running it
 
-```
-spike/kueue/cluster/up.sh <airgap-images-dir> spike/kueue/cluster/kueue-v0.21.0.yaml
-docker exec -i kq-srv kubectl apply -f - < spike/kueue/cluster/queues.yaml
-spike/kueue/tests/t-bypass.sh
-spike/kueue/tests/t-queue-promise.sh
-spike/kueue/tests/t-quota-drop.sh
-spike/kueue/tests/t-displaced.sh
-spike/kueue/tests/t-retry-count.sh
-spike/kueue/tests/t-retry-custom-condition.sh
-spike/kueue/tests/t-retry-after-kill.sh
-```
-
-The images dir needs the k3s air-gap bundle, `busybox.tar`, and `kueue.tar` from `docker save registry.k8s.io/kueue/kueue:v0.21.0`.
+The cluster scripts and tests were deleted. They are in git history before the commit `docs: controller and quota`. The images dir needs the k3s air-gap bundle, `busybox.tar`, and `kueue.tar` from `docker save registry.k8s.io/kueue/kueue:v0.21.0`.
