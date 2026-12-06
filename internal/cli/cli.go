@@ -44,6 +44,9 @@ const usage = `usage:
   scav login --server URL [--device] [--ca FILE] [--kubeconfig FILE]
                               log in to the cluster and write a kubeconfig context
   scav token                  print a kubectl credential, used by the kubeconfig
+  scav run [--team T] [--class C] [--cpu Q] [--memory Q] [--storage Q] [--uid N]
+           [--name N] [--env K=V]... [--backoff N] [--dry-run -o yaml] IMAGE [-- CMD...]
+                              submit a GPU Job to the cluster
   scav agent [flags]          run the agent (root)
   scav hook                   OCI hook, reads the container state on stdin
 `
@@ -63,6 +66,8 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return loginCmd(rest, stdout, stderr)
 	case "token":
 		return tokenCmd(rest, stdout, stderr)
+	case "run":
+		return runCmd(rest, stdout, stderr)
 	case "status", "pause", "resume", "release":
 		if len(rest) != 0 {
 			return badUsage(stderr)

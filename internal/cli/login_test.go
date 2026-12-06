@@ -47,6 +47,10 @@ type fakeIdP struct {
 	proxyGroups []string
 	proxyFail   bool
 	proxyToken  string // bearer token seen by the proxy
+	// classes are the GPU classes in the CLI config, and jobs answers Job
+	// requests at the API proxy.
+	classes []joinproto.ClassSlot
+	jobs    http.HandlerFunc
 }
 
 func newFakeIdP(t *testing.T) *fakeIdP {
@@ -150,7 +154,14 @@ func newFakeIdP(t *testing.T) *fakeIdP {
 	})
 	mux.HandleFunc(joinproto.CLIConfigPath, func(w http.ResponseWriter, _ *http.Request) {
 		json.NewEncoder(w).Encode(joinproto.CLIConfig{Issuer: f.URL, ClientID: "scav-cli",
-			APIServer: f.URL + "/k8s/", Teams: []string{"ml", "vision"}})
+			APIServer: f.URL + "/k8s/", Teams: []string{"ml", "vision"}, Classes: f.classes})
+	})
+	mux.HandleFunc("/k8s/apis/batch/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
+		if f.jobs == nil {
+			http.Error(w, "no", http.StatusNotFound)
+			return
+		}
+		f.jobs(w, r)
 	})
 	f.Server = httptest.NewServer(mux)
 	t.Cleanup(f.Close)
