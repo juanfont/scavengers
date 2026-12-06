@@ -63,15 +63,16 @@ while :; do sleep 1; done`
 type Node struct {
 	Name, Image string
 	// dir holds the scav binary, base spec and drop-in for the mounts.
-	dir    string
-	images string
+	dir string
+	src imageSource
 }
 
 var (
 	node *Node
 	// suite is what setup prepared for both the node and the server tests.
 	suite struct {
-		images, image, dir string
+		src        imageSource
+		image, dir string
 	}
 	nodeOnce sync.Once
 	nodeErr  error
@@ -81,21 +82,22 @@ var (
 // and the server topology start on first use. It returns a skip reason when
 // the suite cannot run here.
 func setup() (skip string, err error) {
-	images := os.Getenv("SCAV_IT_IMAGES")
-	if images == "" {
-		return "SCAV_IT_IMAGES is not set; see test/integration/README.md", nil
-	}
-	for _, f := range []string{"k3s-airgap-images-amd64.tar.zst", "busybox.tar"} {
-		if _, err := os.Stat(filepath.Join(images, f)); err != nil {
-			return "", fmt.Errorf("SCAV_IT_IMAGES: %w", err)
-		}
-	}
 	if err := exec.Command("docker", "version").Run(); err != nil {
 		return "docker is not available: " + err.Error(), nil
 	}
-	if suite.images, err = filepath.Abs(images); err != nil {
+	is, err := chooseImageSource(os.Getenv("SCAV_IT_IMAGES"), fileExists)
+	if err != nil {
 		return "", err
 	}
+	if !is.pull() {
+		if is.dir, err = filepath.Abs(is.dir); err != nil {
+			return "", err
+		}
+		logf("images from %s", is.dir)
+	} else {
+		logf("SCAV_IT_IMAGES is not set, the nodes pull their images")
+	}
+	suite.src = is
 	suite.image = os.Getenv("SCAV_IT_K3S_IMAGE")
 	if suite.image == "" {
 		suite.image = defaultImage
@@ -139,7 +141,7 @@ func setup() (skip string, err error) {
 // startNode prepares and starts the agent tests' node, once.
 func startNode() error {
 	nodeOnce.Do(func() {
-		n := &Node{Name: nodeName, Image: suite.image, images: suite.images, dir: suite.dir}
+		n := &Node{Name: nodeName, Image: suite.image, src: suite.src, dir: suite.dir}
 		root := repoRoot()
 		logf("generating the base spec from %s", n.Image)
 		gen := exec.Command(filepath.Join(root, "deploy/k3s/gen-base-spec.sh"), filepath.Join(n.dir, "base-spec.json"),
@@ -194,9 +196,10 @@ func (n *Node) start() error {
 		"-v", filepath.Join(n.dir, "bin") + ":/opt/scav/bin:ro",
 		"-v", filepath.Join(n.dir, "base-spec.json") + ":/etc/scav/base-spec.json:ro",
 		"-v", filepath.Join(n.dir, "scav-gate.toml") + ":/var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d/scav-gate.toml:ro",
-		"-v", n.images + ":/var/lib/rancher/k3s/agent/images:ro",
-		"--entrypoint", "/bin/sh", n.Image, "-c", nodeInit, "sh",
-		"--disable", "traefik", "--disable", "metrics-server", "--disable", "servicelb"}
+	}
+	args = append(args, n.src.mount()...)
+	args = append(args, "--entrypoint", "/bin/sh", n.Image, "-c", nodeInit, "sh",
+		"--disable", "traefik", "--disable", "metrics-server", "--disable", "servicelb")
 	logf("starting node %s", n.Name)
 	if out, err := exec.Command("docker", args...).CombinedOutput(); err != nil {
 		return fmt.Errorf("docker run: %v\n%s", err, out)
@@ -226,7 +229,14 @@ func (n *Node) waitReady() error {
 		}},
 		{"busybox imported", func() bool {
 			out, err := NodeExec("crictl", "images", "-q", "docker.io/library/busybox:1.37")
-			return err == nil && strings.TrimSpace(out) != ""
+			if err == nil && strings.TrimSpace(out) != "" {
+				return true
+			}
+			if err == nil && n.src.pull() {
+				// No air-gap tarball to import, so pull it. A failure retries.
+				_, _ = NodeExec("crictl", "pull", "docker.io/library/busybox:1.37")
+			}
+			return false
 		}},
 	}
 	for _, s := range steps {
@@ -920,15 +930,12 @@ var (
 // SCAV_IT_NETBIN, or netbin in the images directory.
 func startTopology() (skip string, err error) {
 	topoOnce.Do(func() {
-		netbin := os.Getenv("SCAV_IT_NETBIN")
-		if netbin == "" {
-			netbin = filepath.Join(suite.images, "netbin")
-			if _, err := os.Stat(netbin); err != nil {
-				topoSkip = "SCAV_IT_NETBIN is not set and SCAV_IT_IMAGES has no netbin; see test/integration/README.md"
-				return
-			}
+		netbin, skip := chooseNetbin(os.Getenv("SCAV_IT_NETBIN"), suite.src, fileExists)
+		if skip != "" {
+			topoSkip = skip
+			return
 		}
-		for _, f := range []string{"headscale", "tailscale", "tailscaled"} {
+		for _, f := range netbinFiles {
 			if _, err := os.Stat(filepath.Join(netbin, f)); err != nil {
 				topoErr = fmt.Errorf("SCAV_IT_NETBIN: %w", err)
 				return
@@ -1038,8 +1045,8 @@ k3s:
 		"-v", filepath.Join(suite.dir, "bin") + ":/opt/scav/bin:ro",
 		"-v", filepath.Join(t.dir, "etc/config.yml") + ":" + serverConfig + ":ro",
 		"-v", filepath.Join(t.dir, "tls") + ":/etc/scav-server/tls:ro",
-		"-v", suite.images + ":/var/lib/rancher/k3s/agent/images:ro",
-		"--entrypoint", "/bin/sh", suite.image, "-c", srvInit, "sh"}, srvArgs...)
+	}, suite.src.mount()...)
+	args = append(append(args, "--entrypoint", "/bin/sh", suite.image, "-c", srvInit, "sh"), srvArgs...)
 	logf("starting %s", srvName)
 	if out, err := exec.Command("docker", args...).CombinedOutput(); err != nil {
 		return fmt.Errorf("docker run %s: %v\n%s", srvName, err, out)
@@ -1225,8 +1232,9 @@ func (t *Topology) startAgentMachine(netbin string) error {
 		"-v", filepath.Join(suite.dir, "bin") + ":/opt/scav/bin:ro",
 		"-v", netbin + ":/opt/net:ro",
 		"-v", filepath.Join(t.dir, "tls", "ca.pem") + ":" + caPath + ":ro",
-		"-v", suite.images + ":/var/lib/rancher/k3s/agent/images:ro",
-		"--entrypoint", "/bin/sh", suite.image, "-c", agentInit}
+	}
+	args = append(args, suite.src.mount()...)
+	args = append(args, "--entrypoint", "/bin/sh", suite.image, "-c", agentInit)
 	if out, err := exec.Command("docker", args...).CombinedOutput(); err != nil {
 		return fmt.Errorf("docker create %s: %v\n%s", agentName, err, out)
 	}

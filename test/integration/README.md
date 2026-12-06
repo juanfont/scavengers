@@ -3,15 +3,27 @@
 These run the real `scav` binary on one k3s node in Docker, with the fake
 GPU (`--gpu=fake-mirror`), and check acceptance tests 1 to 7 of the agent.
 The server tests (`server_test.go`) run `scav-server` and `scav join` on
-their own k3s nodes. Everything runs air-gapped, so the images come from a
-local directory.
+their own k3s nodes. The images come from a local directory when
+`SCAV_IT_IMAGES` is set, and from the registries when it is not.
+
+## In CI
+
+`.github/workflows/ci.yml` runs build, vet, unit tests and the frontend on
+every push. `.github/workflows/integration.yml` runs the agent and server
+suites on pull requests, nightly at 03:17 UTC and on demand. It sets no
+`SCAV_IT_IMAGES`, so the nodes pull their images, and it downloads the
+stock tailnet binaries with pinned checksums into `SCAV_IT_NETBIN`. On
+failure it uploads the container logs. The GPU acceptance tests are not in
+CI.
 
 ## What you need
 
 - Docker, with privileged containers allowed.
 - jq, for `deploy/k3s/gen-base-spec.sh`.
 - The image `rancher/k3s:v1.37.3-k3s1` (or set `SCAV_IT_K3S_IMAGE`).
-- An images directory with:
+- Optional, for an air-gapped host. An images directory, set in
+  `SCAV_IT_IMAGES`. Without it the nodes pull from the registries and
+  `busybox:1.37` is pulled into the node. It holds:
   - `k3s-airgap-images-amd64.tar.zst` for the same k3s version, from the
     k3s release page
     (`https://github.com/k3s-io/k3s/releases/download/v1.37.3%2Bk3s1/k3s-airgap-images-amd64.tar.zst`).
@@ -19,7 +31,8 @@ local directory.
 - For the server tests, the image `busybox:1.37` on the host, and the
   stock `headscale` v0.29.8, `tailscale` and `tailscaled` v1.106.4 binaries
   for the machine's own tailnet, in `SCAV_IT_NETBIN` or in `netbin` inside
-  the images directory. Without them the server tests skip.
+  the images directory. Without them the server tests skip. The CI
+  workflow shows where to get them.
 
 ## Running
 
@@ -28,7 +41,7 @@ SCAV_IT_IMAGES=/path/to/images SCAV_IT_NETBIN=/path/to/netbin \
   go test -tags integration -v -timeout 60m ./test/integration/
 ```
 
-Without `SCAV_IT_IMAGES` or Docker the tests skip. The suite takes about 15
+Without Docker the tests skip. The suite takes about 15
 to 20 minutes. It builds scav and scav-server with `CGO_ENABLED=0`, since
 the k3s image has no libc, starts a node called `scav-it-node` and the
 `scav-it-*` containers of the server tests, and removes them at the end. Set

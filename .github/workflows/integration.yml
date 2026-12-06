@@ -1,0 +1,81 @@
+name: integration
+
+on:
+  pull_request:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: integration-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SCAV_IT_KEEP: "1"
+  AGENT_TESTS: ^Test(ExecWithBorrowerFillingCard|UnannouncedHostJob|ReclaimWithKubeletStopped|StartHeldAfterHook|AgentRestartAndReboot|SidecarRestartDuringHold|OwnerMemoryAlreadyOnCard)$
+  SERVER_TESTS: ^Test(JoinApproveRun|ReplayRefused|ReclaimAfterJoin|Leave|RetiredReconnect|OwnTailscaleUntouched)$
+  HEADSCALE_VERSION: 0.29.8
+  HEADSCALE_SHA256: 4f55dc066924bdc234a4b300c7330df4fbd89d42ba180176b6335d4a3c19759b
+  TAILSCALE_VERSION: 1.106.4
+  TAILSCALE_SHA256: b2ed0c7b6109669d690ceef57e9112a0fc24f45c5cafacdc2ae999a91d1050f1
+
+jobs:
+  agent:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: suite
+        run: go test -tags integration -v -timeout 60m ./test/integration/ -run "$AGENT_TESTS"
+      - name: container logs
+        if: failure()
+        run: .github/scripts/collect-logs.sh logs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: agent-logs
+          path: logs
+          if-no-files-found: ignore
+
+  server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: stock tailnet binaries
+        run: |
+          set -eu
+          dir="$RUNNER_TEMP/netbin"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/headscale" \
+            "https://github.com/juanfont/headscale/releases/download/v${HEADSCALE_VERSION}/headscale_${HEADSCALE_VERSION}_linux_amd64"
+          echo "${HEADSCALE_SHA256}  $dir/headscale" | sha256sum -c -
+          chmod +x "$dir/headscale"
+          tgz="$RUNNER_TEMP/tailscale.tgz"
+          curl -fsSL -o "$tgz" "https://pkgs.tailscale.com/stable/tailscale_${TAILSCALE_VERSION}_amd64.tgz"
+          echo "${TAILSCALE_SHA256}  $tgz" | sha256sum -c -
+          tar -xzf "$tgz" --strip-components=1 -C "$dir" \
+            "tailscale_${TAILSCALE_VERSION}_amd64/tailscale" "tailscale_${TAILSCALE_VERSION}_amd64/tailscaled"
+          echo "SCAV_IT_NETBIN=$dir" >> "$GITHUB_ENV"
+      - name: suite
+        run: go test -tags integration -v -timeout 60m ./test/integration/ -run "$SERVER_TESTS"
+      - name: container logs
+        if: failure()
+        run: .github/scripts/collect-logs.sh logs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: server-logs
+          path: logs
+          if-no-files-found: ignore

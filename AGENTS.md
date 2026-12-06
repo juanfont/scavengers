@@ -27,7 +27,9 @@ go vet ./... && go vet -tags integration ./test/integration/
 go test -race ./...
 ```
 
-Integration tests run on k3s in Docker and need an air-gapped images directory (see `test/integration/README.md`). They take a few minutes and must stay 7/7.
+Integration tests run on k3s in Docker. Set `SCAV_IT_IMAGES` for an air-gapped host, otherwise the nodes pull (see `test/integration/README.md`). They take a few minutes and must stay 7/7.
+
+CI runs unit tests on every push and the integration suites on pull requests and nightly. The GPU acceptance tests are not in CI.
 
 Go 1.27.4 or newer. Pinned stack: k3s v1.37.3+k3s1, containerd 2.3.7, NRI v0.12, Kueue v0.21.0, Tailscale v1.106.4, Headscale v0.29.8. Don't bump a pin without a reason and a test run.
 
