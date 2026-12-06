@@ -41,6 +41,9 @@ const usage = `usage:
   scav leave                  kill borrowed containers, leave the cluster, remove
                               what join wrote, k3s's node identity and the cni0
                               bridge (root, agent stopped)
+  scav login --server URL [--device] [--ca FILE] [--kubeconfig FILE]
+                              log in to the cluster and write a kubeconfig context
+  scav token                  print a kubectl credential, used by the kubeconfig
   scav agent [flags]          run the agent (root)
   scav hook                   OCI hook, reads the container state on stdin
 `
@@ -56,6 +59,10 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return joinCmd(rest, stdout, stderr)
 	case "leave":
 		return leaveCmd(rest, stdout, stderr)
+	case "login":
+		return loginCmd(rest, stdout, stderr)
+	case "token":
+		return tokenCmd(rest, stdout, stderr)
 	case "status", "pause", "resume", "release":
 		if len(rest) != 0 {
 			return badUsage(stderr)
