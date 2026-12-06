@@ -46,6 +46,7 @@ import (
 	"time"
 
 	"github.com/juanfont/scavengers/deploy/k3s"
+	"github.com/juanfont/scavengers/internal/agent/dnat"
 	"github.com/juanfont/scavengers/internal/agent/statelock"
 	"github.com/juanfont/scavengers/internal/joinproto"
 )
@@ -62,6 +63,9 @@ const (
 	CNIConfPath   = "/etc/cni/net.d/10-scav-island.conflist"
 	CNIBinPath    = "/opt/cni/bin"
 	CNIBinTarget  = "/var/lib/rancher/k3s/data/cni"
+	// TailnetDir is the agent's tsnet state. The agent makes it; leave
+	// removes it.
+	TailnetDir    = "/var/lib/scav/tailnet"
 	LockPath      = StateDir + "/" + statelock.Name
 	cgroupV2Probe = "/sys/fs/cgroup/cgroup.controllers"
 )
@@ -107,6 +111,8 @@ type Options struct {
 	Client *http.Client
 	// Stderr gets warnings. Default discards them.
 	Stderr io.Writer
+	// Iptables removes the agent's DNAT rule on leave. Default dnat.Exec.
+	Iptables dnat.Iptables
 }
 
 func (o Options) withDefaults() Options {
@@ -131,6 +137,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.Stderr == nil {
 		o.Stderr = io.Discard
+	}
+	if o.Iptables == nil {
+		o.Iptables = dnat.Exec{}
 	}
 	return o
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -18,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/juanfont/scavengers/internal/agent/dnat"
 	"github.com/juanfont/scavengers/internal/agent/statelock"
 	"github.com/juanfont/scavengers/internal/joinproto"
 )
@@ -181,6 +183,7 @@ func options(t *testing.T, root string, srv *enrolServer) (Options, *bytes.Buffe
 		Hostname:  "gpu-box",
 		Client:    srv.Client(),
 		Stderr:    &warn,
+		Iptables:  dnat.NewFake(),
 	}, &warn
 }
 
@@ -930,5 +933,59 @@ func TestControlURLInEnrol(t *testing.T) {
 		if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err == nil || !strings.Contains(err.Error(), "control") {
 			t.Errorf("control URL %q: err = %v", bad, err)
 		}
+	}
+}
+
+// TestLeaveRemovesDNAT checks leave takes out the agent's DNAT rule and its
+// tailnet state, which the agent leaves behind when it stops or crashes.
+func TestLeaveRemovesDNAT(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, warn := options(t, root, srv)
+	ipt := dnat.NewFake()
+	o.Iptables = ipt
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	ipt.Insert()
+	warn.Reset()
+	ts := filepath.Join(root, TailnetDir)
+	if err := os.MkdirAll(filepath.Join(ts, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(ts, "tailscaled.state"), "{}")
+	if _, err := Leave(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if ipt.Present() {
+		t.Error("DNAT rule still there")
+	}
+	if _, err := os.Lstat(ts); !os.IsNotExist(err) {
+		t.Errorf("tailnet state still there: %v", err)
+	}
+	if warn.Len() != 0 {
+		t.Errorf("warnings: %s", warn.String())
+	}
+
+	// Without the rule, leave deletes nothing. A failing iptables warns.
+	root = newRoot(t)
+	o, warn = options(t, root, srv)
+	ipt = dnat.NewFake()
+	o.Iptables = ipt
+	if _, err := Join(context.Background(), o, token("scav_TOKEN2")); err != nil {
+		t.Fatal(err)
+	}
+	ipt.SetErr(errors.New("iptables broke"))
+	warn.Reset()
+	if _, err := Leave(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range ipt.Calls() {
+		if strings.Contains(c, " -D ") {
+			t.Errorf("deleted a rule that was not there: %q", c)
+		}
+	}
+	if !strings.Contains(warn.String(), "DNAT") {
+		t.Errorf("no warning about the DNAT rule: %q", warn.String())
 	}
 }

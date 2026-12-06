@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/juanfont/scavengers/internal/agent/dnat"
 	"github.com/juanfont/scavengers/internal/agent/join"
 	"github.com/juanfont/scavengers/internal/joinproto"
 )
@@ -51,7 +52,7 @@ func joinMachine(t *testing.T) (root string, srv *httptest.Server, refuse *atomi
 	t.Cleanup(srv.Close)
 	old := joinOptions
 	joinOptions = func(o *join.Options) {
-		o.Root, o.K3s, o.Client = root, k3s, srv.Client()
+		o.Root, o.K3s, o.Client, o.Iptables = root, k3s, srv.Client(), dnat.NewFake()
 	}
 	t.Cleanup(func() { joinOptions = old })
 	t.Setenv(EnvOwnerSocket, "/run/scav/agent.sock")

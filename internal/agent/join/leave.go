@@ -8,11 +8,13 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/juanfont/scavengers/internal/agent/dnat"
 	"github.com/juanfont/scavengers/internal/joinproto"
 )
 
@@ -20,7 +22,8 @@ import (
 var ErrNotJoined = errors.New("this machine has not joined")
 
 // Leave tells the server this install is leaving, then removes what
-// install.json lists, newest first, and join.json and the key last. A file that
+// install.json lists, newest first, and join.json and the key last. It also
+// removes the agent's DNAT rule and tailnet state. A file that
 // changed since join wrote it is left in place and returned; join.json, the key
 // and the lock file are scav's own and go whatever they hold. It refuses while
 // the agent, or another join or leave, runs. When the server cannot be told it
@@ -61,6 +64,9 @@ func Leave(ctx context.Context, o Options) (kept []string, err error) {
 	}
 
 	tellServer(ctx, o)
+	if err := removeAgentState(ctx, o); err != nil {
+		return nil, err
+	}
 
 	if lock.Created {
 		m.put(Entry{Kind: KindFile, Path: LockPath, SHA256: sum(nil)})
@@ -78,12 +84,29 @@ func recoverState(ctx context.Context, o Options) error {
 		return errors.New("the scav agent is running, stop it first")
 	}
 	tellServer(ctx, o)
+	if err := removeAgentState(ctx, o); err != nil {
+		return err
+	}
 	for _, p := range []string{StatePath, IdentityPath} {
 		if err := os.Remove(o.path(p)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
 	fmt.Fprintf(o.Stderr, "%s was missing, so only %s and %s were removed. Anything else join wrote is still there\n", ManifestPath, StatePath, IdentityPath)
+	return nil
+}
+
+// removeAgentState removes what the agent leaves behind when it stops: its
+// DNAT rule, which it keeps after a crash, and its tailnet state. A rule that
+// cannot be removed is a warning, since iptables may be missing or broken and
+// leave must still finish.
+func removeAgentState(ctx context.Context, o Options) error {
+	if _, err := dnat.Remove(ctx, o.Iptables); err != nil && !errors.Is(err, exec.ErrNotFound) {
+		fmt.Fprintf(o.Stderr, "could not remove the DNAT rule for %s: %v\n", joinproto.APIAddress, err)
+	}
+	if err := os.RemoveAll(o.path(TailnetDir)); err != nil {
+		return fmt.Errorf("removing %s: %w", TailnetDir, err)
+	}
 	return nil
 }
 
