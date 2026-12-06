@@ -2,7 +2,9 @@
 
 These run the real `scav` binary on one k3s node in Docker, with the fake
 GPU (`--gpu=fake-mirror`), and check acceptance tests 1 to 7 of the agent.
-The node runs air-gapped, so the images come from a local directory.
+The server tests (`server_test.go`) run `scav-server` and `scav join` on
+their own k3s nodes. Everything runs air-gapped, so the images come from a
+local directory.
 
 ## What you need
 
@@ -14,17 +16,23 @@ The node runs air-gapped, so the images come from a local directory.
     k3s release page
     (`https://github.com/k3s-io/k3s/releases/download/v1.37.3%2Bk3s1/k3s-airgap-images-amd64.tar.zst`).
   - `busybox.tar`, from `docker pull busybox:1.37 && docker save busybox:1.37 -o busybox.tar`.
+- For the server tests, the image `busybox:1.37` on the host, and the
+  stock `headscale` v0.29.8, `tailscale` and `tailscaled` v1.106.4 binaries
+  for the machine's own tailnet, in `SCAV_IT_NETBIN` or in `netbin` inside
+  the images directory. Without them the server tests skip.
 
 ## Running
 
 ```
-SCAV_IT_IMAGES=/path/to/images go test -tags integration -v -timeout 40m ./test/integration/
+SCAV_IT_IMAGES=/path/to/images SCAV_IT_NETBIN=/path/to/netbin \
+  go test -tags integration -v -timeout 60m ./test/integration/
 ```
 
-Without `SCAV_IT_IMAGES` or Docker the tests skip. The suite takes about 10
-to 15 minutes. It builds scav with `CGO_ENABLED=0`, since the k3s image has
-no libc, starts a node called `scav-it-node` and removes it at the end. Set
-`SCAV_IT_KEEP=1` to keep the node for a look around:
+Without `SCAV_IT_IMAGES` or Docker the tests skip. The suite takes about 15
+to 20 minutes. It builds scav and scav-server with `CGO_ENABLED=0`, since
+the k3s image has no libc, starts a node called `scav-it-node` and the
+`scav-it-*` containers of the server tests, and removes them at the end. Set
+`SCAV_IT_KEEP=1` to keep them for a look around:
 
 ```
 docker exec scav-it-node cat /var/log/scav-agent.log
@@ -45,6 +53,27 @@ docker exec scav-it-node /opt/scav/bin/scav status
 - `/run/scav/fake-extra` adds processes to the fake GPU, and
   `/run/scav/hook-delay` makes the hook wait after admitting a start.
   Both are test-only.
+
+## The server tests
+
+They run in order on one topology and each needs the ones before it:
+
+- `scav-it-srv` runs k3s server with the plan's flags and `scav-server
+  serve`. The portal serves HTTPS with a CA the harness makes. Headscale
+  serves plain HTTP on 8080 and DERP on 8444 through
+  `HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR`. The server node's own pods use
+  a bridge on 10.39.255.0/24, outside the pool the server hands out.
+- `scav-it-oidc` serves the OIDC discovery document the portal needs to
+  start, inside the server's network namespace.
+- `scav-it-agent` is the machine. It runs its own kernel `tailscaled` on the
+  donor's tailnet, then `scav join --ca /ca.pem` and `scav agent`, which
+  starts the k3s agent. It drops every TCP connection to the server except
+  the portal and Headscale's ports, so the API server is reached only
+  through Scav's tailnet.
+- `scav-it-donorhs` and `scav-it-donorpeer` are the donor's own tailnet.
+
+Logs are in `/var/log/scav-server.log` on the server and
+`/var/log/scav-agent.log` on the machine.
 
 ## Known limit
 

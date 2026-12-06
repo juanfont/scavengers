@@ -33,6 +33,7 @@ func begin(t *testing.T) {
 	if skipReason != "" {
 		t.Skip(skipReason)
 	}
+	must(t, startNode())
 	must(t, HookDelay(0))
 	must(t, CleanNamespace())
 	must(t, Release())

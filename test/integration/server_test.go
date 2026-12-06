@@ -1,0 +1,540 @@
+//go:build integration
+
+package integration
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/netip"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/juanfont/scavengers/internal/agent/join"
+)
+
+// The server tests run in this order on one topology, each building on the
+// one before: join, replay, reclaim, leave, reconnect after retirement, and
+// the donor's own Tailscale checked across all of it.
+
+const (
+	labelMachine  = "node-restriction.kubernetes.io/scav-machine"
+	labelGPUClass = "node-restriction.kubernetes.io/scav-gpu-class"
+	tenantPod     = "tenant"
+	// oldState is where TestLeave keeps a copy of what join wrote, for
+	// TestRetiredReconnect to bring back.
+	oldState = "/var/lib/scav-it-old-state.tar"
+)
+
+// beginServer starts a server test. It needs the earlier tests' stages, and
+// dumps the agent's and the server's logs if the test fails.
+func beginServer(t *testing.T, needs ...string) *Topology {
+	t.Helper()
+	if skipReason != "" {
+		t.Skip(skipReason)
+	}
+	skip, err := startTopology()
+	if skip != "" {
+		t.Skip(skip)
+	}
+	must(t, err)
+	for _, s := range needs {
+		if !topo.stage[s] {
+			t.Fatalf("needs %s, which did not pass. Run the server tests together, in order", s)
+		}
+	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("scav agent log, last lines:\n%s", AgentLogTail(60))
+			t.Logf("scav-server log, last lines:\n%s", ServerLogTail(60))
+		}
+	})
+	return topo
+}
+
+func (tp *Topology) done(t *testing.T) {
+	if !t.Failed() {
+		tp.stage[t.Name()] = true
+	}
+}
+
+// snapshotDonor records the donor's Tailscale and checks its peer answers.
+func (tp *Topology) snapshotDonor(t *testing.T, when string) {
+	t.Helper()
+	snap, err := DonorTailscale()
+	must(t, err)
+	if !strings.Contains(snap, "## routes\n100.") || strings.Contains(snap, "## addr\n## routes") {
+		t.Fatalf("%s: tailscale0 has no address or routes:\n%s", when, snap)
+	}
+	start := time.Now()
+	must(t, tp.PeerReachable(2*time.Minute))
+	t.Logf("%s: donor peer reachable after %v", when, time.Since(start).Round(time.Millisecond))
+	tp.tailscaleSnapshots = append(tp.tailscaleSnapshots, when+"\n"+snap)
+}
+
+var addedRE = regexp.MustCompile(`machine ([a-z2-7]+) added for `)
+
+// nodeJSON is the part of a Node the tests read.
+type nodeJSON struct {
+	Metadata struct {
+		Labels map[string]string `json:"labels"`
+	} `json:"metadata"`
+	Spec struct {
+		PodCIDR string `json:"podCIDR"`
+	} `json:"spec"`
+}
+
+// getNode returns the Node, or ok false when it does not exist.
+func getNode(t *testing.T, name string) (n nodeJSON, ok bool) {
+	t.Helper()
+	out, err := SrvKubectl("get", "node", name, "-o", "json", "--ignore-not-found")
+	must(t, err)
+	if strings.TrimSpace(out) == "" {
+		return n, false
+	}
+	must(t, json.Unmarshal([]byte(out), &n))
+	return n, true
+}
+
+func scavLabels(n nodeJSON) map[string]string {
+	got := map[string]string{}
+	for k, v := range n.Metadata.Labels {
+		if strings.HasPrefix(k, "node-restriction.kubernetes.io/scav-") {
+			got[k] = v
+		}
+	}
+	return got
+}
+
+// bootstrapAuth tries the k3s bootstrap token secret against the API server
+// as a bearer token, and returns kubectl's output.
+func bootstrapAuth(secret string) (string, error) {
+	return Exec(srvName, "sh", "-c", fmt.Sprintf(`printf 'apiVersion: v1\nkind: Config\n' > /tmp/empty.kubeconfig
+kubectl --kubeconfig /tmp/empty.kubeconfig --server https://127.0.0.1:6443 --insecure-skip-tls-verify --token %q get --raw /api`, secret))
+}
+
+// podFetch fetches url from inside the tenant pod.
+func podFetch(url string) error {
+	_, err := SrvKubectl("-n", tenantNS, "exec", tenantPod, "--", "wget", "-q", "-T", "3", "-O-", url)
+	return err
+}
+
+func TestJoinApproveRun(t *testing.T) {
+	tp := beginServer(t)
+	defer tp.done(t)
+
+	tp.snapshotDonor(t, "before join")
+	fence, err := AgentExec("iptables", "-t", "raw", "-S", "OUTPUT")
+	must(t, err)
+	if !strings.Contains(fence, "-d "+tp.srvIP+"/32 -p tcp -j DROP") {
+		t.Fatalf("the agent's fence to the server is missing:\n%s", fence)
+	}
+
+	stdout, stderr, err := ScavServer("machine", "add", "--owner", machineOwner, "--class", machineClass)
+	must(t, err)
+	m := addedRE.FindStringSubmatch(stderr)
+	if m == nil {
+		t.Fatalf("machine add said %q", stderr)
+	}
+	tp.machineID, tp.token = m[1], strings.TrimSpace(stdout)
+	tp.nodeName = "scav-" + tp.machineID + "-1"
+
+	start := time.Now()
+	out, err := ScavJoin(tp.token)
+	must(t, err)
+	if want := "joined as " + tp.nodeName + ", waiting for approval\n"; out != want {
+		t.Fatalf("scav join said %q, want %q", out, want)
+	}
+	t.Logf("scav join took %v", time.Since(start).Round(time.Millisecond))
+	conf, err := AgentExec("cat", "/var/lib/scav/k3s-agent.yaml")
+	must(t, err)
+	tm := regexp.MustCompile(`token: "K10[0-9a-f]+::([a-z0-9]{6}\.[a-z0-9]{16})"`).FindStringSubmatch(conf)
+	if tm == nil {
+		t.Fatalf("no bootstrap token in k3s-agent.yaml:\n%s", conf)
+	}
+	tp.bootstrapSecret = tm[1]
+
+	must(t, StartJoinedAgent())
+	start = time.Now()
+	if err := waitFor(4*time.Minute, time.Second, func() bool {
+		out, err := SrvKubectl("get", "node", tp.nodeName, "--no-headers")
+		return err == nil && strings.Contains(out, " Ready")
+	}); err != nil {
+		t.Fatalf("node %s not Ready: %v", tp.nodeName, err)
+	}
+	t.Logf("node %s Ready %v after the agent started", tp.nodeName, time.Since(start).Round(time.Millisecond))
+	n, _ := getNode(t, tp.nodeName)
+	if l := scavLabels(n); len(l) != 0 || n.Spec.PodCIDR != "" {
+		t.Fatalf("before approval: labels %v, pod range %q, want none", l, n.Spec.PodCIDR)
+	}
+	if out, err := bootstrapAuth(tp.bootstrapSecret); err != nil {
+		t.Fatalf("positive control: the bootstrap token does not authenticate before approval: %v %s", err, out)
+	}
+
+	must(t, SrvKubectlApply(fmt.Sprintf(`apiVersion: v1
+kind: Pod
+metadata: {name: %s, namespace: %s}
+spec:
+  nodeSelector: {%s: %q}
+  dnsPolicy: Default
+  terminationGracePeriodSeconds: 1
+  containers:
+  - name: main
+    image: busybox:1.37
+    imagePullPolicy: IfNotPresent
+    command: ["sh", "-c", "echo hello-from-scav; while true; do sleep 1; done"]
+`, tenantPod, tenantNS, labelMachine, tp.machineID)))
+	time.Sleep(10 * time.Second)
+	phase, err := SrvKubectl("-n", tenantNS, "get", "pod", tenantPod, "-o", "jsonpath={.status.phase} {.spec.nodeName}")
+	must(t, err)
+	if strings.TrimSpace(phase) != "Pending" {
+		t.Fatalf("before approval the pod is %q, want Pending and unscheduled", phase)
+	}
+
+	out, err = func() (string, error) { o, _, err := ScavServer("enrolment", "approve", tp.machineID); return o, err }()
+	must(t, err)
+	t.Logf("approve: %s", strings.TrimSpace(out))
+	start = time.Now()
+	want := map[string]string{labelMachine: tp.machineID, labelGPUClass: machineClass}
+	if err := waitFor(time.Minute, time.Second, func() bool {
+		n, _ = getNode(t, tp.nodeName)
+		l := scavLabels(n)
+		return l[labelMachine] == want[labelMachine] && l[labelGPUClass] == want[labelGPUClass] && n.Spec.PodCIDR != ""
+	}); err != nil {
+		t.Fatalf("labels %v and pod range %q after approval, want %v and a range", scavLabels(n), n.Spec.PodCIDR, want)
+	}
+	t.Logf("labelled %v after approval, pod range %s", time.Since(start).Round(time.Millisecond), n.Spec.PodCIDR)
+	cidr, err := netip.ParsePrefix(n.Spec.PodCIDR)
+	if err != nil || cidr.Bits() != 24 || !netip.MustParsePrefix("10.40.0.0/13").Contains(cidr.Addr()) {
+		t.Fatalf("pod range %q is not a /24 in 10.40.0.0/13", n.Spec.PodCIDR)
+	}
+	cni, err := AgentExec("cat", "/etc/cni/net.d/10-scav-island.conflist")
+	must(t, err)
+	if !strings.Contains(cni, `"subnet": "`+n.Spec.PodCIDR+`"`) {
+		t.Fatalf("the node's pod range %s is not the one join wrote:\n%s", n.Spec.PodCIDR, cni)
+	}
+
+	if err := waitFor(2*time.Minute, time.Second, func() bool {
+		out, err := SrvKubectl("-n", tenantNS, "get", "pod", tenantPod, "-o", "jsonpath={.status.phase} {.spec.nodeName}")
+		phase = out
+		return err == nil && out == "Running "+tp.nodeName
+	}); err != nil {
+		desc, _ := SrvKubectl("-n", tenantNS, "describe", "pod", tenantPod)
+		t.Fatalf("pod is %q, want Running on %s:\n%s", phase, tp.nodeName, desc)
+	}
+	podIP, err := SrvKubectl("-n", tenantNS, "get", "pod", tenantPod, "-o", "jsonpath={.status.podIP}")
+	must(t, err)
+	if ip, err := netip.ParseAddr(podIP); err != nil || !cidr.Contains(ip) {
+		t.Fatalf("pod IP %q is not in the node's range %s", podIP, cidr)
+	}
+	logs, err := SrvKubectl("-n", tenantNS, "logs", tenantPod)
+	must(t, err)
+	if !strings.Contains(logs, "hello-from-scav") {
+		t.Fatalf("kubectl logs: %q", logs)
+	}
+
+	tp.snapshotDonor(t, "after join")
+
+	// The server set the pod range after the node registered. Network policy
+	// must still hold on it: the pod reaches the donor's tailnet with no
+	// policy, as spike/net found, and not under default deny.
+	if err := waitFor(2*time.Minute, time.Second, func() bool {
+		return podFetch("http://"+tp.peerIP+":8000/") == nil
+	}); err != nil {
+		t.Fatalf("positive control: the pod never reached the donor peer %s without a policy", tp.peerIP)
+	}
+	must(t, SrvKubectlApply(`apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny, namespace: `+tenantNS+`}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+`))
+	time.Sleep(5 * time.Second)
+	for i := range 3 {
+		// The host's own path to the peer is up, so a failure below is the
+		// policy and not the donor's tailnet flapping.
+		must(t, tp.PeerReachable(time.Minute))
+		if err := podFetch("http://" + tp.peerIP + ":8000/"); err == nil {
+			t.Fatalf("attempt %d: the pod reached the donor peer under default deny", i+1)
+		}
+	}
+}
+
+func TestReplayRefused(t *testing.T) {
+	tp := beginServer(t, "TestJoinApproveRun")
+	defer tp.done(t)
+
+	tokensBefore, err := Exec(srvName, "k3s", "token", "list")
+	must(t, err)
+
+	// The machine has joined, so scav join refuses to run again there. A
+	// second, empty root on the same machine stands in for another machine
+	// that got hold of the token: scav join runs in a chroot with only what it
+	// needs, and a k3s that only tells its version.
+	out, err := AgentSh(fmt.Sprintf(`set -e
+R=/tmp/replay-root; rm -rf $R; mkdir -p $R/bin $R/dev $R/sys/fs/cgroup $R/opt/scav/bin
+mknod $R/dev/null c 1 3; chmod 666 $R/dev/null
+cp /bin/busybox $R/bin/; ln -s busybox $R/bin/sh
+printf '#!/bin/sh\necho "k3s version %s (replay)"\n' > $R/bin/k3s; chmod +x $R/bin/k3s
+echo cpu > $R/sys/fs/cgroup/cgroup.controllers
+cp %s $R/opt/scav/bin/scav; cp %s $R/ca.pem
+echo %s | chroot $R /opt/scav/bin/scav join --server https://%s:%d --ca /ca.pem --k3s /bin/k3s 2>&1 || echo "exit $?"
+rm -rf $R`, join.K3sVersion, scavBin, caPath, tp.token, tp.srvIP, portalPort))
+	must(t, err)
+	t.Logf("scav join with the used token: %s", strings.TrimSpace(out))
+	if !strings.Contains(out, "the server said 403 join token not valid") || !strings.Contains(out, "exit 1") {
+		t.Fatalf("scav join with the used token said %q, want a 403 refusal", out)
+	}
+
+	tokensAfter, err := Exec(srvName, "k3s", "token", "list")
+	must(t, err)
+	if tokensAfter != tokensBefore {
+		t.Fatalf("the replay changed k3s's tokens:\nbefore\n%s\nafter\n%s", tokensBefore, tokensAfter)
+	}
+	nodes, err := SrvKubectl("get", "nodes", "-o", "name")
+	must(t, err)
+	if got := strings.Fields(nodes); len(got) != 2 {
+		t.Fatalf("nodes after the replay: %v, want the server and %s", got, tp.nodeName)
+	}
+
+	id, _, _ := strings.Cut(tp.bootstrapSecret, ".")
+	if strings.Contains(tokensAfter, id) {
+		t.Fatalf("bootstrap token %s still listed after the node joined:\n%s", id, tokensAfter)
+	}
+	out, err = bootstrapAuth(tp.bootstrapSecret)
+	if err == nil || !strings.Contains(out+err.Error(), "Unauthorized") {
+		t.Fatalf("deleted bootstrap token: %v %s, want Unauthorized", err, out)
+	}
+}
+
+func TestReclaimAfterJoin(t *testing.T) {
+	tp := beginServer(t, "TestJoinApproveRun")
+	defer tp.done(t)
+
+	before, err := agentTenants()
+	must(t, err)
+	if len(before) != 1 {
+		t.Fatalf("tenant containers before reclaim: %v, want the tenant pod's", before)
+	}
+	out, err := AgentExec(scavBin, "reclaim", "--wait")
+	must(t, err)
+	if !yoursRE.MatchString(out) {
+		t.Fatalf("scav reclaim said %q", out)
+	}
+	t.Logf("scav reclaim: %s", strings.TrimSpace(out))
+	after, err := agentTenants()
+	must(t, err)
+	if len(after) != 0 {
+		t.Fatalf("tenant containers after reclaim: %v", after)
+	}
+}
+
+// agentTenants lists running tenant containers on the joined machine.
+func agentTenants() ([]string, error) {
+	out, err := AgentExec("crictl", "ps", "--state", "running", "-q", "--label", "io.kubernetes.pod.namespace="+tenantNS)
+	if err != nil {
+		return nil, err
+	}
+	return strings.Fields(out), nil
+}
+
+func TestLeave(t *testing.T) {
+	tp := beginServer(t, "TestJoinApproveRun")
+	defer tp.done(t)
+
+	if _, err := SrvKubectl("-n", tenantNS, "delete", "pod", "--all", "--grace-period=0", "--force"); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitFor(time.Minute, time.Second, func() bool {
+		cs, err := AgentExec("crictl", "ps", "-a", "-q", "--label", "io.kubernetes.pod.namespace="+tenantNS)
+		return err == nil && strings.TrimSpace(cs) == ""
+	}); err != nil {
+		t.Fatalf("tenant containers still on the machine: %v", err)
+	}
+
+	manifest, err := AgentExec("cat", "/var/lib/scav/install.json")
+	must(t, err)
+	var m struct {
+		Entries []struct {
+			Path string `json:"path"`
+		} `json:"entries"`
+	}
+	must(t, json.Unmarshal([]byte(manifest), &m))
+
+	must(t, StopJoinedAgent())
+	// TestRetiredReconnect brings this back after the retirement.
+	if _, err := AgentSh("tar -cf " + oldState + " /var/lib/scav /etc/scav /etc/cni/net.d/10-scav-island.conflist " +
+		"/var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d/scav-gate.toml"); err != nil {
+		t.Fatal(err)
+	}
+
+	out, warn, err := Exec2(agentName, scavBin, "leave")
+	must(t, err)
+	if out != "left, the machine is back to how it was\n" {
+		t.Fatalf("scav leave said %q, %q", out, warn)
+	}
+	t.Logf("scav leave warned: %q", warn)
+
+	if err := waitFor(30*time.Second, time.Second, func() bool {
+		_, ok := getNode(t, tp.nodeName)
+		return !ok
+	}); err != nil {
+		t.Fatalf("node %s not deleted after leave", tp.nodeName)
+	}
+	tp.waitTailnetExpired(t)
+
+	// Every file and link join wrote is gone. A directory join made stays
+	// only when something else lives in it now, and leave says so: k3s's
+	// own config under its data dir, and the agent's hold state in
+	// /var/lib/scav, which join never wrote.
+	others := map[string]string{
+		"/var/lib/scav":                             "state.json",
+		"/var/lib/rancher/k3s/agent/etc":            "",
+		"/var/lib/rancher/k3s/agent/etc/containerd": "config.toml",
+	}
+	for _, e := range m.Entries {
+		if _, err := AgentExec("ls", "-d", e.Path); err != nil {
+			continue
+		}
+		want, ok := others[e.Path]
+		if !ok || !strings.Contains(warn, "kept "+e.Path+", it is not empty") {
+			t.Errorf("%s is still there after leave", e.Path)
+			continue
+		}
+		if want == "" {
+			continue
+		}
+		ls, err := AgentExec("ls", "-A", e.Path)
+		must(t, err)
+		if strings.TrimSpace(ls) != want {
+			t.Errorf("%s holds %q after leave, want only %s", e.Path, ls, want)
+		}
+	}
+	if _, err := AgentExec("ls", "-d", "/var/lib/scav/tailnet"); err == nil {
+		t.Errorf("/var/lib/scav/tailnet is still there after leave")
+	}
+	nat, err := AgentExec("iptables", "-t", "nat", "-S", "OUTPUT")
+	must(t, err)
+	if strings.Contains(nat, "198.18.0.1") {
+		t.Errorf("DNAT rule still there after leave:\n%s", nat)
+	}
+
+	tp.snapshotDonor(t, "after leave")
+}
+
+// waitTailnetExpired waits until the incarnation's tailnet node on Scav's
+// tailnet is expired.
+func (tp *Topology) waitTailnetExpired(t *testing.T) {
+	t.Helper()
+	var nodes []TailnetNode
+	var last error
+	if err := waitFor(90*time.Second, 2*time.Second, func() bool {
+		nodes, last = ScavTailnetNodes()
+		if last != nil {
+			return false
+		}
+		found := false
+		for _, n := range nodes {
+			if n.Name == tp.nodeName || n.GivenName == tp.nodeName {
+				found = true
+				if !n.Expired() {
+					return false
+				}
+			}
+		}
+		return found
+	}); err != nil {
+		t.Fatalf("tailnet node %s not expired: %v %+v", tp.nodeName, last, nodes)
+	}
+}
+
+func TestRetiredReconnect(t *testing.T) {
+	tp := beginServer(t, "TestLeave")
+	defer tp.done(t)
+
+	if _, err := AgentExec("tar", "-xpf", oldState, "-C", "/"); err != nil {
+		t.Fatal(err)
+	}
+	mark := time.Now()
+	must(t, StartJoinedAgent())
+	defer func() {
+		if err := StopJoinedAgent(); err != nil {
+			t.Error(err)
+			return
+		}
+		if out, err := AgentExec(scavBin, "leave"); err != nil {
+			t.Errorf("scav leave after the reconnect: %v %s", err, out)
+		}
+	}()
+
+	// The old install has its node key, its k3s config and k3s's client
+	// certificates. Its tailnet node is expired, so it never reaches the API
+	// server, and the Node stays gone.
+	seen := false
+	for time.Since(mark) < 90*time.Second {
+		if n, ok := getNode(t, tp.nodeName); ok {
+			seen = true
+			if l := scavLabels(n); len(l) != 0 {
+				t.Fatalf("the retired install's node got labels %v", l)
+			}
+		}
+		time.Sleep(2 * time.Second)
+	}
+	if _, ok := getNode(t, tp.nodeName); ok {
+		t.Fatalf("node %s is back 90 s after the retired install started again", tp.nodeName)
+	}
+	t.Logf("retired install running 90 s, node seen: %v", seen)
+	tp.waitTailnetExpired(t)
+	if l := AgentLogTail(400); !strings.Contains(l, "k3s:") {
+		t.Fatalf("the agent never started k3s, so this proves nothing:\n%s", l)
+	}
+
+	// Should the old kubelet reach the API server some other way, its
+	// credentials still work, and it registers its Node again. The server
+	// deletes it and never labels it.
+	for _, f := range []string{"client-kubelet.crt", "client-kubelet.key"} {
+		b, err := AgentExec("cat", "/var/lib/rancher/k3s/agent/"+f)
+		must(t, err)
+		if _, err := run(strings.NewReader(b), "docker", "exec", "-i", srvName, "sh", "-c", "cat > /tmp/"+f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nodeYAML := fmt.Sprintf("apiVersion: v1\nkind: Node\nmetadata: {name: %s}\n", tp.nodeName)
+	if _, err := run(strings.NewReader(nodeYAML), "docker", "exec", "-i", srvName, "sh", "-c",
+		`printf 'apiVersion: v1\nkind: Config\n' > /tmp/empty.kubeconfig
+kubectl --kubeconfig /tmp/empty.kubeconfig --server https://127.0.0.1:6443 --insecure-skip-tls-verify \
+  --client-certificate /tmp/client-kubelet.crt --client-key /tmp/client-kubelet.key create -f -`); err != nil {
+		t.Fatalf("registering the node with the old kubelet's credentials: %v", err)
+	}
+	start := time.Now()
+	if err := waitFor(30*time.Second, 500*time.Millisecond, func() bool {
+		n, ok := getNode(t, tp.nodeName)
+		if ok && len(scavLabels(n)) != 0 {
+			t.Fatalf("the retired install's node got labels %v", scavLabels(n))
+		}
+		return !ok
+	}); err != nil {
+		t.Fatalf("node %s registered again by the old kubelet was not deleted", tp.nodeName)
+	}
+	t.Logf("node registered again by the old kubelet deleted after %v", time.Since(start).Round(time.Millisecond))
+}
+
+func TestOwnTailscaleUntouched(t *testing.T) {
+	tp := beginServer(t, "TestJoinApproveRun", "TestLeave")
+	defer tp.done(t)
+
+	tp.snapshotDonor(t, "at the end")
+	if len(tp.tailscaleSnapshots) < 4 {
+		t.Fatalf("have %d snapshots of the donor's Tailscale, want before join, after join, after leave and at the end", len(tp.tailscaleSnapshots))
+	}
+	_, first, _ := strings.Cut(tp.tailscaleSnapshots[0], "\n")
+	t.Logf("donor's Tailscale before join:\n%s", first)
+	for _, s := range tp.tailscaleSnapshots[1:] {
+		when, snap, _ := strings.Cut(s, "\n")
+		if snap != first {
+			t.Errorf("donor's Tailscale %s differs from before join:\n%s", when, snap)
+		}
+	}
+}
