@@ -14,6 +14,8 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -533,8 +535,24 @@ func TestProxyEmptyGroupMapsToNoTeam(t *testing.T) {
 }
 
 func TestRewriteFailsClosedWithoutIdentity(t *testing.T) {
+	kc := filepath.Join(t.TempDir(), "kubeconfig")
+	cfg := "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: https://127.0.0.1:6443\ncontexts:\n- name: x\n  context:\n    cluster: c\n    user: u\ncurrent-context: x\nusers:\n- name: u\n  user: {}\n"
+	if err := os.WriteFile(kc, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prodRT, err := UpstreamTransport(kc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, rt := range map[string]http.RoundTripper{"default": http.DefaultTransport, "production": prodRT} {
+		t.Run(name, func(t *testing.T) { testFailsClosed(t, rt) })
+	}
+}
+
+func testFailsClosed(t *testing.T, rt http.RoundTripper) {
 	up := newUpstream(t, ok200())
-	p := newHandler(t, up, alice).(*proxy)
+	u, _ := url.Parse(up.URL)
+	p := New(u, rt, fakeVerifier{alice}, staticToken("sa-token"), testTeams, zerolog.Nop()).(*proxy)
 	req := httptest.NewRequest("GET", "/k8s/api", nil)
 	req.Header.Set("Authorization", "Bearer client")
 	rec := httptest.NewRecorder()
@@ -557,6 +575,8 @@ func TestRewriteOverwritesClientIdentity(t *testing.T) {
 	out.Header.Set("Cookie", "session=1")
 	out.Header.Add("Impersonate-Group", "system:masters")
 	out.Header["impersonate-user"] = []string{"root"}
+	out.Header["authorization"] = []string{"Bearer raw"}
+	out.Header["cookie"] = []string{"raw=1"}
 	p.rp.Rewrite(&httputil.ProxyRequest{In: in, Out: out})
 
 	if got := out.Header.Values("Authorization"); len(got) != 1 || got[0] != "Bearer sa-token" {
@@ -572,7 +592,11 @@ func TestRewriteOverwritesClientIdentity(t *testing.T) {
 		t.Error("cookie forwarded")
 	}
 	for k := range out.Header {
-		if strings.HasPrefix(strings.ToLower(k), "impersonate-") && k != "Impersonate-User" && k != "Impersonate-Group" {
+		l := strings.ToLower(k)
+		if (l == "authorization" && k != "Authorization") || l == "cookie" {
+			t.Errorf("header %s left", k)
+		}
+		if strings.HasPrefix(l, "impersonate-") && k != "Impersonate-User" && k != "Impersonate-Group" {
 			t.Errorf("header %s left", k)
 		}
 	}

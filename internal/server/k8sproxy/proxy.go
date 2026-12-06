@@ -137,7 +137,8 @@ func New(upstream *url.URL, rt http.RoundTripper, v Verifier, ts TokenSource, te
 			if !ok {
 				// Fail closed. A request with no verified identity is never
 				// sent. An unusable URL makes the transport fail and the error
-				// handler answer 502.
+				// handler answer 502. This relies on the transport rejecting
+				// the invalid scheme.
 				p.log.Error().Msg("proxy request has no verified identity")
 				pr.Out.Header = http.Header{}
 				pr.Out.URL.Scheme, pr.Out.URL.Host = "invalid", ""
@@ -145,11 +146,11 @@ func New(upstream *url.URL, rt http.RoundTripper, v Verifier, ts TokenSource, te
 			}
 			// delete, not Header.Del, so keys that are not canonical go too.
 			for h := range pr.Out.Header {
-				if strings.HasPrefix(strings.ToLower(h), "impersonate-") {
+				l := strings.ToLower(h)
+				if l == "authorization" || l == "cookie" || strings.HasPrefix(l, "impersonate-") {
 					delete(pr.Out.Header, h)
 				}
 			}
-			pr.Out.Header.Del("Cookie")
 			pr.Out.Header.Set("Authorization", "Bearer "+c.saToken)
 			pr.Out.Header.Set("Impersonate-User", "oidc:"+c.email)
 			for _, t := range c.teams {
