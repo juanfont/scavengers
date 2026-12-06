@@ -1,76 +1,56 @@
-# Database & schema management
+# Database and schema
 
-scav-server uses SQLite (WAL mode) with [squibble](https://github.com/tailscale/squibble)
-for schema management. The whole schema lives in [`sql/schema.sql`](sql/schema.sql),
-which is embedded into the binary and applied on startup.
+scav-server uses SQLite in WAL mode with [squibble](https://github.com/tailscale/squibble)
+for the schema. The whole schema is in [`sql/schema.sql`](sql/schema.sql), which is
+embedded in the binary and applied on startup.
 
 ## How it works
 
-On startup, `database.New` hands `schema.sql` to squibble as the **current** schema.
-squibble keeps a `_schema_history` table recording the SHA-256 digest of the schema
-it last applied, and on every start it compares that against the live database:
+`database.New` hands `schema.sql` to squibble as the current schema, with the update
+rules in `schemaUpdates` in [`db.go`](db.go). squibble keeps a `_schema_history` table
+with the digest of the schema it last applied, and on every start compares it with
+the live database.
 
-- **Empty database** → squibble creates everything in `schema.sql`.
-- **Live schema matches** → nothing to do, startup continues.
-- **Live schema drifted** and squibble has no rule explaining the change → it refuses
-  to start, with an error like:
+- An empty database gets everything in `schema.sql`.
+- A database that matches needs nothing.
+- A database at the `Source` of an update rule runs the rules in order until it
+  matches.
+- Anything else refuses to start, with an error like
+  `failed to apply schema: no update found for digest <SOURCE> (did you add an update rule?)`.
 
-  ```
-  failed to apply schema: no update found for digest <SOURCE> (did you add an update rule?)
-  ```
+A table a library creates at runtime must be declared in `schema.sql` too, or it reads
+as drift the moment a second process opens the database. The `sessions` table is
+declared there for that reason.
 
-## Greenfield workflow (current)
+## Changing the schema
 
-While there is no production data to protect, evolving the schema is just editing
-`schema.sql`:
+Deployed databases hold data, so every change needs an update rule. Two exist, for
+the machine team and for admin holds.
 
-1. Edit `sql/schema.sql` (add a column, table, index, …).
-2. Delete your local dev database, or start with a fresh one.
-3. Restart — squibble recreates the schema to match.
+1. Copy `sql/schema.sql` as it is now to `testdata/schema_before_<change>.sql`. That
+   snapshot is the previous schema, the `Source` of the new rule.
+2. Edit `sql/schema.sql`. Keep statements idempotent, with `IF NOT EXISTS`.
+3. Append a rule to `schemaUpdates`. Its `Source` is the last rule's `Target`. Its
+   `Target` is the digest of the new schema, and `Apply` makes the change, usually with
+   `squibble.Exec`:
 
-Keep statements idempotent (`CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS`).
+   ```go
+   {
+   	// Machines get a team. Existing ones have none.
+   	Source: "78a8...",
+   	Target: "9bba...",
+   	Apply:  squibble.Exec(`ALTER TABLE machines ADD COLUMN team TEXT NOT NULL DEFAULT ''`),
+   },
+   ```
 
-> Note: any table a library creates at runtime must also be declared in `schema.sql`,
-> or it reads as unexplained drift the moment a second process (the worker, or a
-> restarted server) opens the database. The `sessions` table is declared there for
-> exactly this reason.
+   To learn the new digest, run the test from step 4 with a placeholder `Target`.
+   squibble fails with `missing upgrade from <placeholder> to target <TARGET>`.
+4. Add a test to [`migrate_test.go`](migrate_test.go) that opens a database with the
+   snapshot through `Open(path, snapshot)`, inserts a row, closes it, opens it again
+   with `New` and checks the row after the change. `TestMigrateAdminHold` is an
+   example.
 
-## Creating a migration (once you have data you can't drop)
+Rules stay in the list for good, so a database that missed a release runs them in
+order. squibble checks that each rule's result hashes to its `Target`.
 
-When a database already holds real data, you can't recreate it — you describe the
-change as a squibble **update rule**: the digest before the change (`Source`), the
-digest after (`Target`), and a function that performs the change.
-
-**1. Edit `sql/schema.sql`** to the new desired state, then start the app. squibble
-will refuse to start and print both digests:
-
-```
-Database schema: <SOURCE digest>      # what the live DB currently is
-Target schema:   <TARGET digest>      # what schema.sql now describes
-```
-
-**2. Add an update rule** to `schemaUpdates` in `db.go`. `New` already passes them
-to `database.New`, which hands them to squibble with the schema:
-
-```go
-var schemaUpdates = []squibble.UpdateRule{
-	{
-		Source: "<SOURCE digest from the error>",
-		Target: "<TARGET digest from the error>",
-		Apply: squibble.Exec(
-			`ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT ''`,
-		),
-	},
-}
-```
-
-`Apply` is any `func(context.Context, squibble.DBConn) error`; `squibble.Exec` covers
-the common case of running statements.
-
-**3. Restart.** squibble runs the rule's `Apply`, verifies the result hashes to
-`Target`, and records it in `_schema_history`. Each subsequent schema change appends
-one more `UpdateRule` whose `Source` is the previous rule's `Target`. Rules stay in
-the list for good: a database that missed a release runs them in order.
-
-See the [squibble package docs](https://pkg.go.dev/github.com/tailscale/squibble) for
-the full API.
+See the [squibble docs](https://pkg.go.dev/github.com/tailscale/squibble) for the API.

@@ -42,7 +42,7 @@ One tested combination per release. `scav join` checks for cgroup v2 and this ex
 - Reclaim is gate, settle, kill, verify. Kill goes through containerd and falls back to `cgroup.kill` when containerd is unreachable. Verify asks NVML which processes hold each card.
 - An owner job started without telling Scavengers is noticed within a poll and reclaimed the same way.
 - The agent holds no Kubernetes credential.
-- Once joined, the agent reports its phase and holds to the server every `--report-interval`, 5 seconds by default, over the tailnet. The server's answer carries any admin hold and the pods to mark as reclaimed. Reclaim never waits on a report or an answer.
+- Once joined, the agent reports its phase and holds to the server every `--report-interval`, 5 seconds by default, over the tailnet. A report names the pods the agent reclaimed, so the server marks them. The answer carries any admin hold and the pods bound to the node. Reclaim never waits on a report or an answer.
 - Losing the server kills nothing. After `--unreconciled-after`, 5 minutes by default, without an answer, the agent reconciles its pods with the first answer that lists them, and kills only containers whose pods are gone. Quota on the server drops after 15 seconds without a report, and that only stops new admissions.
 
 ## Running the server

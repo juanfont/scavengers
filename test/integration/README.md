@@ -101,9 +101,10 @@ The kubelet does not know the fake card, so the harness gives the node one
 `nvidia.com/gpu` through a status patch, and again whenever the kubelet
 zeroes it on registering. That is a test-only step and it is logged. Each
 test starts from the machine lending with no tenants. The first server test
-makes the machine leave and then removes what leave keeps and a new node
-cannot reuse: `/var/lib/scav`, k3s's agent certificates, the node password,
-the CNI state and the `cni0` bridge. The server tests then join it afresh.
+makes the machine leave and checks that leave removed k3s's node identity,
+the `cni0` bridge and the island's address leases. The harness removes
+nothing itself. Leave keeps `state.json`, and the server tests join the
+machine again as a new node.
 The donor's Tailscale is recorded before the controller tests join.
 
 Logs are in `/var/log/scav-server.log` on the server and

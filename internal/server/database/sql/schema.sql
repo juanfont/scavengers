@@ -4,20 +4,16 @@
 -- binary and applied on startup by squibble (github.com/tailscale/squibble) as the
 -- `Current` schema.
 --
--- Greenfield workflow (you are here): squibble brings any empty database up to match
--- this file exactly -- no migration rules required. Just edit the statements below
--- and restart. Keep every statement idempotent (CREATE TABLE/INDEX IF NOT EXISTS) so
--- re-applying is safe.
+-- squibble compares a digest of the live database against this file and refuses to
+-- start on drift it cannot explain. Deployed databases hold data, so every change
+-- here needs an update rule in schemaUpdates in db.go that takes the previous
+-- schema to this one, and a test that opens a database made from a snapshot of the
+-- previous schema in internal/server/database/testdata. internal/server/database/
+-- README.md says how. Keep every statement idempotent, with IF NOT EXISTS.
 --
--- Evolving a schema that already holds data (later): squibble compares a hash of the
--- live database against this file and refuses to start on any drift it cannot explain.
--- At that point you register migration rules that transform the old schema into the
--- new one. See https://pkg.go.dev/github.com/tailscale/squibble for how to add them.
--- We are not there yet, so no migrations are defined.
---
--- Note: any table created at runtime by a library (e.g. the sqlitestore `sessions`
--- table) MUST be declared here too, otherwise it shows up as unexplained drift the
--- moment a second process (the worker, or a restarted server) opens the database.
+-- A table a library creates at runtime, such as sqlitestore's sessions table, must
+-- be declared here too. Otherwise it reads as drift the moment a second process
+-- opens the database.
 
 -- Users table
 CREATE TABLE IF NOT EXISTS users (
