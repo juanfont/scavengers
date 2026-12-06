@@ -159,6 +159,55 @@ func apply(ctx context.Context, dyn dynamic.Interface, gvr schema.GroupVersionRe
 	return nil
 }
 
+// StaleClusterQueues lists the ClusterQueues the controller made for teams no
+// longer in the config and returns them with zero quota for every resource
+// and stopPolicy None, to be applied. They are not deleted, so the workloads
+// they admitted keep running.
+func StaleClusterQueues(ctx context.Context, dyn dynamic.Interface, teams []types.Team) ([]*unstructured.Unstructured, error) {
+	list, err := dyn.Resource(clusterQueueGVR).List(ctx, metav1.ListOptions{
+		LabelSelector: "app.kubernetes.io/managed-by=" + fieldManager,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list clusterqueues: %w", err)
+	}
+	configured := map[string]bool{}
+	for _, t := range teams {
+		configured[t.Name] = true
+	}
+	var stale []*unstructured.Unstructured
+	for _, cq := range list.Items {
+		if configured[cq.GetName()] || cq.GetLabels()["app.kubernetes.io/managed-by"] != fieldManager {
+			continue
+		}
+		spec, _, err := unstructured.NestedMap(cq.Object, "spec")
+		if err != nil || spec == nil {
+			return nil, fmt.Errorf("clusterqueue %s has no spec", cq.GetName())
+		}
+		spec["stopPolicy"] = "None"
+		groups, _ := spec["resourceGroups"].([]any)
+		for _, g := range groups {
+			gm, _ := g.(map[string]any)
+			flavors, _ := gm["flavors"].([]any)
+			for _, f := range flavors {
+				fm, _ := f.(map[string]any)
+				res, _ := fm["resources"].([]any)
+				for _, r := range res {
+					if rm, ok := r.(map[string]any); ok {
+						rm["nominalQuota"] = "0"
+					}
+				}
+			}
+		}
+		stale = append(stale, &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": kueueAPI,
+			"kind":       "ClusterQueue",
+			"metadata":   meta(cq.GetName(), ""),
+			"spec":       spec,
+		}})
+	}
+	return stale, nil
+}
+
 // ApplyKueue server-side applies d in the order flavors, cluster queues,
 // namespaces, local queues. It never deletes anything.
 func ApplyKueue(ctx context.Context, dyn dynamic.Interface, d Desired) error {

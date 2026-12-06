@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/juanfont/scavengers/internal/server/types"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -225,5 +226,68 @@ func TestClusterQueueFlavorsMatchFlavorObjects(t *testing.T) {
 				t.Fatalf("flavor %d is %v", i, f)
 			}
 		}
+	}
+}
+
+// A team removed from the config keeps its ClusterQueue, with nothing to lend
+// and not held.
+func TestRemovedTeamQueueZeroed(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	old := append([]types.Team{}, teams...)
+	old = append(old, types.Team{Name: "team-old"})
+	q := Quota{"team-old": {classes[0]: {GPUs: 3, CPU: resource.MustParse("8"), Memory: resource.MustParse("16Gi")}}}
+	if err := ApplyKueue(ctx, h.dyn, KueueObjects(old, classes, q, true)); err != nil {
+		t.Fatal(err)
+	}
+	other := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": kueueAPI,
+		"kind":       "ClusterQueue",
+		"metadata":   map[string]any{"name": "other"},
+		"spec":       map[string]any{"stopPolicy": "Hold"},
+	}}
+	if err := h.dyn.Tracker().Create(clusterQueueGVR, other, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	h.now = t0.Add(time.Minute)
+	h.at(time.Minute)
+
+	o, err := h.dyn.Resource(clusterQueueGVR).Get(ctx, "team-old", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, _, _ := unstructured.NestedString(o.Object, "spec", "stopPolicy"); v != "None" {
+		t.Errorf("team-old stopPolicy %q, want None", v)
+	}
+	groups, _, _ := unstructured.NestedSlice(o.Object, "spec", "resourceGroups")
+	n := 0
+	for _, g := range groups {
+		for _, f := range g.(map[string]any)["flavors"].([]any) {
+			for _, r := range f.(map[string]any)["resources"].([]any) {
+				rm := r.(map[string]any)
+				n++
+				if rm["nominalQuota"] != "0" {
+					t.Errorf("team-old %v %v quota %v, want 0", f.(map[string]any)["name"], rm["name"], rm["nominalQuota"])
+				}
+			}
+		}
+	}
+	if n != len(classes)*3 {
+		t.Errorf("team-old has %d resources, want %d", n, len(classes)*3)
+	}
+	if v, _, _ := unstructured.NestedString(o.Object, "spec", "cohortName"); v != cohortName {
+		t.Errorf("team-old cohort %q", v)
+	}
+
+	o, err = h.dyn.Resource(clusterQueueGVR).Get(ctx, "other", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, _, _ := unstructured.NestedString(o.Object, "spec", "stopPolicy"); v != "Hold" {
+		t.Errorf("unmanaged queue changed, stopPolicy %q", v)
+	}
+	if q := h.gpuQuota("team-a", classes[0]); q != "0" {
+		t.Errorf("team-a quota %s", q)
 	}
 }

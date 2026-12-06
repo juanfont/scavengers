@@ -400,6 +400,17 @@ func (c *Controller) applyKueue(ctx context.Context, quota Quota, now time.Time)
 	if err := ApplyKueue(ctx, c.Dynamic, d); err != nil {
 		return err
 	}
+	// Queues of teams removed from the config would keep their last quota
+	// in the cohort, for the other teams to borrow.
+	stale, err := StaleClusterQueues(ctx, c.Dynamic, c.Teams)
+	if err != nil {
+		return err
+	}
+	for _, cq := range stale {
+		if err := apply(ctx, c.Dynamic, clusterQueueGVR, cq); err != nil {
+			return err
+		}
+	}
 	c.lastHash, c.lastApply = hash, now
 	return nil
 }
