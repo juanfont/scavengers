@@ -59,11 +59,14 @@ func (f *fakeBoot) Create(_ context.Context, ttl time.Duration, _ string) (strin
 }
 
 type harness struct {
-	db    *database.Database
-	store *Store
-	keys  *fakeKeys
-	boot  *fakeBoot
-	now   time.Time
+	db      *database.Database
+	store   *Store
+	keys    *fakeKeys
+	boot    *fakeBoot
+	nodes   *fakeCleanup
+	tailnet *fakeCleanup
+	tokens  *fakeCleanup
+	now     time.Time
 }
 
 func newHarness(t *testing.T) *harness {
@@ -74,14 +77,20 @@ func newHarness(t *testing.T) *harness {
 	}
 	t.Cleanup(func() { db.Close() })
 	h := &harness{
-		db:   db,
-		keys: &fakeKeys{},
-		boot: &fakeBoot{},
-		now:  time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC),
+		db:      db,
+		keys:    &fakeKeys{},
+		boot:    &fakeBoot{},
+		nodes:   &fakeCleanup{},
+		tailnet: &fakeCleanup{},
+		tokens:  &fakeCleanup{},
+		now:     time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC),
 	}
 	h.store = New(db.DB(), Config{
 		Keys:            h.keys,
 		Bootstrap:       h.boot,
+		Nodes:           nodeDeleter{h.nodes},
+		Tailnet:         tailnetExpirer{h.tailnet},
+		Tokens:          tokenDeleter{h.tokens},
 		ServerTailnetIP: "100.64.0.1",
 		Now:             func() time.Time { return h.now },
 	})
@@ -416,8 +425,14 @@ func TestPodRangesUnique(t *testing.T) {
 		t.Fatalf("%d ranges, %s to %s", len(podRanges), podRanges[0], podRanges[len(podRanges)-1])
 	}
 
+	// Each enrolment retires the one before it. With the Node delete failing, none
+	// of them is released, so each keeps its range.
+	h.nodes.setErr(errors.New("k3s down"))
+
 	// The last few go through Enrol, so the allocator works around held ranges.
-	ranges := h.fillPodRanges(t, m.ID, 2040)
+	// The fill rows belong to another machine, so no enrolment retires them.
+	filler, _ := h.machine(t)
+	ranges := h.fillPodRanges(t, filler.ID, 2040)
 	for range 8 {
 		resp, err := h.enrolNew(t, m.ID)
 		if err != nil {
@@ -628,19 +643,15 @@ func TestApprove(t *testing.T) {
 		got.Class != m.Class || got.BootstrapTokenID == "" {
 		t.Fatalf("incarnation by node %+v", got)
 	}
-	if got, err := h.store.IncarnationByNode(ctx, first.NodeName); err != nil || got.State != StatePending {
-		t.Fatalf("older incarnation %+v %v, want still pending", got, err)
+	// Enrolling the second retired the first, so it can never be approved.
+	if got, err := h.store.IncarnationByNode(ctx, first.NodeName); err != nil || got.State != StateRetired {
+		t.Fatalf("older incarnation %+v %v, want retired", got, err)
 	}
 	if _, err := h.store.IncarnationByNode(ctx, "scav-nobody-1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown node: %v", err)
 	}
-
-	// The next approval takes the older pending one, then there is none left.
-	if inc, err := h.store.Approve(ctx, m.ID); err != nil || inc.NodeName != first.NodeName {
-		t.Fatalf("second approval %+v %v", inc, err)
-	}
 	if _, err := h.store.Approve(ctx, m.ID); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("third approval: %v", err)
+		t.Fatalf("second approval: %v", err)
 	}
 
 	if err := h.store.ClearBootstrapToken(ctx, got.ID); err != nil {

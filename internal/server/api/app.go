@@ -191,7 +191,7 @@ func (a *App) registerRoutes() {
 		a.sessionMiddleware.RequireAuth(
 			a.sessionMiddleware.RequireAdminMode(a.TasksDummyHandler))).Methods("POST")
 
-	// Machines and enrolment. /api/enrol needs no session: the join token is the
+	// Machines, enrolment and leaving. /api/enrol needs no session: the join token is the
 	// credential, and the handler rate limits by client address.
 	a.router.HandleFunc("/api/machines",
 		a.sessionMiddleware.RequireAuth(a.ListMachinesHandler)).Methods("GET")
@@ -199,7 +199,12 @@ func (a *App) registerRoutes() {
 		a.sessionMiddleware.RequireAuth(a.CreateMachineHandler)).Methods("POST")
 	a.router.HandleFunc("/api/machines/{id}/approve",
 		a.sessionMiddleware.RequireAuth(a.ApproveMachineHandler)).Methods("POST")
+	a.router.HandleFunc("/api/machines/{id}/retire",
+		a.sessionMiddleware.RequireAuth(a.RetireMachineHandler)).Methods("POST")
 	a.router.HandleFunc("/api/enrol", a.EnrolHandler).Methods("POST")
+	// /api/leave needs no session either: it must be signed by the key of the
+	// incarnation it names.
+	a.router.HandleFunc("/api/leave", a.LeaveHandler).Methods("POST")
 
 	// Add your application-specific routes here
 	// Example:

@@ -24,6 +24,14 @@
 // more than 60 seconds from its own clock, in either direction. Within those 60
 // seconds a captured request can be replayed to the same method and path. An
 // empty body hashes as sha256 of zero bytes.
+//
+// # Leaving
+//
+// scav leave posts a LeaveRequest as JSON to POST /api/leave, signed as above
+// with the incarnation key it names. The server retires that incarnation and
+// answers 200, even while its cleanup is still being retried. Leaving twice is
+// fine. An unknown incarnation, or a request not signed by its key, gets 401 and
+// the body "not signed by a known incarnation". The cases cannot be told apart.
 package joinproto
 
 // APIAddress is where every agent reaches the k3s API server.
@@ -56,4 +64,11 @@ type EnrolResponse struct {
 	K3sToken string `json:"k3s_token"`
 	// APIAddress is always 198.18.0.1:6443.
 	APIAddress string `json:"api_address"`
+}
+
+// LeaveRequest names the incarnation that leaves, by node name, by id, or both.
+// When both are set they must name the same incarnation.
+type LeaveRequest struct {
+	NodeName      string `json:"node_name,omitempty"`
+	IncarnationID string `json:"incarnation_id,omitempty"`
 }

@@ -134,3 +134,14 @@ CREATE TABLE IF NOT EXISTS incarnations (
 CREATE INDEX IF NOT EXISTS idx_incarnations_state ON incarnations(state);
 -- No two unreleased incarnations hold the same pod range.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_incarnations_pod_cidr_held ON incarnations(pod_cidr) WHERE released_at IS NULL;
+
+-- Retirement steps done, one row per step: delete_node, expire_tailnet,
+-- delete_token, then release_range, which sets the incarnation's released_at.
+-- A retirement that stops halfway resumes at the first step without a row.
+CREATE TABLE IF NOT EXISTS retire_steps (
+    incarnation_id TEXT NOT NULL,
+    step TEXT NOT NULL,
+    done_at DATETIME NOT NULL,
+    PRIMARY KEY (incarnation_id, step),
+    FOREIGN KEY (incarnation_id) REFERENCES incarnations(id)
+);

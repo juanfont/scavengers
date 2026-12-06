@@ -20,6 +20,7 @@ import (
 	"github.com/jmoiron/sqlx"
 	"github.com/juanfont/scavengers/internal/joinproto"
 	"github.com/juanfont/scavengers/internal/server/tailnet"
+	"github.com/rs/zerolog/log"
 )
 
 const (
@@ -69,6 +70,11 @@ type Config struct {
 	Bootstrap BootstrapTokens
 	// ServerTailnetIP is the server node's tailnet address, from ServeAPI.
 	ServerTailnetIP string
+	// Nodes, Tailnet and Tokens run the cleanup of a retired incarnation. Until
+	// they are set, a retirement is recorded and its cleanup waits.
+	Nodes   NodeDeleter
+	Tailnet TailnetExpirer
+	Tokens  TokenDeleter
 	// Now is the clock, time.Now when nil.
 	Now func() time.Time
 }
@@ -237,7 +243,10 @@ func (s *Store) tokenMachine(ctx context.Context, q sqlx.QueryerContext, hash st
 }
 
 // Enrol trades a join token for what the machine needs to join, and records a
-// pending incarnation.
+// pending incarnation. The machine's earlier pending or active incarnation, if
+// any, is retired in the same transaction, and its cleanup runs once the
+// transaction commits. A cleanup that fails does not fail the enrolment; the
+// Retirer's sweep finishes it.
 //
 // The token is checked first, then the tailnet key and the bootstrap token are
 // minted, then one transaction consumes the token, takes a pod range and inserts
@@ -279,6 +288,7 @@ func (s *Store) Enrol(ctx context.Context, req joinproto.EnrolRequest) (*joinpro
 		return nil, fmt.Errorf("minting bootstrap token: %w", err)
 	}
 
+	var replaced []tombstoned
 	resp := &joinproto.EnrolResponse{
 		MachineID:       machineID,
 		TailnetKey:      key,
@@ -317,6 +327,12 @@ func (s *Store) Enrol(ctx context.Context, req joinproto.EnrolRequest) (*joinpro
 		resp.NodeName = fmt.Sprintf("scav-%s-%d", machineID, seq)
 		resp.PodCIDR = cidr
 
+		// A new install replaces the old one: tombstone it with this commit.
+		replaced, err = tombstone(ctx, tx, now, "machine_id = ?", machineID)
+		if err != nil {
+			return err
+		}
+
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO incarnations
 				(id, machine_id, seq, node_name, public_key, pod_cidr, hostname, bootstrap_token_id, state, created_at)
@@ -326,6 +342,11 @@ func (s *Store) Enrol(ctx context.Context, req joinproto.EnrolRequest) (*joinpro
 	})
 	if err != nil {
 		return nil, err
+	}
+	for _, r := range replaced {
+		if err := s.cleanup(ctx, r.ID); err != nil {
+			log.Warn().Err(err).Str("node", r.NodeName).Msg("Cleaning up the install a new enrolment replaced. The sweep retries it")
+		}
 	}
 	return resp, nil
 }

@@ -18,6 +18,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -74,20 +75,41 @@ func (fakeKeys) NodeKey(context.Context, bool, []string, time.Duration) (string,
 }
 
 type harness struct {
-	path   string
-	db     *database.Database
-	store  *enrol.Store
-	runner *fakeRunner
-	tokens *Tokens
-	client *fake.Clientset
+	path    string
+	db      *database.Database
+	store   *enrol.Store
+	runner  *fakeRunner
+	tokens  *Tokens
+	client  *fake.Clientset
+	tailnet *fakeTailnet
+}
+
+// fakeTailnet stands in for the tailnet: it remembers which nodes are expired.
+type fakeTailnet struct {
+	mu      sync.Mutex
+	expired map[string]bool
+}
+
+func (f *fakeTailnet) ExpireNode(_ context.Context, hostname string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.expired[hostname] = true
+	return nil
+}
+
+func (f *fakeTailnet) isExpired(hostname string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.expired[hostname]
 }
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	h := &harness{
-		path:   filepath.Join(t.TempDir(), "test.db"),
-		runner: &fakeRunner{},
-		client: fake.NewClientset(),
+		path:    filepath.Join(t.TempDir(), "test.db"),
+		runner:  &fakeRunner{},
+		client:  fake.NewClientset(),
+		tailnet: &fakeTailnet{expired: map[string]bool{}},
 	}
 	h.tokens = &Tokens{Runner: h.runner}
 	h.open(t)
@@ -103,7 +125,14 @@ func (h *harness) open(t *testing.T) {
 	}
 	t.Cleanup(func() { db.Close() })
 	h.db = db
-	h.store = enrol.New(db.DB(), enrol.Config{Keys: fakeKeys{}, Bootstrap: h.tokens, ServerTailnetIP: "100.64.0.1"})
+	h.store = enrol.New(db.DB(), enrol.Config{
+		Keys:            fakeKeys{},
+		Bootstrap:       h.tokens,
+		ServerTailnetIP: "100.64.0.1",
+		Nodes:           &Nodes{Client: h.client},
+		Tailnet:         h.tailnet,
+		Tokens:          h.tokens,
+	})
 }
 
 // enrolled registers a machine and enrols it, returning the response.
@@ -586,5 +615,87 @@ func TestDeleteBootstrapTokenErrors(t *testing.T) {
 	r.deleteErr = errors.New(`k3s token delete: exit status 1: failed to delete bootstrap token "abc123": secrets "bootstrap-token-abc123" not found`)
 	if err := tok.DeleteBootstrapToken(context.Background(), "abc123"); err != nil {
 		t.Fatalf("token already gone: %v", err)
+	}
+}
+
+func (h *harness) incarnationID(t *testing.T, node string) string {
+	t.Helper()
+	inc, err := h.store.IncarnationByNode(context.Background(), node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return inc.ID
+}
+
+func (h *harness) gone(name string) func() bool {
+	return func() bool {
+		_, err := h.client.CoreV1().Nodes().Get(context.Background(), name, metav1.GetOptions{})
+		return apierrors.IsNotFound(err)
+	}
+}
+
+// TestRetiredReconnect is Review Focus 4: a retired install reconnects. Retiring
+// deletes its Node and expires its tailnet node; when a Node with the retired name
+// shows up again, the binder deletes it, it gets no label, and the tailnet node
+// stays expired.
+func TestRetiredReconnect(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	resp := h.enrolled(t)
+	if _, err := h.store.Approve(ctx, resp.MachineID); err != nil {
+		t.Fatal(err)
+	}
+	h.addNode(t, resp.NodeName)
+	h.run(t, 20*time.Millisecond)
+	eventually(t, "the node to be labelled", func() bool { return labelled(h.node(t, resp.NodeName)) })
+
+	if err := h.store.Retire(ctx, h.incarnationID(t, resp.NodeName)); err != nil {
+		t.Fatal(err)
+	}
+	if !h.gone(resp.NodeName)() {
+		t.Fatal("retire left the node behind")
+	}
+	if !h.tailnet.isExpired(resp.NodeName) {
+		t.Fatal("retire left the tailnet node live")
+	}
+
+	// It comes back, as a kubelet that still has its credentials would.
+	h.client.ClearActions()
+	h.addNode(t, resp.NodeName)
+	eventually(t, "the returning node to be deleted", h.gone(resp.NodeName))
+	for _, a := range h.client.Actions() {
+		if a.GetVerb() == "patch" {
+			t.Fatalf("returning node was patched: %v", a)
+		}
+	}
+	if !h.tailnet.isExpired(resp.NodeName) {
+		t.Fatal("tailnet node live again")
+	}
+	inc, err := h.store.IncarnationByNode(ctx, resp.NodeName)
+	if err != nil || inc.State != enrol.StateRetired {
+		t.Fatalf("incarnation %+v %v, want retired", inc, err)
+	}
+}
+
+func TestNodesDelete(t *testing.T) {
+	h := newHarness(t)
+	n := &Nodes{Client: h.client}
+	h.addNode(t, "scav-a-1")
+	if err := n.DeleteNode(context.Background(), "scav-a-1"); err != nil {
+		t.Fatal(err)
+	}
+	if !h.gone("scav-a-1")() {
+		t.Fatal("node still there")
+	}
+	// Already gone counts as deleted.
+	if err := n.DeleteNode(context.Background(), "scav-a-1"); err != nil {
+		t.Fatalf("deleting a missing node: %v", err)
+	}
+	// Any other failure is an error.
+	h.client.PrependReactor("delete", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("apiserver down")
+	})
+	if err := n.DeleteNode(context.Background(), "scav-a-1"); err == nil {
+		t.Fatal("delete failure swallowed")
 	}
 }
