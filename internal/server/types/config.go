@@ -230,7 +230,7 @@ func GetConfig() (*Config, error) {
 		if InsideTailnet(p) {
 			log.Warn().Str("cidr", p.String()).Msg("tenant.egress_cidrs: this range lies inside a tailnet range, tenant pods never get it")
 		}
-		egress = append(egress, p)
+		egress = append(egress, p.Masked())
 	}
 
 	logConfig := getLogConfig()

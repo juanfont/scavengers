@@ -373,3 +373,14 @@ tenant:
 		t.Errorf("log names 0.0.0.0/0, which is kept:\n%s", out)
 	}
 }
+
+func TestEgressCIDRsAreMasked(t *testing.T) {
+	t.Setenv("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR", "127.0.0.1:0")
+	cfg, err := loadConfig(t, baseConfig+"tenant:\n  egress_cidrs: [\"10.0.0.5/24\"]\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Tenant.EgressCIDRs; len(got) != 1 || got[0].String() != "10.0.0.0/24" {
+		t.Fatalf("egress %v, want 10.0.0.0/24", got)
+	}
+}
