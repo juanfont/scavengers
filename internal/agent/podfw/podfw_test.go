@@ -28,11 +28,9 @@ func TestInstallArguments(t *testing.T) {
 			f+" -t mangle -I INPUT 1 -j SCAV-PODS",
 			f+" -t mangle -C FORWARD -j SCAV-PODS",
 			f+" -t mangle -I FORWARD 1 -j SCAV-PODS",
-			// The filter table copy of an earlier version goes.
-			f+" -t filter -D INPUT -j SCAV-PODS",
-			f+" -t filter -D FORWARD -j SCAV-PODS",
-			f+" -t filter -F SCAV-PODS",
-			f+" -t filter -X SCAV-PODS",
+			// The filter table copy of an earlier version goes. There is
+			// none here.
+			f+" -t filter -L SCAV-PODS -n",
 		)
 	}
 	if got := f.Calls(); !slices.Equal(got, wantCalls) {

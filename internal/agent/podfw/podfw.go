@@ -250,6 +250,14 @@ func remove(ctx context.Context, r Runner, v6 bool) error {
 // removeFrom deletes the jumps and the chain in one table. What is already
 // gone is not an error.
 func removeFrom(ctx context.Context, r Runner, v6 bool, table string) error {
+	// iptables cannot name a missing chain in a jump, and fails a delete of
+	// one with status 2, so a missing chain means nothing to do.
+	if err := r.Run(ctx, v6, "-t", table, "-L", Chain, "-n"); err != nil {
+		if exitCode1(err) {
+			return nil
+		}
+		return fmt.Errorf("listing %s in %s: %w", Chain, table, err)
+	}
 	for _, from := range []string{"INPUT", "FORWARD"} {
 		// A bound, in case a delete reports success and changes nothing.
 		for range 16 {

@@ -136,6 +136,10 @@ func (f *Fake) Run(_ context.Context, v6 bool, a ...string) error {
 	op, chain, rest := a[2], a[3], a[4:]
 	if chain == Chain {
 		switch op {
+		case "-L":
+			if _, ok := f.chains[k]; !ok {
+				return no
+			}
 		case "-N":
 			if _, ok := f.chains[k]; ok {
 				return no
@@ -160,6 +164,11 @@ func (f *Fake) Run(_ context.Context, v6 bool, a ...string) error {
 		return nil
 	}
 	jk := k + " " + chain
+	if _, ok := f.chains[k]; !ok && (op == "-C" || op == "-D" || op == "-I") {
+		// iptables cannot name a missing chain as a jump target, and says
+		// so with exit status 2.
+		return &exitError{bin: "iptables", code: 2, msg: "Chain '" + Chain + "' does not exist"}
+	}
 	switch op {
 	case "-C":
 		if f.jumps[jk] == 0 {
