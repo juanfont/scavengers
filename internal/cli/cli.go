@@ -47,6 +47,7 @@ const usage = `usage:
   scav run [--team T] [--class C] [--cpu Q] [--memory Q] [--storage Q] [--uid N]
            [--name N] [--env K=V]... [--backoff N] [--dry-run -o yaml] IMAGE [-- CMD...]
                               submit a GPU Job to the cluster
+  scav update                 replace this scav with the server's, if newer
   scav agent [flags]          run the agent (root)
   scav hook                   OCI hook, reads the container state on stdin
 `
@@ -68,6 +69,8 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return tokenCmd(rest, stdout, stderr)
 	case "run":
 		return runCmd(rest, stdout, stderr)
+	case "update":
+		return updateCmd(rest, stdout, stderr)
 	case "status", "pause", "resume", "release":
 		if len(rest) != 0 {
 			return badUsage(stderr)

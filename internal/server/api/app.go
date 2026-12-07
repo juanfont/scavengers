@@ -10,6 +10,7 @@ import (
 	"github.com/gorilla/sessions"
 	"github.com/juanfont/scavengers/internal/joinproto"
 	"github.com/juanfont/scavengers/internal/server/admin"
+	"github.com/juanfont/scavengers/internal/server/agentapi"
 	"github.com/juanfont/scavengers/internal/server/auth"
 	"github.com/juanfont/scavengers/internal/server/clientip"
 	"github.com/juanfont/scavengers/internal/server/controller"
@@ -39,6 +40,8 @@ type App struct {
 	enrolLimiter      *rateLimiter
 	leaveLimiter      *rateLimiter
 	onApprove         func()
+	// release is the scav served to the CLI, nil if there is none.
+	release *agentapi.Release
 	// views returns the controller's last view of each machine.
 	views func() map[string]controller.View
 
@@ -242,6 +245,8 @@ func (a *App) registerRoutes() {
 	a.router.HandleFunc("/api/machines/update",
 		a.sessionMiddleware.RequireAuth(a.UpdateAllMachinesHandler)).Methods("POST")
 	a.router.HandleFunc(joinproto.CLIConfigPath, a.CLIConfigHandler).Methods("GET")
+	a.router.HandleFunc(joinproto.CLIReleasePath, a.CLIReleaseHandler).Methods("GET")
+	a.router.HandleFunc(joinproto.CLIReleasePath+".sig", a.CLIReleaseHandler).Methods("GET")
 	a.router.HandleFunc("/api/enrol", a.EnrolHandler).Methods("POST")
 	// /api/leave needs no session either: it must be signed by the key of the
 	// incarnation it names, and it is rate limited like /api/enrol.

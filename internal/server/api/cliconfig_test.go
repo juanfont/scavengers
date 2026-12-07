@@ -1,12 +1,20 @@
 package api
 
 import (
+	"bytes"
+	"crypto/mldsa"
+	"encoding/base64"
+	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 
+	"github.com/juanfont/scavengers/internal/joinproto"
+	"github.com/juanfont/scavengers/internal/server/agentapi"
 	"github.com/juanfont/scavengers/internal/server/types"
+	"github.com/juanfont/scavengers/internal/update"
 )
 
 func TestCLIConfig(t *testing.T) {
@@ -31,5 +39,54 @@ func TestCLIConfig(t *testing.T) {
 		`"teams":["team-a","team-b"]}` + "\n"
 	if got := rec.Body.String(); got != want {
 		t.Fatalf("body\n got %s\nwant %s", got, want)
+	}
+}
+
+func TestCLIReleaseServed(t *testing.T) {
+	e := newTestEnvWith(t, nil)
+	// With nothing carried, the config names no version and both paths are 404.
+	for _, p := range []string{joinproto.CLIReleasePath, joinproto.CLIReleasePath + ".sig"} {
+		if rec := e.do(t, http.MethodGet, p, nil, nil, ""); rec.Code != http.StatusNotFound {
+			t.Fatalf("%s with no release: %d", p, rec.Code)
+		}
+	}
+	if rec := e.do(t, http.MethodGet, joinproto.CLIConfigPath, nil, nil, ""); strings.Contains(rec.Body.String(), `"version"`) {
+		t.Fatalf("config names a version: %s", rec.Body)
+	}
+
+	k, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("scav v0.2.0")
+	sig, err := k.Sign(nil, data, &mldsa.Options{Context: update.Context})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigFile := []byte(base64.StdEncoding.EncodeToString(sig) + "\n")
+	rel, err := agentapi.NewRelease("v0.2.0", data, sigFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.app.SetRelease(rel)
+
+	rec := e.do(t, http.MethodGet, joinproto.CLIReleasePath, nil, nil, "")
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), data) {
+		t.Fatalf("scav: %d %q", rec.Code, rec.Body)
+	}
+	rec = e.do(t, http.MethodGet, joinproto.CLIReleasePath+".sig", nil, nil, "")
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), sigFile) {
+		t.Fatalf("sig: %d %q", rec.Code, rec.Body)
+	}
+	rec = e.do(t, http.MethodGet, joinproto.CLIConfigPath, nil, nil, "")
+	var cfg joinproto.CLIConfig
+	if err := json.Unmarshal(rec.Body.Bytes(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Version != "v0.2.0" || cfg.SHA256 != rel.SHA256 {
+		t.Fatalf("config version %q sha %q", cfg.Version, cfg.SHA256)
+	}
+	if rec := e.do(t, http.MethodPost, joinproto.CLIReleasePath, nil, nil, ""); rec.Code == http.StatusOK {
+		t.Fatal("POST served the release")
 	}
 }

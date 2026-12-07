@@ -53,6 +53,9 @@ type fakeIdP struct {
 	// apiServer overrides the API server in the CLI config.
 	apiServer string
 	jobs      http.HandlerFunc
+	// version, sha, release and releaseSig are the scav the server carries.
+	version, sha        string
+	release, releaseSig []byte
 }
 
 func (f *fakeIdP) apiServerURL() string {
@@ -165,8 +168,11 @@ func newFakeIdP(t *testing.T) *fakeIdP {
 	})
 	mux.HandleFunc(joinproto.CLIConfigPath, func(w http.ResponseWriter, _ *http.Request) {
 		json.NewEncoder(w).Encode(joinproto.CLIConfig{Issuer: f.URL, ClientID: "scav-cli",
-			APIServer: f.apiServerURL(), Teams: []string{"ml", "vision"}, Classes: f.classes})
+			APIServer: f.apiServerURL(), Teams: []string{"ml", "vision"}, Classes: f.classes,
+			Version: f.version, SHA256: f.sha})
 	})
+	mux.HandleFunc(joinproto.CLIReleasePath, func(w http.ResponseWriter, _ *http.Request) { w.Write(f.release) })
+	mux.HandleFunc(joinproto.CLIReleasePath+".sig", func(w http.ResponseWriter, _ *http.Request) { w.Write(f.releaseSig) })
 	mux.HandleFunc("/k8s/apis/batch/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
 		if f.jobs == nil {
 			http.Error(w, "no", http.StatusNotFound)

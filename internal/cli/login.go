@@ -121,6 +121,7 @@ func login(ctx context.Context, server, ca string, device bool, kubeconfig strin
 	if err != nil {
 		return "", err
 	}
+	warnIfBehind(cfg, stderr)
 	octx := oidc.ClientContext(ctx, hc)
 	prov, err := oidc.NewProvider(octx, cfg.Issuer)
 	if err != nil {

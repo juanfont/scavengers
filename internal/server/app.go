@@ -264,6 +264,7 @@ func (a *App) Run(ctx context.Context) (err error) {
 	}
 	apiApp.OnApprove(binder.Kick)
 	apiApp.SetViews(ctrl.Views)
+	apiApp.SetRelease(rel)
 
 	ln, err := net.Listen("tcp", a.config.ListenAddr)
 	if err != nil {

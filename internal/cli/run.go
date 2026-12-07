@@ -99,6 +99,7 @@ func runCmd(args []string, stdout, stderr io.Writer) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
 	defer cancel()
+	warnIfBehindServer(ctx, f, stderr)
 
 	if *team == "" {
 		teams, err := f.Teams(ctx)
