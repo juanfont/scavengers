@@ -67,7 +67,7 @@ func loginCmd(args []string, stdout, stderr io.Writer) int {
 		}
 		ca = string(b)
 	}
-	if err := checkHTTPS(*server); err != nil {
+	if err := checkHTTPS("--server", *server); err != nil {
 		fmt.Fprintf(stderr, "login failed: %v\n", err)
 		return 1
 	}
@@ -85,9 +85,9 @@ func loginCmd(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// checkHTTPS refuses a plain http server, except on the loopback so local
-// setups and tests work.
-func checkHTTPS(server string) error {
+// checkHTTPS refuses a plain http URL, except on the loopback so local
+// setups and tests work. name says which value it is in the message.
+func checkHTTPS(name, server string) error {
 	u, err := url.Parse(server)
 	if err != nil {
 		return err
@@ -99,7 +99,7 @@ func checkHTTPS(server string) error {
 		}
 	}
 	if u.Scheme != "https" {
-		return errors.New("--server must be https")
+		return fmt.Errorf("%s must be https", name)
 	}
 	return nil
 }
@@ -208,6 +208,11 @@ func fetchCLIConfig(ctx context.Context, hc *http.Client, server string) (*joinp
 	}
 	if cfg.Issuer == "" || cfg.ClientID == "" || cfg.APIServer == "" {
 		return nil, errors.New("the server's CLI config is incomplete")
+	}
+	// kubectl sends the ID token to this address. The issuer is not checked,
+	// as a test identity provider may be plain http.
+	if err := checkHTTPS("api_server", cfg.APIServer); err != nil {
+		return nil, fmt.Errorf("the server's CLI config: %w", err)
 	}
 	return &cfg, nil
 }
@@ -350,38 +355,5 @@ func writeKubeconfig(path, apiServer, ca string) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(path, b)
-}
-
-// writeFileAtomic replaces path through a 0600 temp file in the same
-// directory, so a crash leaves the old kubeconfig whole.
-func writeFileAtomic(path string, b []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".scav-kubeconfig-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(b); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
-		return err
-	}
-	if d, err := os.Open(filepath.Dir(path)); err == nil {
-		d.Sync()
-		d.Close()
-	}
-	return nil
+	return session.WriteFileAtomic(path, b)
 }

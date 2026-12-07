@@ -124,7 +124,14 @@ func (f *File) save() error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".token-*")
+	return WriteFileAtomic(p, b)
+}
+
+// WriteFileAtomic replaces path through a 0600 temp file in the same
+// directory, synced before the rename and the directory after, so a crash
+// leaves the old file whole.
+func WriteFileAtomic(path string, b []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".scav-*")
 	if err != nil {
 		return err
 	}
@@ -137,10 +144,21 @@ func (f *File) save() error {
 		tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), p)
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		d.Sync()
+		d.Close()
+	}
+	return nil
 }
 
 // HTTPClient trusts the system's roots and, if given, the PEM in ca.

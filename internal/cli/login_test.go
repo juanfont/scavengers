@@ -50,7 +50,18 @@ type fakeIdP struct {
 	// classes are the GPU classes in the CLI config, and jobs answers Job
 	// requests at the API proxy.
 	classes []joinproto.ClassSlot
+	// apiServer overrides the API server in the CLI config.
+	apiServer string
 	jobs    http.HandlerFunc
+}
+
+func (f *fakeIdP) apiServerURL() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.apiServer != "" {
+		return f.apiServer
+	}
+	return f.URL + "/k8s/"
 }
 
 func newFakeIdP(t *testing.T) *fakeIdP {
@@ -154,7 +165,7 @@ func newFakeIdP(t *testing.T) *fakeIdP {
 	})
 	mux.HandleFunc(joinproto.CLIConfigPath, func(w http.ResponseWriter, _ *http.Request) {
 		json.NewEncoder(w).Encode(joinproto.CLIConfig{Issuer: f.URL, ClientID: "scav-cli",
-			APIServer: f.URL + "/k8s/", Teams: []string{"ml", "vision"}, Classes: f.classes})
+			APIServer: f.apiServerURL(), Teams: []string{"ml", "vision"}, Classes: f.classes})
 	})
 	mux.HandleFunc("/k8s/apis/batch/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
 		if f.jobs == nil {
@@ -638,4 +649,17 @@ func TestLoginCA(t *testing.T) {
 
 func pemEncode(der []byte) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func TestLoginRefusesHTTPAPIServer(t *testing.T) {
+	idp := newFakeIdP(t)
+	idp.apiServer = "http://scav.example.com/k8s/"
+	kubeconfig := env(t)
+	code, _, errOut := run("login", "--server", idp.URL, "--device")
+	if code != 1 || !strings.Contains(errOut, "api_server must be https") {
+		t.Fatalf("exit %d, %q", code, errOut)
+	}
+	if _, err := os.Stat(kubeconfig); err == nil {
+		t.Error("kubeconfig written")
+	}
 }
