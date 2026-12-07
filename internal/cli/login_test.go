@@ -52,7 +52,7 @@ type fakeIdP struct {
 	classes []joinproto.ClassSlot
 	// apiServer overrides the API server in the CLI config.
 	apiServer string
-	jobs    http.HandlerFunc
+	jobs      http.HandlerFunc
 }
 
 func (f *fakeIdP) apiServerURL() string {
