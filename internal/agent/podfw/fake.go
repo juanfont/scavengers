@@ -2,6 +2,7 @@ package podfw
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -136,6 +137,10 @@ func (f *Fake) Run(_ context.Context, v6 bool, a ...string) error {
 	op, chain, rest := a[2], a[3], a[4:]
 	if chain == Chain {
 		switch op {
+		case "-C":
+			if !slices.Contains(f.chains[k], strings.Join(rest, " ")) {
+				return no
+			}
 		case "-L":
 			if _, ok := f.chains[k]; !ok {
 				return no

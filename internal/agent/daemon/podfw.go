@@ -24,12 +24,12 @@ func podRange(st join.State) (netip.Prefix, netip.Addr, error) {
 
 // startPodFW installs the pod firewall before the gate can open. If that
 // fails the podfw hold is saved first, so the gate stays shut. The returned
-// function runs the install again every DNATInterval, since a firewall
-// reload or a flush can remove the chain. A failed install sets the hold, a
+// function checks it every DNATInterval and installs it again if a firewall
+// reload or a flush removed it. A failed install sets the hold, a
 // working one clears it, and no other hold is touched. The caller runs the
 // function beside the other loops.
 func (d *daemon) startPodFW(st join.State) func() {
-	d.checkPodFW(d.installPodFW(st))
+	d.checkPodFW(d.installPodFW(st, podfw.Install))
 	return func() {
 		t := time.NewTicker(d.cfg.DNATInterval)
 		defer t.Stop()
@@ -39,7 +39,7 @@ func (d *daemon) startPodFW(st join.State) func() {
 				return
 			case <-t.C:
 			}
-			d.checkPodFW(d.installPodFW(st))
+			d.checkPodFW(d.installPodFW(st, podfw.Ensure))
 		}
 	}
 }
@@ -77,14 +77,14 @@ func (d *daemon) clearPodFW() error {
 	return nil
 }
 
-func (d *daemon) installPodFW(st join.State) error {
+func (d *daemon) installPodFW(st join.State, install func(context.Context, podfw.Runner, netip.Prefix, netip.Addr) error) error {
 	p, gw, err := podRange(st)
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(d.ctx, 30*time.Second)
 	defer cancel()
-	if err := podfw.Install(ctx, d.cfg.PodFW, p, gw); err != nil {
+	if err := install(ctx, d.cfg.PodFW, p, gw); err != nil {
 		return fmt.Errorf("installing the pod firewall: %w", err)
 	}
 	return nil

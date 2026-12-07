@@ -251,3 +251,31 @@ func TestInstallGatewayOutsideRange(t *testing.T) {
 		t.Errorf("calls %q", f.Calls())
 	}
 }
+
+// TestEnsureLeavesAWholeChainAlone checks Ensure installs a missing chain,
+// puts back a lost jump, and does not rewrite a chain that is all there, as
+// that would reset its drop counters.
+func TestEnsureLeavesAWholeChainAlone(t *testing.T) {
+	ctx := context.Background()
+	f := NewFake()
+	if err := Ensure(ctx, f, cidr, gw); err != nil {
+		t.Fatal(err)
+	}
+	if !f.HasChain(false) || f.Jumps(false, "INPUT") != 1 {
+		t.Fatal("first Ensure did not install")
+	}
+	n := len(f.Restores())
+	if err := Ensure(ctx, f, cidr, gw); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(f.Restores()); got != n {
+		t.Fatalf("Ensure rewrote a whole chain: %d restores, want %d", got, n)
+	}
+	f.Wipe()
+	if err := Ensure(ctx, f, cidr, gw); err != nil {
+		t.Fatal(err)
+	}
+	if !f.HasChain(false) || f.Jumps(false, "FORWARD") != 1 || len(f.Restores()) == n {
+		t.Fatal("Ensure did not restore a wiped chain")
+	}
+}

@@ -278,3 +278,34 @@ func removeFrom(ctx context.Context, r Runner, v6 bool, table string) error {
 	}
 	return nil
 }
+
+// Ensure is Install for a periodic check. It leaves the chain alone when
+// every rule and both jumps are there, as a restore resets the chain's
+// packet counters, and installs it otherwise.
+func Ensure(ctx context.Context, r Runner, podCIDR netip.Prefix, gateway netip.Addr) error {
+	if present(ctx, r, false, gateway) && present(ctx, r, true, gateway) {
+		return nil
+	}
+	return Install(ctx, r, podCIDR, gateway)
+}
+
+// present reports whether the chain holds every rule and INPUT and FORWARD
+// jump to it. Any doubt reads as missing, except no ip6tables, which counts
+// as there as it does for Install.
+func present(ctx context.Context, r Runner, v6 bool, gateway netip.Addr) bool {
+	check := func(args ...string) bool {
+		err := r.Run(ctx, v6, append([]string{"-t", Table, "-C"}, args...)...)
+		return err == nil || (v6 && v6Missing(err))
+	}
+	for _, from := range []string{"INPUT", "FORWARD"} {
+		if !check(from, "-j", Chain) {
+			return false
+		}
+	}
+	for _, rule := range rules(v6, gateway) {
+		if !check(append([]string{Chain}, strings.Fields(rule)...)...) {
+			return false
+		}
+	}
+	return true
+}
