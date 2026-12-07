@@ -176,3 +176,55 @@ func TestPruneMissingDir(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestInstallReturnsEmptyPathOnError(t *testing.T) {
+	dir := t.TempDir()
+	f := testFile("k3s", "v1", "k3s bytes")
+	p, _ := Install(dir, f)
+	if err := os.WriteFile(p, []byte("evil"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Install(dir, f)
+	if err == nil || got != "" {
+		t.Fatalf("path %q err %v", got, err)
+	}
+}
+
+func TestInstallChecksOwnerAsRoot(t *testing.T) {
+	dir := t.TempDir()
+	f := testFile("k3s", "v1", "k3s bytes")
+	p, err := Install(dir, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldE, oldO := geteuid, ownerOf
+	t.Cleanup(func() { geteuid, ownerOf = oldE, oldO })
+	geteuid = func() int { return 0 }
+
+	ownerOf = func(os.FileInfo) (uint32, bool) { return 0, true }
+	if got, err := Install(dir, f); err != nil || got != p {
+		t.Fatalf("root-owned refused: %q %v", got, err)
+	}
+	ownerOf = func(st os.FileInfo) (uint32, bool) {
+		if st.IsDir() {
+			return 0, true
+		}
+		return 1000, true
+	}
+	if got, err := Install(dir, f); err == nil || got != "" || !strings.Contains(err.Error(), p) {
+		t.Fatalf("file owner: %q %v", got, err)
+	}
+	ownerOf = func(st os.FileInfo) (uint32, bool) {
+		if st.IsDir() {
+			return 1000, true
+		}
+		return 0, true
+	}
+	if got, err := Install(dir, f); err == nil || got != "" || !strings.Contains(err.Error(), filepath.Dir(p)) {
+		t.Fatalf("dir owner: %q %v", got, err)
+	}
+	geteuid = func() int { return 1000 }
+	if _, err := Install(dir, f); err != nil {
+		t.Fatalf("owner checked when not root: %v", err)
+	}
+}

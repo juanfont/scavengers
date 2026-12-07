@@ -10,11 +10,39 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/juanfont/scavengers/deploy/bundle"
 )
 
 const mode = 0o755
+
+// Tests replace these to exercise the root ownership check.
+var (
+	geteuid = os.Geteuid
+	ownerOf = func(st os.FileInfo) (uint32, bool) {
+		sys, ok := st.Sys().(*syscall.Stat_t)
+		if !ok {
+			return 0, false
+		}
+		return sys.Uid, true
+	}
+)
+
+// checkOwner requires uid 0 on path when the process runs as root.
+func checkOwner(path string) error {
+	if geteuid() != 0 {
+		return nil
+	}
+	st, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if uid, ok := ownerOf(st); !ok || uid != 0 {
+		return fmt.Errorf("%s is not owned by root", path)
+	}
+	return nil
+}
 
 // Install writes dir/<f.Version>/<f.Name> if it is absent and returns the
 // path. The file's SHA-256 is checked on every call. A file that does not
@@ -47,7 +75,10 @@ func Install(dir string, f bundle.File) (string, error) {
 	}
 
 	if _, err := os.Lstat(path); err == nil {
-		return path, verify(path, f.SHA256)
+		if err := verify(path, f.SHA256); err != nil {
+			return "", err
+		}
+		return path, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
@@ -132,6 +163,12 @@ func verify(path, want string) error {
 	}
 	if !st.Mode().IsRegular() {
 		return fmt.Errorf("%s is not a regular file", path)
+	}
+	if err := checkOwner(path); err != nil {
+		return err
+	}
+	if err := checkOwner(filepath.Dir(path)); err != nil {
+		return err
 	}
 	if st.Mode().Perm() != mode {
 		return fmt.Errorf("%s has mode %v, want %v", path, st.Mode().Perm(), os.FileMode(mode))
