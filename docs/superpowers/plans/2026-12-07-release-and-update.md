@@ -21,6 +21,7 @@
 - Signing: ML-DSA-87 from `crypto/mldsa`, with context `scav-release-v1`. No ed25519 or other 256-bit curve anywhere in release signing. The public key is `deploy/release/release.pub`, the 2592-byte encoding, base64, embedded in every build. A signature is the raw 4627-byte ML-DSA-87 signature over the file's bytes, base64, in `<file>.sig`. The private key is the 32-byte seed, base64, never in the repo; CI reads it from the secret `SCAV_RELEASE_KEY` and rebuilds the key with `mldsa.NewPrivateKey(mldsa.MLDSA87(), seed)`.
 - Agent exit code 75 means "updated, start me again". The unit join installs restarts on it.
 - Unit file join installs at `/etc/systemd/system/scav-agent.service`: `KillMode=process`, `Restart=on-failure`, `RestartForceExitStatus=75`, `RestartSec=1`, `ExecStart=/opt/scav/bin/scav agent`, `WantedBy=multi-user.target`. Leave removes it.
+- No ed25519, X25519 or P-256 key that Scavengers itself generates. Release signing is ML-DSA-87, agent request signing ML-DSA-65, k3s keys P-384. The tailnet's Curve25519 belongs to Tailscale and is out of scope.
 - Writing rules from AGENTS.md apply to all prose, comments, commit messages and CLI output.
 
 ## Review Focus
@@ -47,6 +48,21 @@
 - [ ] **Step 3: Implement**, and add `scav version` and `scav-server version`, each printing `String()`. The agent report uses `version.String()`.
 - [ ] **Step 4: Run** `go test ./internal/version/ ./internal/agent/daemon/` and see them pass.
 - [ ] **Step 5: Commit** `version: one version for every binary`.
+
+### Task 1b: Install keys on ML-DSA-65
+
+**Files:**
+- Modify: `internal/joinproto/sign.go` and its tests, `internal/agent/join/join.go` (`LoadIdentity`, key generation at join), `internal/server/enrol/store.go` (key length check), `internal/agent/daemon/report.go`, `internal/server/agentapi/agentapi.go`, `internal/server/api/retire.go`, `internal/server/api/machines.go`, and any other caller `grep -rn crypto/ed25519 internal cmd` finds
+
+**Interfaces:**
+- Consumes: nothing new.
+- Produces: `joinproto.Sign(priv *mldsa.PrivateKey, method, path string, body []byte, now time.Time) http.Header` and `joinproto.Verify(pub *mldsa.PublicKey, h http.Header, method, path string, body []byte, now time.Time) error`, with ML-DSA-65 and context `scav-request-v1`. The identity file holds the 32-byte seed, rebuilt with `mldsa.NewPrivateKey(mldsa.MLDSA65(), seed)`. Enrolment stores the 1952-byte public key. A 32-byte key from an older install is refused with `install key is not ML-DSA-65, run scav leave and join again`. Nothing is released, so there is no migration. After this task `grep -rn crypto/ed25519 internal cmd` finds nothing.
+
+- [ ] **Step 1: Write the failing tests.** In `internal/joinproto`: round trip; a signature made with another context fails; a body, path or method changed by one byte fails; a 32-byte public key is refused. In `internal/server/enrol`: `TestEnrolRefusesEd25519Key`.
+- [ ] **Step 2: Run** and see them fail.
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** `go test -race ./...` and the server and controller integration suites.
+- [ ] **Step 5: Commit** `joinproto: sign agent requests with ML-DSA-65`.
 
 ### Task 2: Embedded files and their pins
 
@@ -157,6 +173,29 @@
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** the unit tests, then switch the integration harness's server container to managed mode (its `srvInit` shrinks to the cgroup lines) and run all four suites.
 - [ ] **Step 5: Commit** `server: run k3s and set up its host`.
+
+### Task 8b: k3s on P-384 keys
+
+Read `spike/certs/FINDINGS.md` first. `spike/certs/reissue.go` is the spike's re-issue logic.
+
+**Files:**
+- Create: `internal/k3spki/pki.go` (seed keys, re-issue leaves), `internal/k3spki/pki_test.go`
+- Modify: `internal/server/k3shost/run.go`, `internal/agent/join/join.go`, the integration harness
+
+**Interfaces:**
+- Consumes: Task 8's supervised `k3s server`.
+- Produces:
+  - `func SeedServer(dataDir string) error` writes P-384 keys at every CA key path, `service.key` and `service.current.key` under `<dataDir>/server/tls`, and at every `agent/*.key`, only where no file exists.
+  - `func SeedAgent(dataDir string) error` does the agent half. `scav join` calls it before the agent first starts k3s.
+  - `func Reissue(dataDir string, minLeft time.Duration) (int, error)` re-issues every non-CA certificate under `server/tls`, and the one in `server/tls/dynamic-cert.json`, with a new P-384 key, the same subject, SANs and usages, and one year of validity, when its key is not P-384 or it has less than `minLeft` left. It returns how many it re-issued.
+  - Server start order: `SeedServer`, start k3s, wait Ready, `Reissue(dataDir, 150*24*time.Hour)`. If it re-issued any, write the new `dynamic-cert.json` into the `kube-system/k3s-serving` secret and restart k3s once. At every later start, `Reissue` runs before k3s starts.
+  - Nothing ever runs `k3s certificate rotate`.
+
+- [ ] **Step 1: Write the failing tests.** `TestSeedLeavesExistingKeys`, `TestReissueKeepsSubjectAndSANs`, `TestReissueSkipsP384WithTimeLeft`, `TestReissueRenewsUnder150Days`, `TestReissueSignsWithTheRightCA` (the `.nochain` copies of a CA have no key and must not be picked).
+- [ ] **Step 2: Run** and see them fail.
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Add the integration check** `TestNoP256Keys` to the server suite: after join, every certificate under the server's and the agent's k3s data dir is P-384, and the live certificates on 6443 and both 10250 ports are P-384. Restart the server and check again. Run all four suites. The server suite's expected count goes from 7 to 8 in CI and AGENTS.md.
+- [ ] **Step 5: Commit** `server: run k3s on P-384 keys`.
 
 ### Task 9: The server applies Kueue and the device plugin
 
