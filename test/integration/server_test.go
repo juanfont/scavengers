@@ -774,7 +774,9 @@ func TestRetiredReconnect(t *testing.T) {
 	if strings.Contains(k3sLog, "is retired") || strings.Contains(k3sLog, "forbidden") || strings.Contains(k3sLog, "Forbidden") {
 		t.Fatalf("the old kubelet got answers from the API server:\n%s", k3sLog)
 	}
-	failed := regexp.MustCompile(`(?i)timeout|timed out|refused|EOF|unreachable|reset by peer|no route`)
+	// A failure on the path to the API server: its virtual address, or the
+	// k3s agent's load balancer in front of it.
+	failed := regexp.MustCompile(`(?i)(198\.18\.0\.1:6443|127\.0\.0\.1:6444).*(deadline exceeded|timeout|timed out|refused|EOF|unreachable|reset by peer|no route)`)
 	if !failed.MatchString(k3sLog) {
 		t.Fatalf("the old k3s agent logged no failure to reach the API server:\n%s", k3sLog)
 	}

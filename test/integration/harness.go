@@ -988,7 +988,7 @@ func teardownServer() {
 	if os.Getenv("SCAV_IT_KEEP") != "" {
 		return
 	}
-	for _, c := range []string{clientName, probeName, agentName, donorPeerName, donorHSName, oidcName, srvName} {
+	for _, c := range []string{listenName, clientName, probeName, agentName, donorPeerName, donorHSName, oidcName, srvName} {
 		_ = exec.Command("docker", "rm", "-f", c).Run()
 	}
 	for _, n := range []string{wanNet, donorNet} {
@@ -1005,7 +1005,7 @@ func (t *Topology) write(rel, content string, mode os.FileMode) error {
 }
 
 func (t *Topology) start(netbin string) error {
-	for _, c := range []string{clientName, probeName, agentName, donorPeerName, donorHSName, oidcName, srvName} {
+	for _, c := range []string{listenName, clientName, probeName, agentName, donorPeerName, donorHSName, oidcName, srvName} {
 		_ = exec.Command("docker", "rm", "-f", c).Run()
 	}
 	for _, n := range []string{wanNet, donorNet} {

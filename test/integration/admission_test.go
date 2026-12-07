@@ -24,6 +24,9 @@ import (
 // last and makes the machine leave.
 
 const (
+	// listenName is a container in the machine's network namespace with a
+	// TCP listener on ::, started by TestPodsOffTailnet.
+	listenName = "scav-it-listen"
 	alice      = "alice@example.org"
 	aliceUser  = "oidc:" + alice
 	clientKube = "/root/.kube/config"
@@ -455,22 +458,34 @@ func TestProxyCannotImpersonateSystem(t *testing.T) {
 	}
 }
 
-// podfwDrops is the packet count of the DROP rule in the agent's pod
-// firewall whose listing holds match: 100.64.0.0/10 for the tailnet,
-// ADDRTYPE for the host's own addresses.
-func podfwDrops(t *testing.T, match string) int64 {
+// podfwDrops is the packet count of the first DROP rule in the agent's pod
+// firewall, ip6tables when v6, whose listing holds every word in match:
+// 100.64.0.0/10 for the tailnet, ADDRTYPE and LOCAL for the host's own
+// addresses.
+func podfwDrops(t *testing.T, v6 bool, match ...string) int64 {
 	t.Helper()
-	out, err := AgentExec("iptables", "-t", "mangle", "-L", "SCAV-PODS", "-v", "-x", "-n")
+	bin := "iptables"
+	if v6 {
+		bin = "ip6tables"
+	}
+	out, err := AgentExec(bin, "-t", "mangle", "-L", "SCAV-PODS", "-v", "-x", "-n")
 	must(t, err)
 	for _, l := range strings.Split(out, "\n") {
 		f := strings.Fields(l)
-		if len(f) > 2 && f[2] == "DROP" && slices.Contains(f, match) {
+		if len(f) < 3 || f[2] != "DROP" {
+			continue
+		}
+		all := true
+		for _, m := range match {
+			all = all && slices.Contains(f, m)
+		}
+		if all {
 			n, err := strconv.ParseInt(f[0], 10, 64)
 			must(t, err)
 			return n
 		}
 	}
-	t.Fatalf("no DROP rule with %s in SCAV-PODS:\n%s", match, out)
+	t.Fatalf("no DROP rule with %v in %s SCAV-PODS:\n%s", match, bin, out)
 	return 0
 }
 
@@ -502,13 +517,13 @@ func TestPodsOffTailnet(t *testing.T) {
 		if _, err := podExec("true"); err != nil {
 			t.Fatalf("attempt %d: exec into the pod fails: %v", i+1, err)
 		}
-		before := podfwDrops(t, "100.64.0.0/10")
+		before := podfwDrops(t, false, "100.64.0.0/10")
 		if out, err := podExec("wget", "-q", "-T", "3", "-O-", "http://"+tp.peerIP+":8000/"); err == nil {
 			t.Fatalf("attempt %d: the pod reached the donor peer %s: %q", i+1, tp.peerIP, out)
 		}
 		// The NetworkPolicy leaves the tailnet out of the egress CIDR too.
 		// The agent's own firewall dropping it shows that layer holds alone.
-		if after := podfwDrops(t, "100.64.0.0/10"); after <= before {
+		if after := podfwDrops(t, false, "100.64.0.0/10"); after <= before {
 			t.Fatalf("attempt %d: the pod firewall dropped nothing to the tailnet (%d then %d)", i+1, before, after)
 		}
 	}
@@ -522,12 +537,46 @@ func TestPodsOffTailnet(t *testing.T) {
 	if out, err := ClientExec("wget", "-q", "-T", "3", "-O-", kubelet); err == nil || !strings.Contains(err.Error(), "400 Bad Request") {
 		t.Fatalf("positive control: the client gets no answer from the machine's kubelet at %s: %v %s", kubelet, err, out)
 	}
-	before := podfwDrops(t, "ADDRTYPE")
+	before := podfwDrops(t, false, "ADDRTYPE", "LOCAL")
 	if out, err := podExec("wget", "-q", "-T", "3", "-O-", kubelet); err == nil || strings.Contains(err.Error(), "400 Bad Request") {
 		t.Fatalf("the pod reached the machine's kubelet at %s: %v %s", kubelet, err, out)
 	}
-	if after := podfwDrops(t, "ADDRTYPE"); after <= before {
+	if after := podfwDrops(t, false, "ADDRTYPE", "LOCAL"); after <= before {
 		t.Fatalf("the pod firewall dropped nothing to the host (%d then %d)", before, after)
+	}
+
+	// The bridge and the pod have IPv6 link-local addresses even on this
+	// v4 cluster, so a host service bound to :: is one hop away. The
+	// machine itself connects to it, the pod does not.
+	ll, err := AgentSh(`ip -6 -o addr show dev cni0 scope link | awk '{print $4}' | cut -d/ -f1`)
+	must(t, err)
+	ll = strings.TrimSpace(ll)
+	if !strings.HasPrefix(ll, "fe80:") {
+		t.Fatalf("cni0 has no link-local address: %q", ll)
+	}
+	_ = exec.Command("docker", "rm", "-f", listenName).Run()
+	if out, err := exec.Command("docker", "run", "-d", "--name", listenName, "--network", "container:"+agentName,
+		"busybox:1.37", "nc", "-lk", "-p", "7777", "-e", "echo", "v6-listener-ok").CombinedOutput(); err != nil {
+		t.Fatalf("docker run %s: %v\n%s", listenName, err, out)
+	}
+	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", listenName).Run() })
+	if err := waitFor(15*time.Second, time.Second, func() bool {
+		out, _ := run(nil, "docker", "run", "--rm", "--network", "container:"+agentName, "busybox:1.37",
+			"nc", "-w", "3", ll+"%cni0", "7777")
+		return strings.Contains(out, "v6-listener-ok")
+	}); err != nil {
+		out, _ := run(nil, "docker", "run", "--rm", "--network", "container:"+agentName, "busybox:1.37",
+			"nc", "-w", "3", ll+"%cni0", "7777")
+		t.Fatalf("positive control: the machine cannot connect to its own listener at [%s%%cni0]:7777: %s", ll, out)
+	}
+	if out, _ := podExec("nc", "-w", "3", ll+"%eth0", "7777"); strings.Contains(out, "v6-listener-ok") {
+		t.Fatalf("the pod reached the host's listener on :: at [%s%%eth0]:7777", ll)
+	}
+	// Again, counted by the v6 pod firewall.
+	before6 := podfwDrops(t, true, "tcp", "ADDRTYPE", "LOCAL")
+	_, _ = podExec("nc", "-w", "3", ll+"%eth0", "7777")
+	if after := podfwDrops(t, true, "tcp", "ADDRTYPE", "LOCAL"); after <= before6 {
+		t.Fatalf("the v6 pod firewall dropped nothing to the host (%d then %d)", before6, after)
 	}
 
 	cidr, err := SrvKubectl("get", "node", ctrl.node, "-o", "jsonpath={.spec.podCIDR}")
