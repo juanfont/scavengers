@@ -5,6 +5,7 @@
 //	scav join --server URL      join a cluster, as root
 //	scav leave                  leave it and remove what join wrote, as root
 //	scav version [--bundle]     print the version, or the files this build carries
+//	scav install-carried DIR    extract them into DIR, run by an agent updating to this scav
 //	scav status|pause|resume|reclaim --wait|exec -- CMD|release
 //	                            owner commands
 package main
@@ -50,6 +51,8 @@ func main() {
 			os.Exit(runHook())
 		case "version":
 			os.Exit(versionCmd(os.Args[2:], os.Stdout, os.Stderr))
+		case "install-carried":
+			os.Exit(installCarriedCmd(os.Args[2:], os.Stdout, os.Stderr, bundle.K3s, bundle.Hook))
 		}
 	}
 	cli.OpenGPU = func() (gpu.GPU, func(), error) {
@@ -66,6 +69,7 @@ func runHook() int { return hook.Run(os.Stdin, os.Stderr) }
 type agentFlags struct {
 	statePath, hookSocket, ownerSocket, criSocket, nriSocket string
 	gpuKind, fakeExtra, procRoot, cgroupRoot, k3s            string
+	releasePub                                               string
 	reportInterval, cooldown, unreconciledAfter              time.Duration
 }
 
@@ -97,6 +101,7 @@ func parseAgentFlags(args []string) (agentFlags, error) {
 	fs.StringVar(&o.cgroupRoot, "cgroup-root", "/sys/fs/cgroup", "cgroup v2 root")
 	fs.StringVar(&o.k3s, "k3s", "", "k3s binary, run as the k3s agent once this machine has joined. Default the one this build carries, or "+join.DefaultK3s)
 	fs.DurationVar(&o.reportInterval, "report-interval", 5*time.Second, "time between reports to the server, once this machine has joined. The server treats a report older than "+serverReportFresh.String()+" as stale and stops lending the machine, so keep this at "+reportIntervalWarn.String()+" or less")
+	fs.StringVar(&o.releasePub, "release-pub", "", "check updates against the ML-DSA-87 key in this file, base64, instead of the release key. For tests only")
 	fs.DurationVar(&o.cooldown, "cooldown", machine.Cooldown, "quiet time after the owner leaves before lending again")
 	fs.DurationVar(&o.unreconciledAfter, "unreconciled-after", 5*time.Minute, "time without an answer from the server before the agent reconciles its pods with the next answer that lists them. Nothing is killed meanwhile")
 	if err := fs.Parse(args); err != nil {
@@ -180,6 +185,7 @@ func runAgent(args []string) int {
 	defer cri.Close()
 
 	cfg := o.config()
+	cfg.ReleasePub = o.logRelease()
 	cfg.Exempt = ex
 	cfg.Runtime = cri
 	cfg.Cached = cri.Cached
@@ -225,12 +231,18 @@ func runAgent(args []string) int {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-	if err := daemon.Run(ctx, cfg); err != nil {
+	err = daemon.Run(ctx, cfg)
+	switch code := exitCode(err); code {
+	case 0:
+		log.Printf("scav agent: stopped")
+		return 0
+	case exitUpdated:
+		log.Printf("scav agent: updated, exiting %d to be started again", exitUpdated)
+		return code
+	default:
 		log.Printf("scav agent: %v", err)
-		return 1
+		return code
 	}
-	log.Printf("scav agent: stopped")
-	return 0
 }
 
 // tenantPIDs is the fake mirror's view of the card: every process in

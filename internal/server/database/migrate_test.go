@@ -67,3 +67,36 @@ func TestMigrateAdminHold(t *testing.T) {
 		t.Fatalf("settings rows = %d, %v", n, err)
 	}
 }
+
+func TestMigrateDesiredVersion(t *testing.T) {
+	old, err := os.ReadFile("testdata/schema_before_update.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := Open(path, string(old))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB().Exec(`INSERT INTO machines (id, owner_email, class, created_at, team, admin_hold_note)
+		VALUES ('m1', 'a@example.com', 'rtx4090-24g', CURRENT_TIMESTAMP, 'team-a', 'fan')`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	db, err = New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var row struct {
+		Desired string `db:"desired_version"`
+		Note    string `db:"admin_hold_note"`
+	}
+	if err := db.DB().Get(&row, "SELECT desired_version, admin_hold_note FROM machines WHERE id = 'm1'"); err != nil {
+		t.Fatal(err)
+	}
+	if row.Desired != "" || row.Note != "fan" {
+		t.Fatalf("after the update the machine has %+v", row)
+	}
+}

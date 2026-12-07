@@ -169,6 +169,11 @@ type Config struct {
 	// Slots is the CPU and memory of one GPU, by class.
 	Slots  map[string]Slot
 	Tenant TenantConfig
+
+	// AgentRelease is a scav file served to agents with its .sig instead of
+	// the one this build carries. It comes from serve --agent-release, for
+	// tests, never from the config file.
+	AgentRelease string `mapstructure:"-"`
 }
 
 // SmallestSlot returns the smallest CPU and the smallest memory of any slot,

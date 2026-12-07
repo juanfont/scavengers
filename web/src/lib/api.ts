@@ -211,6 +211,20 @@ export class ApiClient {
     })
   }
 
+  // updateMachine asks the machine's agent to run the scav the server carries.
+  async updateMachine(id: string): Promise<unknown> {
+    return this.request<unknown>(`/machines/${encodeURIComponent(id)}/update`, {
+      method: "POST",
+    })
+  }
+
+  // updateAllMachines asks every machine that is not retired to update.
+  async updateAllMachines(): Promise<{ version: string; machines: number }> {
+    return this.request<{ version: string; machines: number }>("/machines/update", {
+      method: "POST",
+    })
+  }
+
   // newJoinToken returns a new join token for the machine, shown once.
   async newJoinToken(id: string): Promise<string> {
     const resp = await this.request<{ token: string }>(`/machines/${encodeURIComponent(id)}/token`, {

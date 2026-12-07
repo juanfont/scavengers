@@ -177,11 +177,16 @@ func removeAgentState(ctx context.Context, o Options) {
 	}
 }
 
-// removeBin removes BinDir: the k3s and scav-hook versions join and the agent
-// extracted. k3s is stopped by now and the base spec goes with the rest.
+// removeBin removes BinDir, the k3s and scav-hook versions join and the agent
+// extracted, and the scav.old an update left. k3s is stopped by now and the
+// base spec goes with the rest.
 func removeBin(o Options) error {
 	if err := os.RemoveAll(o.path(BinDir)); err != nil {
 		return fmt.Errorf("removing %s: %w", BinDir, err)
+	}
+	// The scav an update replaced, until the agent's next good start.
+	if err := os.Remove(o.path(ScavPath + ".old")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("removing %s.old: %w", ScavPath, err)
 	}
 	return nil
 }
@@ -382,8 +387,8 @@ func (l *leaver) remove(e Entry) (done bool, err error) {
 func (l *leaver) keep(p string) { l.kept = append(l.kept, p) }
 
 // scavOwned are files only scav uses. leave removes them whatever they hold.
-// An update replaces ScavPath.
-var scavOwned = map[string]bool{StatePath: true, IdentityPath: true, LockPath: true, ScavPath: true}
+// An update replaces ScavPath and points BaseSpecPath at the new hook.
+var scavOwned = map[string]bool{StatePath: true, IdentityPath: true, LockPath: true, ScavPath: true, BaseSpecPath: true}
 
 // AgentStateKept reports whether the agent's own state file is on the machine.
 // leave keeps it, since join did not write it.

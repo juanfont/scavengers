@@ -27,7 +27,7 @@ go vet ./... && go vet -tags integration ./test/integration/
 go test -race ./...
 ```
 
-Integration tests run on k3s in Docker. Set `SCAV_IT_IMAGES` for an air-gapped host, otherwise the nodes pull (see `test/integration/README.md`). They take a few minutes and must stay green: 7 agent tests, 7 controller tests, 8 server tests and 7 admission tests.
+Integration tests run on k3s in Docker. Set `SCAV_IT_IMAGES` for an air-gapped host, otherwise the nodes pull (see `test/integration/README.md`). They take a few minutes and must stay green: 7 agent tests, 7 controller tests, 9 server tests and 7 admission tests.
 
 CI runs unit tests on every push and the integration suites on pull requests and nightly. The GPU acceptance tests are not in CI.
 
@@ -58,6 +58,7 @@ Headscale's main module pins `tailscale.com`, wireguard-go and gvisor to version
 - `internal/cli/session` the CLI's token file, refresh and teams
 - `internal/cli/jobspec` the Job that `scav run` builds
 - `internal/joinproto` the join and leave messages and their signatures
+- `internal/update` release signatures and putting a new scav in place of the running one
 - `cmd/scav-server` the server binary and its commands
 
 The server lives under `internal/server`:
@@ -84,7 +85,7 @@ The server lives under `internal/server`:
 - Risky design questions get a spike with stated pass and fail conditions before any plan. Implementation follows a written plan in `docs/superpowers/plans`.
 - TDD: write the failing test, watch it fail, then implement.
 - Small commits, prefixed by area: `agent:`, `cli:`, `test:`, `spike:`, `deploy:`, `server:`, `docs:`.
-- Test-only hooks (`--gpu=fake-mirror`, `--gpu-fake-extra`, the hook delay file) must stay harmless in production and log when used.
+- Test-only hooks (`--gpu=fake-mirror`, `--gpu-fake-extra`, the hook delay file, `scav agent --release-pub`, `scav-server serve --agent-release`) must stay harmless in production and log when used.
 
 ## Writing
 

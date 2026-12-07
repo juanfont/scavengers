@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/juanfont/scavengers/internal/server/controller"
+	"github.com/juanfont/scavengers/internal/version"
 )
 
 type listedJSON struct {
@@ -124,5 +125,60 @@ func TestHoldEndpoints(t *testing.T) {
 	var n int
 	if err := e.db.DB().Get(&n, "SELECT COUNT(*) FROM audit_log WHERE resource_id = ? AND action IN ('machine.hold', 'machine.release')", id); err != nil || n != 2 {
 		t.Fatalf("%d hold audit entries, %v, want 2", n, err)
+	}
+}
+
+func TestUpdateEndpoints(t *testing.T) {
+	e := newTestEnv(t)
+	owner := e.signIn(t, "owner@example.com", false, false)
+	adminOff := e.signIn(t, "admin@example.com", true, false)
+	adminOn := e.signIn(t, "admin2@example.com", true, true)
+	a := e.createMachine(t, owner, "rtx4090-24g").Machine.ID
+	b := e.createMachine(t, owner, "rtx4090-24g").Machine.ID
+	one := "/api/machines/" + a + "/update"
+	all := "/api/machines/update"
+	v := version.String()
+
+	for _, path := range []string{one, all} {
+		if rec := e.do(t, http.MethodPost, path, nil, nil, ""); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("signed out %s = %d", path, rec.Code)
+		}
+		for name, cookie := range map[string]*http.Cookie{"owner": owner, "admin outside admin mode": adminOff} {
+			if rec := e.do(t, http.MethodPost, path, nil, cookie, ""); rec.Code != http.StatusForbidden {
+				t.Fatalf("%s %s = %d", name, path, rec.Code)
+			}
+		}
+	}
+	if rec := e.do(t, http.MethodPost, "/api/machines/nosuchid/update", nil, adminOn, ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown machine update = %d", rec.Code)
+	}
+	desired := func(id string) string {
+		m, err := e.app.enrol.Machine(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m.DesiredVersion
+	}
+	if desired(a) != "" {
+		t.Fatal("refused update asked for a version")
+	}
+
+	rec := e.do(t, http.MethodPost, one, nil, adminOn, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update = %d %q", rec.Code, rec.Body.String())
+	}
+	if desired(a) != v || desired(b) != "" {
+		t.Fatalf("after one update %q %q, want %q and none", desired(a), desired(b), v)
+	}
+	rec = e.do(t, http.MethodPost, all, nil, adminOn, "")
+	var got struct {
+		Version  string `json:"version"`
+		Machines int64  `json:"machines"`
+	}
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &got) != nil || got.Version != v || got.Machines != 2 {
+		t.Fatalf("update all = %d %q", rec.Code, rec.Body.String())
+	}
+	if desired(b) != v {
+		t.Fatalf("after update all %q", desired(b))
 	}
 }

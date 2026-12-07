@@ -9,9 +9,11 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -28,12 +30,20 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/juanfont/scavengers/internal/update"
 )
 
 const (
 	nodeName     = "scav-it-node"
 	defaultImage = "rancher/k3s:v1.37.3-k3s1"
 	tenantNS     = "team-a"
+
+	// oldVersion is the scav the machines run, newVersion the one
+	// scav-server is and carries, in releaseName next to the binaries.
+	oldVersion  = "v0.0.1"
+	newVersion  = "v0.0.2"
+	releaseName = "scav-release"
 
 	scavBin       = "/opt/scav/bin/scav"
 	hookBin       = "/opt/scav/bin/scav-hook"
@@ -111,14 +121,25 @@ func setup() (skip string, err error) {
 		return "", err
 	}
 	root := repoRoot()
-	for _, cmd := range []string{"scav", "scav-hook", "scav-server"} {
-		logf("building %s without cgo", cmd)
-		build := exec.Command("go", "build", "-o", filepath.Join(suite.dir, "bin", cmd), "./cmd/"+cmd)
+	// scav-server carries a newer scav than the machines run, for
+	// TestAgentUpdates: releaseName, signed with a key made for this run.
+	for _, b := range []struct{ cmd, out, version string }{
+		{"scav", "scav", oldVersion},
+		{"scav-hook", "scav-hook", oldVersion},
+		{"scav-server", "scav-server", newVersion},
+		{"scav", releaseName, newVersion},
+	} {
+		logf("building %s %s without cgo", b.out, b.version)
+		build := exec.Command("go", "build", "-ldflags", "-X github.com/juanfont/scavengers/internal/version.Version="+b.version,
+			"-o", filepath.Join(suite.dir, "bin", b.out), "./cmd/"+b.cmd)
 		build.Dir = root
 		build.Env = append(os.Environ(), "CGO_ENABLED=0")
 		if out, err := build.CombinedOutput(); err != nil {
-			return "", fmt.Errorf("build %s: %v\n%s", cmd, err, out)
+			return "", fmt.Errorf("build %s: %v\n%s", b.out, err, out)
 		}
+	}
+	if err := signRelease(filepath.Join(suite.dir, "bin")); err != nil {
+		return "", err
 	}
 	src := filepath.Join(suite.dir, "unixget-src")
 	if err := os.MkdirAll(src, 0o755); err != nil {
@@ -146,6 +167,28 @@ func setup() (skip string, err error) {
 		}
 	}
 	return "", nil
+}
+
+// signRelease makes an ML-DSA-87 key for this run, writes its public half to
+// dir/release.pub and signs dir/releaseName into releaseName.sig, as a
+// release is signed.
+func signRelease(dir string) error {
+	k, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(filepath.Join(dir, releaseName))
+	if err != nil {
+		return err
+	}
+	sig, err := k.Sign(nil, data, &mldsa.Options{Context: update.Context})
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, releaseName+".sig"), []byte(base64.StdEncoding.EncodeToString(sig)+"\n"), 0o644); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "release.pub"), []byte(base64.StdEncoding.EncodeToString(k.PublicKey().Bytes())+"\n"), 0o644)
 }
 
 // startNode prepares and starts the agent tests' node, once.
@@ -621,8 +664,11 @@ func ContainerPID(id string) (int, error) {
 // StartedAfter lists tenant containers that containerd started after t, as
 // "id name startedAt state". If containerd cannot be asked, the error is
 // the one entry, so a caller expecting none fails.
-func StartedAfter(t time.Time) []string {
-	ids, err := NodeExec("crictl", "ps", "-a", "-q", "--label", "io.kubernetes.pod.namespace="+tenantNS)
+func StartedAfter(t time.Time) []string { return startedAfter(NodeExec, t) }
+
+// startedAfter is StartedAfter on the machine that run reaches.
+func startedAfter(run func(args ...string) (string, error), t time.Time) []string {
+	ids, err := run("crictl", "ps", "-a", "-q", "--label", "io.kubernetes.pod.namespace="+tenantNS)
 	if err != nil {
 		return []string{"cannot list containers: " + err.Error()}
 	}
@@ -634,7 +680,7 @@ func StartedAfter(t time.Time) []string {
 	// one gone between the list and the inspect is no start.
 	var statuses []inspectStatus
 	for _, id := range fields {
-		out, err := NodeExec("crictl", "inspect", "-o", "json", id)
+		out, err := run("crictl", "inspect", "-o", "json", id)
 		if err != nil {
 			if strings.Contains(err.Error(), "NotFound") {
 				continue
@@ -800,15 +846,19 @@ const (
 	srvK3sLog    = "/var/lib/scav-server/k3s.log"
 	serverConfig = "/etc/scav-server/config.yml"
 	serverBin    = "/opt/scav/bin/scav-server"
-	donorTSLog   = "/var/log/donor-ts.log"
-	caPath       = "/ca.pem"
-	machineClass = "rtx4090-24g"
-	machineOwner = "owner@example.com"
+	// serverRelease is the scav scav-server serves agents, with its .sig.
+	serverRelease = "/opt/scav/bin/" + releaseName
+	donorTSLog    = "/var/log/donor-ts.log"
+	caPath        = "/ca.pem"
+	machineClass  = "rtx4090-24g"
+	machineOwner  = "owner@example.com"
 )
 
 // joinedAgentArgs is how the harness runs the agent on the joined machine.
+// Updates are checked against the key the harness signed the release with.
 var joinedAgentArgs = []string{scavBin, "agent", "--gpu=fake-mirror",
-	"--gpu-fake-extra=" + fakeExtraFile, "--nri=/var/run/nri/nri.sock", "--k3s=/bin/k3s"}
+	"--gpu-fake-extra=" + fakeExtraFile, "--nri=/var/run/nri/nri.sock", "--k3s=/bin/k3s",
+	"--release-pub=/opt/scav/bin/release.pub"}
 
 // cgroupInit moves PID 1's shell out of the root cgroup, as k3s's own init
 // would, so containers can get their own.
@@ -1105,8 +1155,8 @@ func startScavServer() error {
 	mark := fmt.Sprintf("=== scav-server start %d ===", time.Now().UnixNano())
 	logf("starting scav-server")
 	if _, err := run(nil, "docker", "exec", "-d", srvName, "sh", "-c",
-		fmt.Sprintf("mkdir -p /var/lib/scav-server; echo '%s' >> %s; echo $$ > %s; exec %s serve -c %s >> %s 2>&1",
-			mark, serverLog, serverPIDFile, serverBin, serverConfig, serverLog)); err != nil {
+		fmt.Sprintf("mkdir -p /var/lib/scav-server; echo '%s' >> %s; echo $$ > %s; exec %s serve -c %s --agent-release %s >> %s 2>&1",
+			mark, serverLog, serverPIDFile, serverBin, serverConfig, serverRelease, serverLog)); err != nil {
 		return err
 	}
 	since := func() string {
@@ -1277,11 +1327,17 @@ var donorKey string
 
 func (t *Topology) startAgentMachine(netbin string) error {
 	logf("starting %s", agentName)
+	// A copy of the binaries the machine may write, as an update replaces
+	// /opt/scav/bin/scav.
+	bin := filepath.Join(t.dir, "agent-bin")
+	if out, err := exec.Command("cp", "-a", filepath.Join(suite.dir, "bin"), bin).CombinedOutput(); err != nil {
+		return fmt.Errorf("copying the binaries for %s: %v\n%s", agentName, err, out)
+	}
 	args := []string{"create", "--name", agentName, "--hostname", agentName, "--privileged",
 		"--network", wanNet,
 		"--tmpfs", "/run", "--tmpfs", "/var/run",
 		"-e", "SRV_IP=" + t.srvIP,
-		"-v", filepath.Join(suite.dir, "bin") + ":/opt/scav/bin:ro",
+		"-v", bin + ":/opt/scav/bin",
 		"-v", netbin + ":/opt/net:ro",
 		"-v", filepath.Join(t.dir, "tls", "ca.pem") + ":" + caPath + ":ro",
 	}
@@ -1363,10 +1419,20 @@ func ScavJoin(token string) (string, error) {
 // answers on its owner socket.
 func StartJoinedAgent() error { return startJoinedAgentWith(joinedAgentArgs) }
 
-// startJoinedAgentWith starts the agent on the joined machine with args.
+// startJoinedAgentWith starts the agent on the joined machine with args. It
+// starts it again when it exits 75 after an update, as join's unit does,
+// and keeps the running agent's pid in agentPIDFile.
 func startJoinedAgentWith(args []string) error {
-	cmd := fmt.Sprintf("mkdir -p /run/scav; echo $$ > %s; exec %s >> %s 2>&1",
-		agentPIDFile, strings.Join(args, " "), agentLog)
+	cmd := fmt.Sprintf(`mkdir -p /run/scav
+while :; do
+  %[1]s >> %[2]s 2>&1 &
+  echo $! > %[3]s
+  wait $!
+  rc=$?
+  [ "$rc" -eq 75 ] || break
+  echo "=== scav agent exited 75, starting it again ===" >> %[2]s
+  sleep 1
+done`, strings.Join(args, " "), agentLog, agentPIDFile)
 	if _, err := run(nil, "docker", "exec", "-d", agentName, "sh", "-c", cmd); err != nil {
 		return err
 	}

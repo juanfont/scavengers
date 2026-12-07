@@ -4,16 +4,23 @@ import (
 	"bytes"
 	"context"
 	"crypto/mldsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/juanfont/scavengers/internal/joinproto"
 	"github.com/juanfont/scavengers/internal/server/enrol"
+	"github.com/juanfont/scavengers/internal/update"
+	"github.com/juanfont/scavengers/internal/version"
 )
 
 type fakeStore map[string]enrol.Incarnation
@@ -62,7 +69,7 @@ func newEnv(nodes ...node) *env {
 		e.answered = append(e.answered, s)
 		return joinproto.ReportAnswer{AdminHold: true, AdminNote: "note " + s.Incarnation.NodeName, LivePods: []string{"uid-1"}}, nil
 	}
-	e.handler = Handler(e.store, e.status, answers, func(_ context.Context, s Seen) { e.reclaimed = append(e.reclaimed, s) })
+	e.handler = Handler(e.store, e.status, answers, func(_ context.Context, s Seen) { e.reclaimed = append(e.reclaimed, s) }, nil)
 	return e
 }
 
@@ -331,7 +338,7 @@ func TestReclaimCallback(t *testing.T) {
 		func(_ context.Context, s Seen) {
 			order = append(order, "reclaim")
 			e.reclaimed = append(e.reclaimed, s)
-		})
+		}, nil)
 
 	if rec := e.send(t, n, report(n.inc.NodeName, 1)); rec.Code != http.StatusOK {
 		t.Fatalf("code %d", rec.Code)
@@ -358,7 +365,7 @@ func TestReclaimCallback(t *testing.T) {
 func TestNilCallbacks(t *testing.T) {
 	n := newNode(t, "scav-a-1", enrol.StateActive)
 	e := newEnv(n)
-	e.handler = Handler(e.store, e.status, nil, nil)
+	e.handler = Handler(e.store, e.status, nil, nil, nil)
 	r := report(n.inc.NodeName, 1)
 	r.Reclaimed = []joinproto.PodRef{{Namespace: "team-a", Name: "job-x", UID: "uid-x"}}
 	rec := e.send(t, n, r)
@@ -377,7 +384,7 @@ func TestAnswerError(t *testing.T) {
 	e := newEnv(n)
 	e.handler = Handler(e.store, e.status, func(context.Context, Seen) (joinproto.ReportAnswer, error) {
 		return joinproto.ReportAnswer{}, errors.New("database is down")
-	}, nil)
+	}, nil, nil)
 	rec := e.send(t, n, report(n.inc.NodeName, 1))
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("code %d, want 500", rec.Code)
@@ -393,7 +400,7 @@ func TestAnswerError(t *testing.T) {
 func TestStoreErrorIsNotStored(t *testing.T) {
 	n := newNode(t, "scav-a-1", enrol.StateActive)
 	e := newEnv(n)
-	e.handler = Handler(failingStore{}, e.status, nil, nil)
+	e.handler = Handler(failingStore{}, e.status, nil, nil, nil)
 	if rec := e.send(t, n, report(n.inc.NodeName, 1)); rec.Code != http.StatusInternalServerError {
 		t.Fatalf("code %d, want 500", rec.Code)
 	}
@@ -667,7 +674,7 @@ func TestReclaimGetsRequestContext(t *testing.T) {
 	n := newNode(t, "scav-a-1", enrol.StateActive)
 	e := newEnv(n)
 	var got any
-	e.handler = Handler(e.store, e.status, nil, func(ctx context.Context, _ Seen) { got = ctx.Value(ctxKey{}) })
+	e.handler = Handler(e.store, e.status, nil, func(ctx context.Context, _ Seen) { got = ctx.Value(ctxKey{}) }, nil)
 	r := report(n.inc.NodeName, 1)
 	r.Reclaimed = []joinproto.PodRef{{Namespace: "team-a", Name: "job-x", UID: "uid-x"}}
 	b := body(t, r)
@@ -683,5 +690,129 @@ func TestReclaimGetsRequestContext(t *testing.T) {
 	}
 	if got != "request" {
 		t.Fatalf("onReclaim context value %v, want the request's", got)
+	}
+}
+
+func (e *env) fetch(t *testing.T, n node, path, signedPath string) *httptest.ResponseRecorder {
+	t.Helper()
+	b, err := json.Marshal(joinproto.ReleaseRequest{NodeName: n.inc.NodeName})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(b))
+	for k, v := range joinproto.Sign(n.priv, http.MethodPost, signedPath, b, time.Now()) {
+		req.Header[k] = v
+	}
+	rec := httptest.NewRecorder()
+	e.handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func (e *env) unsigned(path string, n node) *httptest.ResponseRecorder {
+	b, _ := json.Marshal(joinproto.ReleaseRequest{NodeName: n.inc.NodeName})
+	rec := httptest.NewRecorder()
+	e.handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, bytes.NewReader(b)))
+	return rec
+}
+
+func testRelease(t *testing.T) *Release {
+	t.Helper()
+	k, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("scav v0.2.0")
+	sig, err := k.Sign(nil, data, &mldsa.Options{Context: update.Context})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := NewRelease("v0.2.0", data, []byte(base64.StdEncoding.EncodeToString(sig)+"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rel
+}
+
+func TestReleaseServed(t *testing.T) {
+	n := newNode(t, "scav-a-1", enrol.StateActive)
+	pending := newNode(t, "scav-b-1", enrol.StatePending)
+	e := newEnv(n, pending)
+	rel := testRelease(t)
+	e.handler = Handler(e.store, e.status, nil, nil, rel)
+	sigPath := joinproto.ReleasePath + ".sig"
+
+	rec := e.fetch(t, n, joinproto.ReleasePath, joinproto.ReleasePath)
+	if rec.Code != http.StatusOK || rec.Body.String() != "scav v0.2.0" {
+		t.Fatalf("release: %d %q", rec.Code, rec.Body)
+	}
+	rec = e.fetch(t, n, sigPath, sigPath)
+	if rec.Code != http.StatusOK || rec.Body.String() != string(rel.Sig) {
+		t.Fatalf("signature: %d %q", rec.Code, rec.Body)
+	}
+
+	// Signed for another path, by a pending incarnation, or not at all.
+	for name, rec := range map[string]*httptest.ResponseRecorder{
+		"signed for the signature": e.fetch(t, n, joinproto.ReleasePath, sigPath),
+		"signed for a report":      e.fetch(t, n, joinproto.ReleasePath, joinproto.ReportPath),
+		"pending":                  e.fetch(t, pending, joinproto.ReleasePath, joinproto.ReleasePath),
+		"unsigned":                 e.unsigned(joinproto.ReleasePath, n),
+	} {
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s: %d %q, want 401", name, rec.Code, rec.Body)
+		}
+	}
+	req := httptest.NewRequest(http.MethodGet, joinproto.ReleasePath, nil)
+	get := httptest.NewRecorder()
+	e.handler.ServeHTTP(get, req)
+	if get.Code != http.StatusMethodNotAllowed {
+		t.Errorf("GET: %d", get.Code)
+	}
+
+	// A server that carries nothing.
+	e.handler = Handler(e.store, e.status, nil, nil, nil)
+	if rec := e.fetch(t, n, joinproto.ReleasePath, joinproto.ReleasePath); rec.Code != http.StatusNotFound {
+		t.Fatalf("no release: %d %q, want 404", rec.Code, rec.Body)
+	}
+}
+
+func TestNewReleaseChecksSignature(t *testing.T) {
+	rel := testRelease(t)
+	sum := sha256.Sum256(rel.Data)
+	if rel.SHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("sha256 %q", rel.SHA256)
+	}
+	for name, sig := range map[string]string{"empty": "", "short": "AAAA", "not base64": "!!"} {
+		if _, err := NewRelease("v0.2.0", []byte("x"), []byte(sig)); err == nil {
+			t.Errorf("%s signature accepted", name)
+		}
+	}
+	if _, err := NewRelease("v0.2.0", nil, rel.Sig); err == nil {
+		t.Error("empty file accepted")
+	}
+}
+
+func TestCarriedReleaseFromFile(t *testing.T) {
+	rel := testRelease(t)
+	p := filepath.Join(t.TempDir(), "scav")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.WriteFile(p, rel.Data, 0o755))
+	must(os.WriteFile(p+".sig", rel.Sig, 0o644))
+	got, err := CarriedRelease(p)
+	must(err)
+	if got.Version != version.String() || got.SHA256 != rel.SHA256 || string(got.Sig) != string(rel.Sig) {
+		t.Fatalf("release %s %s", got.Version, got.SHA256)
+	}
+	must(os.Remove(p + ".sig"))
+	if _, err := CarriedRelease(p); err == nil {
+		t.Fatal("a release without its .sig was served")
+	}
+	// A build without the release tags carries none.
+	if got, err := CarriedRelease(""); got != nil || err != nil {
+		t.Fatalf("CarriedRelease() = %v, %v", got, err)
 	}
 }

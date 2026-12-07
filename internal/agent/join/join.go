@@ -930,6 +930,44 @@ func SpecHook(path string) (string, error) {
 	return spec.Hooks.CreateRuntime[0].Path, nil
 }
 
+// SetSpecHook points the base spec at path to run hook, with the args
+// baseSpec gives it, and keeps the rest of the spec as it is. The file is
+// replaced atomically, so containerd never reads half of it. An update calls
+// it once the new hook is in place.
+func SetSpecHook(path, hook string) error {
+	if !filepath.IsAbs(hook) {
+		return fmt.Errorf("hook path %q must be absolute", hook)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var spec map[string]any
+	if err := json.Unmarshal(b, &spec); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	hooks, _ := spec["hooks"].(map[string]any)
+	cr, _ := hooks["createRuntime"].([]any)
+	if len(cr) != 1 {
+		return fmt.Errorf("%s runs no hook", path)
+	}
+	h, _ := cr[0].(map[string]any)
+	if h == nil {
+		return fmt.Errorf("%s runs no hook", path)
+	}
+	h["path"] = hook
+	if filepath.Base(hook) == HookName {
+		h["args"] = []any{HookName}
+	} else {
+		h["args"] = []any{"scav", "hook"}
+	}
+	out, err := json.MarshalIndent(spec, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWrite(path, append(out, '\n'), 0o644)
+}
+
 // cniConfig is the island network: a local bridge on the incarnation's pod
 // range, as in spike/net.
 func cniConfig(podCIDR string) []byte {

@@ -21,10 +21,15 @@
 // within that window before containerd dies is unknown to the fallback;
 // verification then sees its process on the card and the reclaim fails
 // closed, holding the machine with verify-failed.
+//
+// An update from the server ends Run with ErrUpdated once the new scav, its
+// hook and the base spec are in place. The gate shuts with the process: the
+// hook refuses every start while no agent answers its socket.
 package daemon
 
 import (
 	"context"
+	"crypto/mldsa"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -59,6 +64,7 @@ import (
 	"github.com/juanfont/scavengers/internal/agent/state"
 	"github.com/juanfont/scavengers/internal/agent/statelock"
 	"github.com/juanfont/scavengers/internal/joinproto"
+	"github.com/juanfont/scavengers/internal/version"
 )
 
 // OwnerGroup is the group that may use the owner socket.
@@ -139,6 +145,18 @@ type Config struct {
 	// Cooldown is the quiet time after the owner leaves, default
 	// machine.Cooldown.
 	Cooldown time.Duration
+
+	// Updates. Version is the running scav's, default version.String().
+	// ReleasePub checks a release's signature; nil refuses every update.
+	// Exe is the scav an update replaces, default join.ScavPath.
+	// UpdateRetry is the wait after a failed update, default 10 min.
+	// InstallCarried has the new scav extract its k3s and hook and returns
+	// the hook's path, default running it as scav install-carried.
+	Version        string
+	ReleasePub     *mldsa.PublicKey
+	Exe            string
+	UpdateRetry    time.Duration
+	InstallCarried func(ctx context.Context, exe, binDir string) (string, error)
 }
 
 func (c Config) withDefaults() Config {
@@ -170,6 +188,13 @@ func (c Config) withDefaults() Config {
 	def(&c.ReportInterval, 5*time.Second)
 	def(&c.UnreconciledAfter, 5*time.Minute)
 	def(&c.Cooldown, machine.Cooldown)
+	def(&c.UpdateRetry, 10*time.Minute)
+	if c.Version == "" {
+		c.Version = version.String()
+	}
+	if c.InstallCarried == nil {
+		c.InstallCarried = installCarried
+	}
 	dir := filepath.Dir(c.StatePath)
 	str := func(v *string, d string) {
 		if *v == "" {
@@ -185,6 +210,7 @@ func (c Config) withDefaults() Config {
 	}
 	str(&c.BinDir, filepath.Join(dir, "bin"))
 	str(&c.BaseSpec, join.BaseSpecPath)
+	str(&c.Exe, join.ScavPath)
 	str(&c.ForwardAddr, dnat.ForwardAddr)
 	str(&c.ResolvConf, podns.ResolvConfPath)
 	if c.PodNSPort == 0 {
@@ -235,6 +261,9 @@ type daemon struct {
 	// start is when Run began, the reference for unreconciled-work until
 	// the server first answers.
 	start time.Time
+
+	// offers holds the server's latest update offer for the updater.
+	offers chan joinproto.AgentUpdate
 }
 
 // Run runs the agent until ctx is done, or a socket server fails.
@@ -268,7 +297,7 @@ func Run(ctx context.Context, c Config) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	g := gate.New()
-	d := &daemon{cfg: c, ctx: ctx, g: g, rt: rt, start: c.Clock()}
+	d := &daemon{cfg: c, ctx: ctx, g: g, rt: rt, start: c.Clock(), offers: make(chan joinproto.AgentUpdate, 1)}
 	m, err := machine.New(c.StatePath, g, c.Clock,
 		machine.WithCooldown(c.Cooldown), machine.WithOrphans(d.killOrphans))
 	if err != nil {
@@ -349,14 +378,16 @@ func Run(ctx context.Context, c Config) error {
 	// opens: the hook refuses tenants until then. The reporter starts with
 	// them; a reclaim before this point reports nothing. Run stops it all
 	// before it returns.
+	updated := make(chan struct{})
 	if isJoined {
 		wg.Go(d.startPodFW(jst))
 		wg.Go(d.startPodNS(jst))
-		j := startJoined(ctx, c, jst, d.snapshot, d.checkCarried)
+		j := startJoined(ctx, c, jst, d.snapshot, d.checkCarried, d.afterK3s)
 		var answers <-chan joinproto.ReportAnswer
 		if j.rep != nil {
 			d.reporter.Store(j.rep)
 			answers = j.rep.Answers()
+			wg.Go(func() { d.updater(j.fetch, updated) })
 		}
 		wg.Go(func() { j.run(ctx) })
 		wg.Go(func() { d.answers(answers) })
@@ -369,6 +400,8 @@ func Run(ctx context.Context, c Config) error {
 	var runErr error
 	select {
 	case <-ctx.Done():
+	case <-updated:
+		runErr = ErrUpdated
 	case runErr = <-errc:
 		if runErr == nil {
 			runErr = errors.New("socket server stopped")

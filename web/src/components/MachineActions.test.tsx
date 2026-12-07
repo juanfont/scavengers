@@ -14,6 +14,7 @@ const machine: Machine = {
   node_name: 'scav-aaaabbbb-1',
   admin_hold: false,
   admin_note: '',
+  desired_version: '',
 }
 
 function actions(overrides: Partial<Parameters<typeof MachineActions>[0]> = {}) {
@@ -24,6 +25,7 @@ function actions(overrides: Partial<Parameters<typeof MachineActions>[0]> = {}) 
     retire: vi.fn().mockResolvedValue(undefined),
     hold: vi.fn().mockResolvedValue(undefined),
     release: vi.fn().mockResolvedValue(undefined),
+    update: vi.fn().mockResolvedValue(undefined),
     newToken: vi.fn().mockResolvedValue('scav_newtoken'),
     onToken: vi.fn(),
     onChanged: vi.fn(),
@@ -40,6 +42,7 @@ describe('MachineActions', () => {
     expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Hold' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Release' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Update' })).not.toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: 'New join token' }))
     expect(p.newToken).toHaveBeenCalledWith('aaaabbbb')
     expect(p.onToken).toHaveBeenCalledWith('aaaabbbb', 'scav_newtoken')
@@ -92,5 +95,23 @@ describe('MachineActions', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Release machine' }))
     expect(p.release).toHaveBeenCalledWith('aaaabbbb')
     expect(p.onChanged).toHaveBeenCalled()
+  })
+
+  it('updates an active machine only after the admin confirms', async () => {
+    const p = actions({ admin: true, machine: { ...machine, state: 'active' } })
+    await userEvent.click(screen.getByRole('button', { name: 'Update' }))
+    expect(await screen.findByText('Update machine aaaabbbb?')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(p.update).not.toHaveBeenCalled()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Update' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Update machine' }))
+    expect(p.update).toHaveBeenCalledWith('aaaabbbb')
+    expect(p.onChanged).toHaveBeenCalled()
+  })
+
+  it('offers no update before the machine is active', () => {
+    actions({ admin: true })
+    expect(screen.queryByRole('button', { name: 'Update' })).not.toBeInTheDocument()
   })
 })

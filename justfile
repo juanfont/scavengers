@@ -28,7 +28,7 @@ release version="dev": fetch
     set -euo pipefail
     ldflags="-X github.com/juanfont/scavengers/internal/version.Version={{version}}"
     b=deploy/bundle
-    rm -f $b/scav $b/scav-hook $b/built.go $b/built_agent.go
+    rm -f $b/scav $b/scav.sig $b/scav-hook $b/built.go $b/built_agent.go
     (cd web && npm ci && npm run build)
     CGO_ENABLED=0 go build -ldflags "$ldflags" -o $b/scav-hook ./cmd/scav-hook
     printf '//go:build release\n\npackage bundle\n\nconst HookSHA256 = "%s"\n' \
@@ -36,8 +36,10 @@ release version="dev": fetch
     go build -tags release -ldflags "$ldflags" -o scav ./cmd/scav
     ./scav version --bundle
     cp scav $b/scav
-    printf '//go:build release && withagent\n\npackage bundle\n\nconst ScavSHA256 = "%s"\n' \
-        "$(sha256sum $b/scav | cut -d' ' -f1)" > $b/built_agent.go
+    # Agents update only to a signed scav. Without $b/scav.sig the server
+    # carries scav but never offers it.
+    printf '//go:build release && withagent\n\npackage bundle\n\nconst ScavSHA256 = "%s"\n\nconst ScavSig = "%s"\n' \
+        "$(sha256sum $b/scav | cut -d' ' -f1)" "$(tr -d '\n' < $b/scav.sig 2>/dev/null || true)" > $b/built_agent.go
     go build -tags release,withagent -ldflags "$ldflags" -o scav-server ./cmd/scav-server
     ./scav-server version --bundle
     go test -tags release,withagent ./deploy/bundle/

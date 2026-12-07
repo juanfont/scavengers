@@ -237,6 +237,10 @@ func (a *App) registerRoutes() {
 		a.sessionMiddleware.RequireAuth(a.HoldMachineHandler)).Methods("POST")
 	a.router.HandleFunc("/api/machines/{id}/release",
 		a.sessionMiddleware.RequireAuth(a.ReleaseMachineHandler)).Methods("POST")
+	a.router.HandleFunc("/api/machines/{id}/update",
+		a.sessionMiddleware.RequireAuth(a.UpdateMachineHandler)).Methods("POST")
+	a.router.HandleFunc("/api/machines/update",
+		a.sessionMiddleware.RequireAuth(a.UpdateAllMachinesHandler)).Methods("POST")
 	a.router.HandleFunc(joinproto.CLIConfigPath, a.CLIConfigHandler).Methods("GET")
 	a.router.HandleFunc("/api/enrol", a.EnrolHandler).Methods("POST")
 	// /api/leave needs no session either: it must be signed by the key of the

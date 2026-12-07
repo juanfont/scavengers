@@ -36,6 +36,12 @@ var schemaUpdates = []squibble.UpdateRule{
 )`,
 		),
 	},
+	{
+		// The scav version each machine should run. None is asked for.
+		Source: "f3795829b623326ca9587701abef08e48b55f91a977038be1069476c4f6ffb59",
+		Target: "9d9a9ec39db188fbec317a2fe5900e89ebfd89bbda01e427d0f6accdd310eac1",
+		Apply:  squibble.Exec(`ALTER TABLE machines ADD COLUMN desired_version TEXT NOT NULL DEFAULT ''`),
+	},
 }
 
 func New(path string) (*Database, error) {

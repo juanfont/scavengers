@@ -20,12 +20,24 @@ import (
 
 // carried extracts the scav-hook this build carries, and its k3s unless K3s
 // is set, then checks the hook the base spec runs is there. Extracting checks
-// the hash of a file already there. Any error means k3s must not start.
+// the hash of a file already there. A base spec that runs another version's
+// carried hook is pointed at this one's. Any error means k3s must not start.
 // Once K3s is set it is not changed again.
 func (c *Config) carried() error {
 	if c.HookFile != nil {
-		if _, err := extract.Install(c.BinDir, *c.HookFile); err != nil {
+		own, err := extract.Install(c.BinDir, *c.HookFile)
+		if err != nil {
 			return fmt.Errorf("scav-hook: %w, refusing to start k3s", err)
+		}
+		hook, err := join.SpecHook(c.BaseSpec)
+		if err != nil {
+			return fmt.Errorf("base spec: %w, refusing to start k3s", err)
+		}
+		if hook != own && c.carriedHook(hook) {
+			if err := join.SetSpecHook(c.BaseSpec, own); err != nil {
+				return fmt.Errorf("base spec runs %s, pointing it at %s: %w, refusing to start k3s", hook, own, err)
+			}
+			log.Printf("base spec ran %s, now this version's %s", hook, own)
 		}
 	}
 	if c.K3s == "" {

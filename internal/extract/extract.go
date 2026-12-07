@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -102,11 +103,16 @@ func Install(dir string, f bundle.File) (string, error) {
 	return path, nil
 }
 
-// Prune removes every version directory in dir except keep. keep is never
-// removed, even if it is missing. Entries that are not directories are left.
-func Prune(dir, keep string) error {
-	if err := safeElem(keep); err != nil {
-		return fmt.Errorf("keep: %w", err)
+// Prune removes every version directory in dir except those in keep. Entries
+// that are not directories are left.
+func Prune(dir string, keep ...string) error {
+	if len(keep) == 0 {
+		return errors.New("keep: no version given")
+	}
+	for _, k := range keep {
+		if err := safeElem(k); err != nil {
+			return fmt.Errorf("keep: %w", err)
+		}
 	}
 	ents, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -116,7 +122,7 @@ func Prune(dir, keep string) error {
 		return err
 	}
 	for _, e := range ents {
-		if e.Name() == keep || !e.IsDir() {
+		if slices.Contains(keep, e.Name()) || !e.IsDir() {
 			continue
 		}
 		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {

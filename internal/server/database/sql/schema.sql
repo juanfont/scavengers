@@ -93,7 +93,9 @@ CREATE TABLE IF NOT EXISTS machines (
     retired_at DATETIME,
     team TEXT NOT NULL DEFAULT '',
     -- An admin hold keeps the machine from lending. NULL means no hold.
-    admin_hold_note TEXT
+    admin_hold_note TEXT,
+    -- The scav version an admin asked the machine to run. Empty means none.
+    desired_version TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_machines_owner ON machines(owner_email);

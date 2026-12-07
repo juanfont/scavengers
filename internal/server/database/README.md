@@ -24,8 +24,8 @@ declared there for that reason.
 
 ## Changing the schema
 
-Deployed databases hold data, so every change needs an update rule. Two exist, for
-the machine team and for admin holds.
+Deployed databases hold data, so every change needs an update rule. Three exist, for
+the machine team, for admin holds and for the scav version a machine should run.
 
 1. Copy `sql/schema.sql` as it is now to `testdata/schema_before_<change>.sql`. That
    snapshot is the previous schema, the `Source` of the new rule.

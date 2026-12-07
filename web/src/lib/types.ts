@@ -168,6 +168,9 @@ export interface Machine {
   // admin_hold is set while an admin holds the machine, admin_note says why.
   admin_hold: boolean
   admin_note: string
+  // desired_version is the scav version an admin asked the machine to run,
+  // empty when none was asked for.
+  desired_version: string
   // The rest comes with the machine list, from the controller's last pass.
   // phase is the agent's last reported phase, empty without a report.
   phase?: string

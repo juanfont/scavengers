@@ -25,10 +25,11 @@ import (
 )
 
 // The server tests run in this order on one topology, each building on the
-// one before: join, replay, reclaim, leave, reconnect after retirement, and
-// the donor's own Tailscale checked across all of it. The check that the API
-// server is off the network comes last. Run first, it delayed the donor's
-// tailnet reaching its peer past the two minutes snapshotDonor allows.
+// one before: join, replay, reclaim, update, leave, reconnect after
+// retirement, and the donor's own Tailscale checked across all of it. The
+// check that the API server is off the network comes last. Run first, it
+// delayed the donor's tailnet reaching its peer past the two minutes
+// snapshotDonor allows.
 
 const (
 	labelMachine  = "node-restriction.kubernetes.io/scav-machine"
@@ -715,6 +716,139 @@ func agentTenants() ([]string, error) {
 		return nil, err
 	}
 	return strings.Fields(out), nil
+}
+
+// ansi matches the colour codes in scav-server's console log.
+var ansi = regexp.MustCompile("\x1b\\[[0-9;]*m")
+
+// borrowerPod crash loops on the machine, so kubelet keeps starting its
+// container, also while the agent updates.
+const borrowerPod = "borrower"
+
+// TestAgentUpdates checks machine update: the agent fetches the scav the
+// server carries, checks it and starts again on it. While it restarts no
+// start is admitted, and every container that ran was admitted by a hook.
+func TestAgentUpdates(t *testing.T) {
+	tp := beginServer(t, "TestJoinApproveRun")
+	defer tp.done(t)
+
+	if out, err := AgentExec(scavBin, "version"); err != nil || strings.TrimSpace(out) != oldVersion {
+		t.Fatalf("scav version before the update: %q, %v, want %s", out, err, oldVersion)
+	}
+	// Lending, so the hook admits while the gate is open. A missing state
+	// file starts the agent lending, as in TestLeave.
+	must(t, StopJoinedAgent())
+	if _, err := AgentExec("rm", "-f", stateFile); err != nil {
+		t.Fatal(err)
+	}
+	must(t, StartJoinedAgent())
+	if err := waitFor(30*time.Second, 500*time.Millisecond, func() bool {
+		out, err := AgentExec(scavBin, "status")
+		return err == nil && strings.Contains(out, "lending")
+	}); err != nil {
+		out, _ := AgentExec(scavBin, "status")
+		t.Fatalf("agent not lending: %s", out)
+	}
+	if _, err := SrvKubectl("-n", tenantNS, "delete", "pod", "--all", "--grace-period=0", "--force", "--wait"); err != nil {
+		t.Fatal(err)
+	}
+	mark, err := AgentLogMark("update")
+	must(t, err)
+	since := time.Now()
+	must(t, SrvKubectlApply(fmt.Sprintf(`apiVersion: v1
+kind: Pod
+metadata: {name: %s, namespace: %s}
+spec:
+  nodeName: %s
+  restartPolicy: Always
+  securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}
+  dnsPolicy: Default
+  terminationGracePeriodSeconds: 1
+  containers:
+  - name: main
+    image: busybox:1.37
+    imagePullPolicy: IfNotPresent
+    securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+    command: ["sh", "-c", "sleep 3; exit 1"]
+`, borrowerPod, tenantNS, tp.nodeName)))
+	defer func() {
+		_, _ = SrvKubectl("-n", tenantNS, "delete", "pod", borrowerPod, "--grace-period=0", "--force", "--wait")
+	}()
+	admitted := regexp.MustCompile(`hook: admitted \S+ ` + tenantNS + `/` + borrowerPod)
+	if err := waitFor(2*time.Minute, time.Second, func() bool {
+		return admitted.MatchString(AgentLogSinceMark(mark))
+	}); err != nil {
+		desc, _ := SrvKubectl("-n", tenantNS, "describe", "pod", borrowerPod)
+		t.Fatalf("the borrower never started before the update:\n%s", desc)
+	}
+
+	out, _, err := ScavServer("machine", "update", tp.machineID)
+	must(t, err)
+	if want := "machine " + tp.machineID + " will update to " + newVersion + "\n"; out != want {
+		t.Fatalf("machine update said %q, want %q", out, want)
+	}
+	asked := time.Now()
+	const exited = "scav agent: updated, exiting 75"
+	var log string
+	if err := waitFor(3*time.Minute, time.Second, func() bool {
+		log = AgentLogSinceMark(mark)
+		i := strings.Index(log, exited)
+		return i >= 0 && strings.Contains(log[i:], "agent started")
+	}); err != nil {
+		t.Fatalf("the agent did not update and start again:\n%s", log)
+	}
+	t.Logf("the agent started again on the new scav %v after machine update", time.Since(asked).Round(time.Millisecond))
+	if out, err := AgentExec(scavBin, "version"); err != nil || strings.TrimSpace(out) != newVersion {
+		t.Fatalf("scav version after the update: %q, %v, want %s", out, err, newVersion)
+	}
+	if err := waitFor(time.Minute, time.Second, func() bool {
+		l := ansi.ReplaceAllString(ServerLogTail(400), "")
+		return strings.Contains(l, "Agent runs a new version") && strings.Contains(l, "to="+newVersion)
+	}); err != nil {
+		t.Fatalf("the server never saw the agent report %s:\n%s", newVersion, ServerLogTail(40))
+	}
+
+	// From the old agent's exit to the new one's start nothing is admitted.
+	i := strings.Index(log, exited)
+	j := i + strings.Index(log[i:], "agent started")
+	if gap := log[i:j]; strings.Contains(gap, "hook: admitted") {
+		t.Fatalf("a start was admitted while the agent restarted:\n%s", gap)
+	}
+	// kubelet starts the borrower again once k3s is back: the new agent
+	// admits or refuses it.
+	decided := regexp.MustCompile(`hook: (admitted|refused) \S+ ` + tenantNS + `/` + borrowerPod)
+	if err := waitFor(3*time.Minute, time.Second, func() bool {
+		log = AgentLogSinceMark(mark)
+		j := strings.Index(log, exited)
+		return decided.MatchString(log[j+strings.Index(log[j:], "agent started"):])
+	}); err != nil {
+		desc, _ := SrvKubectl("-n", tenantNS, "describe", "pod", borrowerPod)
+		t.Fatalf("no start of the borrower reached the new agent's hook:\n%s\n%s", log, desc)
+	}
+	// Every container that ran since the mark was admitted by a hook.
+	started := startedAfter(AgentExec, since)
+	if len(started) == 0 {
+		t.Fatal("no tenant container ran, so the test proves nothing")
+	}
+	log = AgentLogSinceMark(mark)
+	for _, c := range started {
+		id := strings.Fields(c)[0]
+		if !strings.Contains(log, "hook: admitted "+id) {
+			t.Fatalf("container %s ran without a hook admitting it:\n%s", c, log)
+		}
+	}
+	t.Logf("%d borrower starts since the mark, each admitted by a hook", len(started))
+
+	// The next start keeps scav.old until k3s runs, then drops it.
+	if err := waitFor(2*time.Minute, time.Second, func() bool {
+		_, err := AgentExec("test", "-e", scavBin+".old")
+		return err != nil
+	}); err != nil {
+		t.Fatalf("%s.old still there after the agent started k3s", scavBin)
+	}
+	if out, err := AgentExec(scavBin, "status"); err != nil {
+		t.Fatalf("scav status after the update: %v %s", err, out)
+	}
 }
 
 func TestLeave(t *testing.T) {

@@ -15,6 +15,7 @@ import (
 	"github.com/juanfont/scavengers/internal/server/controller"
 	"github.com/juanfont/scavengers/internal/server/enrol"
 	"github.com/juanfont/scavengers/internal/server/types"
+	"github.com/juanfont/scavengers/internal/version"
 )
 
 const (
@@ -204,6 +205,65 @@ func (a *App) setAdminHold(w http.ResponseWriter, r *http.Request, note string, 
 		return
 	}
 	writeJSON(w, http.StatusOK, m)
+}
+
+// UpdateMachineHandler serves POST /api/machines/{id}/update for an admin in
+// admin mode. The machine's agent updates to the scav this server carries,
+// this build's version, on its next report.
+func (a *App) UpdateMachineHandler(w http.ResponseWriter, r *http.Request) {
+	if !a.inAdminMode(r) {
+		http.Error(w, "admin mode required", http.StatusForbidden)
+		return
+	}
+	machineID := mux.Vars(r)["id"]
+	v := version.String()
+	err := a.enrol.SetDesiredVersion(r.Context(), machineID, v)
+	if errors.Is(err, enrol.ErrNotFound) {
+		http.Error(w, "no such machine", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		a.logger.Error().Err(err).Str("machine", machineID).Msg("Setting the version a machine runs")
+		http.Error(w, "could not ask for the update", http.StatusInternalServerError)
+		return
+	}
+	a.auditUpdate(r, machineID, v)
+	m, err := a.enrol.Machine(r.Context(), machineID)
+	if err != nil {
+		a.logger.Error().Err(err).Str("machine", machineID).Msg("Looking up machine")
+		http.Error(w, "update asked for, but the machine could not be read", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, m)
+}
+
+// UpdateAllMachinesHandler serves POST /api/machines/update for an admin in
+// admin mode: every machine that is not retired updates as
+// UpdateMachineHandler says.
+func (a *App) UpdateAllMachinesHandler(w http.ResponseWriter, r *http.Request) {
+	if !a.inAdminMode(r) {
+		http.Error(w, "admin mode required", http.StatusForbidden)
+		return
+	}
+	v := version.String()
+	n, err := a.enrol.SetDesiredVersionAll(r.Context(), v)
+	if err != nil {
+		a.logger.Error().Err(err).Msg("Setting the version every machine runs")
+		http.Error(w, "could not ask for the update", http.StatusInternalServerError)
+		return
+	}
+	a.auditUpdate(r, "all", v)
+	writeJSON(w, http.StatusOK, map[string]any{"version": v, "machines": n})
+}
+
+func (a *App) auditUpdate(r *http.Request, resource, v string) {
+	entry := auth.NewAuditLogWithContext(r.Context(), "machine.update", "machine", resource).
+		WithChanges(map[string]interface{}{"version": v}).
+		WithIPAddress(clientip.FromRequest(r)).
+		WithUserAgent(r.UserAgent())
+	if err := a.db.CreateAuditLog(r.Context(), entry); err != nil {
+		a.logger.Error().Err(err).Msg("Writing audit log")
+	}
 }
 
 // userInTeam reports whether user may put a machine in team. It says yes to

@@ -13,6 +13,7 @@ const machine: Machine = {
   node_name: 'scav-aaaabbbb-1',
   admin_hold: false,
   admin_note: '',
+  desired_version: '',
   phase: 'lending',
   holds: [],
   last_report: '2026-12-06T12:00:05Z',

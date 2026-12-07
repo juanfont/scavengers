@@ -25,6 +25,7 @@ interface MachineActionsProps {
   retire: (id: string) => Promise<unknown>
   hold: (id: string, note: string) => Promise<unknown>
   release: (id: string) => Promise<unknown>
+  update: (id: string) => Promise<unknown>
   newToken: (id: string) => Promise<string>
   // onToken gets a new join token, to show once.
   onToken: (id: string, token: string) => void
@@ -32,7 +33,8 @@ interface MachineActionsProps {
 }
 
 // MachineActions are the buttons on one machine's row. The owner and admins
-// get a new join token; admins also approve, hold, release and retire.
+// get a new join token; admins also approve, hold, release, update and
+// retire.
 export function MachineActions({
   machine,
   admin,
@@ -40,6 +42,7 @@ export function MachineActions({
   retire,
   hold,
   release,
+  update,
   newToken,
   onToken,
   onChanged,
@@ -151,6 +154,39 @@ export function MachineActions({
                 }
               >
                 Release machine
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      )}
+      {admin && machine.state === 'active' && (
+        <AlertDialog>
+          <AlertDialogTrigger asChild>
+            <Button size="sm" variant="outline" disabled={busy !== null}>
+              {spin('update')}
+              Update
+            </Button>
+          </AlertDialogTrigger>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Update machine {machine.id}?</AlertDialogTitle>
+              <AlertDialogDescription>
+                Its agent fetches the scav this server carries on its next report, checks the signature and starts
+                again on it. Nothing starts on the machine while it restarts.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>Cancel</AlertDialogCancel>
+              <AlertDialogAction
+                onClick={() =>
+                  act('update', async () => {
+                    await update(machine.id)
+                    toast.success(`Updating ${machine.id}`)
+                    onChanged()
+                  })
+                }
+              >
+                Update machine
               </AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>

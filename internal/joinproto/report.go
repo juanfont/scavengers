@@ -4,6 +4,24 @@ package joinproto
 // as in sign.go, with the incarnation key.
 const ReportPath = "/v1/report"
 
+// ReleasePath is where an agent fetches the scav the server carries, and
+// ReleasePath + ".sig" its signature. The request is a POST of a
+// ReleaseRequest, signed as a report is.
+const ReleasePath = "/v1/release/scav"
+
+// ReleaseRequest names the node asking for the release, so the server knows
+// whose key signed it.
+type ReleaseRequest struct {
+	NodeName string `json:"node_name"`
+}
+
+// AgentUpdate is a scav the server asks the agent to run instead of its own:
+// its version and the hex SHA-256 of the file at ReleasePath.
+type AgentUpdate struct {
+	Version string `json:"version"`
+	SHA256  string `json:"sha256"`
+}
+
 // AgentAPIPort is the port of the agent API on the server's tailnet node.
 const AgentAPIPort = 7443
 
@@ -42,4 +60,7 @@ type ReportAnswer struct {
 	// could not list them, and empty when no pods are bound. Do not add
 	// omitempty: the two cases must stay apart on the wire.
 	LivePods []string `json:"live_pods"`
+	// Update is set when an admin asked the machine to update and the server
+	// carries a newer scav than the report's.
+	Update *AgentUpdate `json:"update,omitempty"`
 }

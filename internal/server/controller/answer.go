@@ -13,6 +13,7 @@ import (
 	"github.com/juanfont/scavengers/internal/joinproto"
 	"github.com/juanfont/scavengers/internal/server/agentapi"
 	"github.com/juanfont/scavengers/internal/server/enrol"
+	"github.com/juanfont/scavengers/internal/version"
 )
 
 // livePodsTimeout bounds the pod list behind each answer.
@@ -25,22 +26,28 @@ type MachineReader interface {
 
 // Answers answers each report with the machine's admin hold and the pods
 // bound to its node. A machine that cannot be read is an error, so an admin
-// hold is never answered as cleared by mistake.
+// hold is never answered as cleared by mistake. When an admin asked the
+// machine to run rel's version and the report is from an older one, the
+// answer offers rel. rel may be nil.
 //
 // The pods come from a direct List with a field selector on spec.nodeName,
 // across all namespaces, bounded by livePodsTimeout. A pod informer would
 // hold every pod in the cluster to answer one node, every 5 s per agent.
-func Answers(store MachineReader, kube kubernetes.Interface) agentapi.AnswerFunc {
+func Answers(store MachineReader, kube kubernetes.Interface, rel *agentapi.Release) agentapi.AnswerFunc {
 	return func(ctx context.Context, seen agentapi.Seen) (joinproto.ReportAnswer, error) {
 		m, err := store.Machine(ctx, seen.Incarnation.MachineID)
 		if err != nil {
 			return joinproto.ReportAnswer{}, fmt.Errorf("reading machine %s: %w", seen.Incarnation.MachineID, err)
 		}
-		return joinproto.ReportAnswer{
+		ans := joinproto.ReportAnswer{
 			AdminHold: m.AdminHold,
 			AdminNote: m.AdminNote,
 			LivePods:  livePods(ctx, kube, seen.Incarnation.NodeName),
-		}, nil
+		}
+		if rel != nil && m.DesiredVersion == rel.Version && version.Compare(rel.Version, seen.Report.Version) > 0 {
+			ans.Update = &joinproto.AgentUpdate{Version: rel.Version, SHA256: rel.SHA256}
+		}
+		return ans, nil
 	}
 }
 

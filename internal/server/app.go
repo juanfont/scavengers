@@ -247,8 +247,15 @@ func (a *App) Run(ctx context.Context) (err error) {
 		// The global hold lives in the database, so it outlasts a restart.
 		HoldFunc: store.GlobalHold,
 	}
-	agentAPI := agentapi.Handler(store, a.status, controller.Answers(store, a.deps.Kube),
-		controller.OnReclaim(a.deps.Kube, a.config.TeamNames()))
+	rel, err := agentapi.CarriedRelease(a.config.AgentRelease)
+	if err != nil {
+		return fmt.Errorf("agent release: %w", err)
+	}
+	if rel != nil {
+		log.Info().Str("version", rel.Version).Msg("Carrying scav for agents to update to")
+	}
+	agentAPI := agentapi.Handler(store, a.status, controller.Answers(store, a.deps.Kube, rel),
+		controller.OnReclaim(a.deps.Kube, a.config.TeamNames()), rel)
 
 	router := mux.NewRouter()
 	apiApp, err := a.routes(ctx, router, store)

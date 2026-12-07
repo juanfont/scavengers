@@ -1594,3 +1594,69 @@ func TestCheckResponseLimits(t *testing.T) {
 		}
 	}
 }
+
+// An update rewrites the base spec and leaves scav.old next to scav. leave
+// removes both.
+func TestLeaveAfterUpdate(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, _ := options(t, root, srv)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetSpecHook(filepath.Join(root, BaseSpecPath), "/var/lib/scav/bin/v0.2.0/scav-hook"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ScavPath+".old"), []byte("old scav"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	kept, err := Leave(context.Background(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(kept) != 0 {
+		t.Errorf("kept = %v", kept)
+	}
+	for _, p := range []string{BaseSpecPath, ScavPath, ScavPath + ".old", filepath.Dir(ScavPath)} {
+		if _, err := os.Lstat(filepath.Join(root, p)); !os.IsNotExist(err) {
+			t.Errorf("%s still there: %v", p, err)
+		}
+	}
+}
+
+func TestSetSpecHook(t *testing.T) {
+	spec, err := baseSpec("/var/lib/scav/bin/v0.1.0/scav-hook")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(t.TempDir(), "base-spec.json")
+	if err := os.WriteFile(p, spec, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetSpecHook(p, "/var/lib/scav/bin/v0.2.0/scav-hook"); err != nil {
+		t.Fatal(err)
+	}
+	want, err := baseSpec("/var/lib/scav/bin/v0.2.0/scav-hook")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(p); string(got) != string(want) {
+		t.Fatalf("rewritten spec differs from a fresh one:\n%s", got)
+	}
+	if err := SetSpecHook(p, "/usr/local/bin/scav"); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(p)
+	if !strings.Contains(string(b), `"scav",`) || !strings.Contains(string(b), `"hook"`) {
+		t.Fatalf("scav as the hook runs without scav hook:\n%s", b)
+	}
+	if err := SetSpecHook(p, "relative/scav-hook"); err == nil {
+		t.Fatal("a relative hook path was accepted")
+	}
+	if err := os.WriteFile(p, []byte(`{"hooks":{}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetSpecHook(p, "/var/lib/scav/bin/v0.2.0/scav-hook"); err == nil {
+		t.Fatal("a spec with no hook was given one")
+	}
+}

@@ -13,7 +13,8 @@ import (
 )
 
 var serveFlags struct {
-	configPath string
+	configPath   string
+	agentRelease string
 }
 
 var serveCmd = &cobra.Command{
@@ -26,6 +27,8 @@ var serveCmd = &cobra.Command{
 
 func init() {
 	serveCmd.Flags().StringVarP(&serveFlags.configPath, "config", "c", "", "Path to config file")
+	serveCmd.Flags().StringVar(&serveFlags.agentRelease, "agent-release", "", "Serve agents this scav and its .sig instead of the one this build carries. For tests only")
+	serveCmd.Flags().MarkHidden("agent-release")
 }
 
 func runServe(cmd *cobra.Command, args []string) error {
@@ -41,6 +44,8 @@ func runServe(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+
+	config.AgentRelease = serveFlags.agentRelease
 
 	// Before anything verifies TLS, as Go reads the system roots only once.
 	if err := trustTailnetCA(config.Tailnet.CAFile, config.DataDir); err != nil {

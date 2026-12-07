@@ -113,6 +113,9 @@ type Machine struct {
 	// the reason. The hold applies to whichever install is active.
 	AdminHold bool   `db:"admin_hold" json:"admin_hold"`
 	AdminNote string `db:"admin_note" json:"admin_note"`
+	// DesiredVersion is the scav version an admin asked the machine to run,
+	// empty when none was asked for.
+	DesiredVersion string `db:"desired_version" json:"desired_version"`
 }
 
 func New(db *sqlx.DB, cfg Config) *Store {
@@ -243,6 +246,33 @@ func (s *Store) SetAdminHold(ctx context.Context, machineID, note string, on boo
 	return nil
 }
 
+// SetDesiredVersion asks a machine that is not retired to run scav version
+// ver. ErrNotFound means no such machine, or a retired one.
+func (s *Store) SetDesiredVersion(ctx context.Context, machineID, ver string) error {
+	res, err := s.db.ExecContext(ctx,
+		"UPDATE machines SET desired_version = ? WHERE id = ? AND retired_at IS NULL", ver, machineID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetDesiredVersionAll asks every machine that is not retired to run scav
+// version ver, and returns how many it asked.
+func (s *Store) SetDesiredVersionAll(ctx context.Context, ver string) (int64, error) {
+	res, err := s.db.ExecContext(ctx,
+		"UPDATE machines SET desired_version = ? WHERE retired_at IS NULL", ver)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 const settingGlobalHold = "global_hold"
 
 // GlobalHold reports whether every team queue is held. With no setting stored
@@ -325,7 +355,8 @@ func (s *Store) insertToken(ctx context.Context, tx *sqlx.Tx, machineID string) 
 const machineSelect = `
 	SELECT m.id, m.owner_email, m.class, m.team, m.created_at, m.retired_at,
 		COALESCE(i.state, '') AS state, COALESCE(i.node_name, '') AS node_name,
-		m.admin_hold_note IS NOT NULL AS admin_hold, COALESCE(m.admin_hold_note, '') AS admin_note
+		m.admin_hold_note IS NOT NULL AS admin_hold, COALESCE(m.admin_hold_note, '') AS admin_note,
+		m.desired_version
 	FROM machines m LEFT JOIN incarnations i ON i.machine_id = m.id
 		AND i.seq = (SELECT MAX(seq) FROM incarnations WHERE machine_id = m.id)`
 

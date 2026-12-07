@@ -95,6 +95,13 @@ They run in order on one topology and each needs the ones before it:
   starts the k3s agent. It drops every TCP connection to the server except
   the portal and Headscale's ports, so the API server is reached only
   through Scav's tailnet.
+  It runs from a copy of the binaries it may write, and the harness starts
+  it again when it exits 75, as join's unit does.
+- The machines run scav `v0.0.1`. scav-server is `v0.0.2` and serves agents
+  a scav `v0.0.2` with `--agent-release`, signed with a key the harness
+  makes for the run. The agents check it with `--release-pub`. Both flags
+  are test-only. `TestAgentUpdates` runs `machine update` and watches the
+  agent start again on it.
 - `scav-it-donorhs` and `scav-it-donorpeer` are the donor's own tailnet.
 - `keycheck` (`test/integration/keycheck`) lists the key of every
   certificate and private key under a k3s data dir, or of the certificate a

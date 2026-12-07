@@ -56,7 +56,7 @@ func TestAnswerHeldMachine(t *testing.T) {
 		pod("elsewhere", "n2", corev1.PodRunning, false),
 	)
 	store := machineStore(enrol.Machine{ID: "m1", AdminHold: true, AdminNote: "disk swap"})
-	ans, err := Answers(store, kube)(context.Background(), seenOn("n1", "m1"))
+	ans, err := Answers(store, kube, nil)(context.Background(), seenOn("n1", "m1"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func TestAnswerHeldMachine(t *testing.T) {
 // No pods bound is an empty list, not nil, so the agent can tell it from a
 // failed list.
 func TestAnswerNoPods(t *testing.T) {
-	ans, err := Answers(machineStore(enrol.Machine{ID: "m1"}), fake.NewClientset())(context.Background(), seenOn("n1", "m1"))
+	ans, err := Answers(machineStore(enrol.Machine{ID: "m1"}), fake.NewClientset(), nil)(context.Background(), seenOn("n1", "m1"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestAnswerListError(t *testing.T) {
 		return true, nil, errors.New("api server down")
 	})
 	store := machineStore(enrol.Machine{ID: "m1", AdminHold: true, AdminNote: "x"})
-	ans, err := Answers(store, kube)(context.Background(), seenOn("n1", "m1"))
+	ans, err := Answers(store, kube, nil)(context.Background(), seenOn("n1", "m1"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,41 @@ func TestAnswerListError(t *testing.T) {
 
 // A machine that cannot be read is an error, never "not held".
 func TestAnswerStoreError(t *testing.T) {
-	if _, err := Answers(errStore{}, fake.NewClientset())(context.Background(), seenOn("n1", "m1")); err == nil {
+	if _, err := Answers(errStore{}, fake.NewClientset(), nil)(context.Background(), seenOn("n1", "m1")); err == nil {
 		t.Fatal("no error from a failing store")
+	}
+}
+
+// An update is offered only to a machine asked to run the version the server
+// carries, while it reports an older one.
+func TestAnswerOffersUpdate(t *testing.T) {
+	rel := &agentapi.Release{Version: "v0.2.0", SHA256: "abc"}
+	cases := []struct {
+		name, desired, running string
+		rel                    *agentapi.Release
+		want                   bool
+	}{
+		{"asked, older", "v0.2.0", "v0.1.0", rel, true},
+		{"asked, dev build", "v0.2.0", "dev-123", rel, true},
+		{"not asked", "", "v0.1.0", rel, false},
+		{"asked for another", "v0.3.0", "v0.1.0", rel, false},
+		{"already there", "v0.2.0", "v0.2.0", rel, false},
+		{"newer than offered", "v0.2.0", "v0.2.1", rel, false},
+		{"nothing carried", "v0.2.0", "v0.1.0", nil, false},
+	}
+	for _, c := range cases {
+		store := machineStore(enrol.Machine{ID: "m1", DesiredVersion: c.desired})
+		seen := seenOn("n1", "m1")
+		seen.Report.Version = c.running
+		ans, err := Answers(store, fake.NewClientset(), c.rel)(context.Background(), seen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case c.want && (ans.Update == nil || *ans.Update != joinproto.AgentUpdate{Version: "v0.2.0", SHA256: "abc"}):
+			t.Errorf("%s: update %+v, want v0.2.0", c.name, ans.Update)
+		case !c.want && ans.Update != nil:
+			t.Errorf("%s: update %+v, want none", c.name, ans.Update)
+		}
 	}
 }

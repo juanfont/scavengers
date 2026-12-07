@@ -16,7 +16,7 @@ concurrency:
 env:
   SCAV_IT_KEEP: "1"
   AGENT_TESTS: ^Test(ExecWithBorrowerFillingCard|UnannouncedHostJob|ReclaimWithKubeletStopped|StartHeldAfterHook|AgentRestartAndReboot|SidecarRestartDuringHold|OwnerMemoryAlreadyOnCard)$
-  SERVER_TESTS: ^Test(JoinApproveRun|ReplayRefused|ReclaimAfterJoin|NoP256Keys|Leave|RetiredReconnect|OwnTailscaleUntouched|APIServerOffTheNetwork)$
+  SERVER_TESTS: ^Test(JoinApproveRun|ReplayRefused|ReclaimAfterJoin|NoP256Keys|AgentUpdates|Leave|RetiredReconnect|OwnTailscaleUntouched|APIServerOffTheNetwork)$
   CONTROLLER_TESTS: ^Test(QuotaFollowsLending|ReclaimCostsNoRetry|StaleReportTaints|AdminHoldReachesAgent|UnreconciledWorkReconciles|HoldAll|NodeReservesForOwner)$
   ADMISSION_TESTS: ^Test(LoginAndKubectl|ScavRunOnBorrowedGPU|RulesRejectOnApply|ProxyCannotImpersonateSystem|PodsOffTailnet|WebhookDownFailsSafe|RetiredNodeRefused)$
   HEADSCALE_VERSION: 0.29.8
@@ -82,7 +82,7 @@ jobs:
       - name: suite
         id: suite
         env:
-          EXPECT: "8"
+          EXPECT: "9"
         # An explicit bash runs with pipefail, so a failing go test fails the
         # step even through tee and jq.
         shell: bash

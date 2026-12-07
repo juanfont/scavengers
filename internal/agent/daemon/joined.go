@@ -91,6 +91,12 @@ type joined struct {
 	readyFailing bool
 	// k3s is the binary the supervisor runs, cfg.K3s when it started.
 	k3s string
+	// afterK3s runs at each check once k3s has started, until it returns
+	// true. settled is set then.
+	afterK3s func(c *Config) bool
+	settled  bool
+	// fetch gets the release from the server. It is nil when rep is.
+	fetch fetchFunc
 }
 
 // startJoined starts the node and makes a first try at the forwarder, the
@@ -98,7 +104,7 @@ type joined struct {
 // gate waits for this first try. run retries what failed and keeps the rule
 // in place.
 func startJoined(ctx context.Context, c Config, st join.State, snapshot func(nodeName string) joinproto.Report,
-	ready func(c *Config, failing bool) error) *joined {
+	ready func(c *Config, failing bool) error, afterK3s func(c *Config) bool) *joined {
 	log.Printf("joined: as %s, control %s, API server at %s over the tailnet", st.NodeName, st.ControlURL, st.ServerTailnetIP)
 	n := startNode(context.Background(), tailnet.Config{
 		Dir:        c.TailnetDir,
@@ -108,9 +114,10 @@ func startJoined(ctx context.Context, c Config, st join.State, snapshot func(nod
 	})
 	var j *joined
 	j = &joined{
-		cfg:   c,
-		ready: ready,
-		node:  n,
+		cfg:      c,
+		ready:    ready,
+		afterK3s: afterK3s,
+		node:     n,
 		fwd: &tailnet.Forwarder{
 			Dial:   n.Dial,
 			Target: net.JoinHostPort(st.ServerTailnetIP, "6443"),
@@ -137,6 +144,7 @@ func startJoined(ctx context.Context, c Config, st join.State, snapshot func(nod
 			Snapshot: func() joinproto.Report { return snapshot(st.NodeName) },
 			Post:     reportPost(n, st.ServerTailnetIP, key),
 		})
+		j.fetch = releaseFetch(n, st.ServerTailnetIP, st.NodeName, key)
 	}
 	j.fwdCtx, j.stopFwd = context.WithCancel(context.Background())
 	j.check(ctx)
@@ -215,6 +223,10 @@ func (j *joined) check(ctx context.Context) {
 	hookOK := j.ready(&j.cfg, j.readyFailing) == nil
 	j.readyFailing = !hookOK
 
+	// From the check after k3s started: by then it has had a whole interval.
+	if j.k3sStarted && !j.settled && j.afterK3s != nil {
+		j.settled = j.afterK3s(&j.cfg)
+	}
 	if j.listening.Load() && j.ruleOK && hookOK && !j.k3sStarted {
 		j.k3sStarted = true
 		j.k3s = j.cfg.K3s
@@ -267,6 +279,9 @@ func (d *daemon) answers(ch <-chan joinproto.ReportAnswer) {
 		case <-d.ctx.Done():
 			return
 		case a := <-ch:
+			if a.Update != nil {
+				d.offerUpdate(*a.Update)
+			}
 			d.onAnswer(a)
 		case <-t.C:
 			d.checkSilence()

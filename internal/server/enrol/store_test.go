@@ -948,3 +948,50 @@ func TestGlobalHoldReadError(t *testing.T) {
 		t.Fatal("GlobalHold on a closed database gave no error")
 	}
 }
+
+func TestSetDesiredVersion(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	a, _ := h.machine(t)
+	b, _ := h.machine(t)
+	gone, _ := h.machine(t)
+	if _, err := h.store.RetireMachine(ctx, gone.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := h.store.Machine(ctx, a.ID); got.DesiredVersion != "" {
+		t.Fatalf("new machine wants %q", got.DesiredVersion)
+	}
+	if err := h.store.SetDesiredVersion(ctx, a.ID, "v0.2.0"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := h.store.Machine(ctx, a.ID); got.DesiredVersion != "v0.2.0" {
+		t.Fatalf("after update: %+v", got)
+	}
+	if got, _ := h.store.Machine(ctx, b.ID); got.DesiredVersion != "" {
+		t.Fatalf("the other machine wants %q", got.DesiredVersion)
+	}
+	if err := h.store.SetDesiredVersion(ctx, gone.ID, "v0.2.0"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("retired machine: %v", err)
+	}
+	if err := h.store.SetDesiredVersion(ctx, "nosuchid", "v0.2.0"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown machine: %v", err)
+	}
+
+	n, err := h.store.SetDesiredVersionAll(ctx, "v0.3.0")
+	if err != nil || n != 2 {
+		t.Fatalf("SetDesiredVersionAll = %d, %v, want 2", n, err)
+	}
+	ms, err := h.store.Machines(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range ms {
+		want := "v0.3.0"
+		if m.ID == gone.ID {
+			want = ""
+		}
+		if m.DesiredVersion != want {
+			t.Errorf("machine %s wants %q, want %q", m.ID, m.DesiredVersion, want)
+		}
+	}
+}

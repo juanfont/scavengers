@@ -228,3 +228,29 @@ func TestInstallChecksOwnerAsRoot(t *testing.T) {
 		t.Fatalf("owner checked when not root: %v", err)
 	}
 }
+
+func TestPruneKeepsSeveral(t *testing.T) {
+	dir := t.TempDir()
+	for _, v := range []string{"v1", "v2", "v3", "k1"} {
+		if err := os.Mkdir(filepath.Join(dir, v), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Prune(dir, "v3", "k1"); err != nil {
+		t.Fatal(err)
+	}
+	ents, _ := os.ReadDir(dir)
+	var got []string
+	for _, e := range ents {
+		got = append(got, e.Name())
+	}
+	if strings.Join(got, ",") != "k1,v3" {
+		t.Fatalf("left %v", got)
+	}
+	if err := Prune(dir); err == nil {
+		t.Fatal("Prune with nothing to keep removed everything")
+	}
+	if err := Prune(dir, "v3", ".."); err == nil {
+		t.Fatal("a bad keep among good ones was accepted")
+	}
+}
