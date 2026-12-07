@@ -9,7 +9,7 @@ package k3s
 
 import _ "embed"
 
-// DropIn is the containerd drop-in that points runc at the base spec.
+// DropIn is the containerd drop-in that points runc and nvidia at the base spec.
 //
 //go:embed scav-gate.toml
 var DropIn []byte

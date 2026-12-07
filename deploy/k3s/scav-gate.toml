@@ -1,5 +1,10 @@
-# containerd drop-in for k3s: every runc container gets the Scav hook.
+# containerd drop-in for k3s: every runc and nvidia container gets the Scav hook.
 # Install it in /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d/
 # and the spec from gen-base-spec.sh at /etc/scav/base-spec.json.
+# k3s defines the nvidia runtime when it finds nvidia-container-runtime. This
+# table only adds the base spec to it.
 [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc]
+  base_runtime_spec = "/etc/scav/base-spec.json"
+
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.nvidia]
   base_runtime_spec = "/etc/scav/base-spec.json"

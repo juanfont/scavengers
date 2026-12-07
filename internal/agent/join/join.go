@@ -15,7 +15,7 @@
 //	/var/lib/scav/k3s-agent.yaml  k3s agent config: server, token, node name and the pending taint, 0600
 //	/etc/scav/base-spec.json      containerd's default spec with the Scav hook
 //	/var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d/scav-gate.toml
-//	                              containerd drop-in that points runc at the base spec
+//	                              containerd drop-in that points runc and nvidia at the base spec
 //	/etc/cni/net.d/10-scav-island.conflist
 //	                              island CNI: bridge cni0 and host-local on the pod range
 //	/opt/cni/bin                  symlink to k3s's CNI plugins, only if /opt/cni/bin is absent
