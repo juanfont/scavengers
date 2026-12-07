@@ -95,8 +95,9 @@ func TestJoinAndLeave(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, join.StatePath)); err != nil {
 		t.Fatal(err)
 	}
+	// Join seeds k3s's agent keys, which are part of its node identity.
 	code, out, errOut = run("leave")
-	if code != 0 || out != k3sKept+"left, removed what join wrote\n" {
+	if code != 0 || out != "removed k3s's node identity\n"+k3sKept+"left, removed what join wrote\n" {
 		t.Fatalf("leave exit %d, out %q, err %q", code, out, errOut)
 	}
 	if strings.ContainsAny(out+errOut, "–—") {
@@ -202,8 +203,16 @@ func TestJoinRefusesK3sLeftovers(t *testing.T) {
 	if code != 0 || out != want {
 		t.Fatalf("exit %d, out %q, err %q", code, out, errOut)
 	}
-	if left := join.FindK3sLeftovers(join.Options{Root: root}); len(left.Files) != 0 || left.Bridge {
+	// What is left is the agent keys the new join seeded.
+	left := join.FindK3sLeftovers(join.Options{Root: root})
+	if left.Bridge {
 		t.Fatalf("left %+v", left)
+	}
+	for _, p := range left.Files {
+		b, err := os.ReadFile(filepath.Join(root, p))
+		if !strings.HasSuffix(p, ".key") || err != nil || string(b) == "x" {
+			t.Fatalf("left %s from before: %v", p, err)
+		}
 	}
 }
 
@@ -285,7 +294,7 @@ func TestLeaveKeptAgentState(t *testing.T) {
 	}
 	code, out, errOut := run("leave")
 	want := "kept /var/lib/scav/state.json, the agent's own state. Remove it if you won't run scav again\n" +
-		k3sKept + "left, removed what join wrote\n"
+		"removed k3s's node identity\n" + k3sKept + "left, removed what join wrote\n"
 	if code != 0 || out != want {
 		t.Fatalf("exit %d, out %q, err %q", code, out, errOut)
 	}

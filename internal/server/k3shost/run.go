@@ -2,6 +2,7 @@ package k3shost
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -14,13 +15,16 @@ import (
 
 	"github.com/juanfont/scavengers/deploy/bundle"
 	"github.com/juanfont/scavengers/internal/extract"
+	"github.com/juanfont/scavengers/internal/k3spki"
 	"github.com/juanfont/scavengers/internal/server/authz"
 	"github.com/juanfont/scavengers/internal/server/enrol"
 	"github.com/rs/zerolog/log"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/util/retry"
 )
 
 const (
@@ -30,6 +34,10 @@ const (
 	StopGrace = 30 * time.Second
 	// ReadyTimeout bounds the wait for the server node to be Ready.
 	ReadyTimeout = 3 * time.Minute
+	// ReissueBefore is how long before expiry a k3s certificate is
+	// re-issued with a P-384 key. k3s renews one with a P-256 key at 120
+	// days left, so this comes first.
+	ReissueBefore = 150 * 24 * time.Hour
 )
 
 // ServerArgs are the arguments of k3s server. authzConfig is the path of the
@@ -56,6 +64,9 @@ func ServerArgs(authzConfig, kubeconfig string) []string {
 type Server struct {
 	Binary string
 	Args   []string
+	// Prepare, if set, runs before every start of k3s. While it fails k3s
+	// does not start, and it is tried again after RestartDelay.
+	Prepare func() error
 	// Log gets k3s's output.
 	Log          *os.File
 	RestartDelay time.Duration
@@ -87,6 +98,12 @@ func (s *Server) once(ctx context.Context) bool {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
+	if s.Prepare != nil {
+		if err := s.Prepare(); err != nil {
+			log.Error().Err(err).Dur("retry_in", s.RestartDelay).Msg("Not starting k3s")
+			return false
+		}
+	}
 	cmd := exec.Command(s.Binary, s.Args...)
 	cmd.Stdout, cmd.Stderr = s.Log, s.Log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
@@ -133,14 +150,19 @@ func anyReady(nodes []corev1.Node) bool {
 	return false
 }
 
-// serverReady asks the API server whether a control plane node is Ready.
-func serverReady(ctx context.Context, kubeconfig string) error {
+// client is a k3s client from kubeconfig whose requests time out after 5 s.
+func client(kubeconfig string) (kubernetes.Interface, error) {
 	cfg, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cfg.Timeout = 5 * time.Second
-	kube, err := kubernetes.NewForConfig(cfg)
+	return kubernetes.NewForConfig(cfg)
+}
+
+// serverReady asks the API server whether a control plane node is Ready.
+func serverReady(ctx context.Context, kubeconfig string) error {
+	kube, err := client(kubeconfig)
 	if err != nil {
 		return err
 	}
@@ -187,6 +209,8 @@ func openLog(path string) (*os.File, error) {
 type Config struct {
 	// DataDir holds bin, authz and k3s.log.
 	DataDir string
+	// K3sDataDir is k3s's own data dir, default k3spki.DefaultDataDir.
+	K3sDataDir string
 	// Binary is the k3s to run when the build carries none.
 	Binary      string
 	PodCIDR     netip.Prefix
@@ -198,21 +222,48 @@ type Config struct {
 type Managed struct {
 	// Binary is the k3s that runs, for k3s token.
 	Binary string
+	srv    *Server
 	stop   context.CancelFunc
 	done   chan struct{}
 }
 
-// Stop stops k3s and waits for it to exit.
-func (m *Managed) Stop() {
+// run starts the supervisor in the background.
+func (m *Managed) run() {
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	m.stop, m.done = stop, done
+	go func() {
+		defer close(done)
+		m.srv.Run(ctx)
+	}()
+}
+
+// halt stops k3s and waits for it to exit.
+func (m *Managed) halt() {
 	m.stop()
 	<-m.done
+}
+
+// Stop stops k3s, waits for it to exit and closes its log.
+func (m *Managed) Stop() {
+	m.halt()
+	m.srv.Log.Close()
 }
 
 // Start sets up the host, writes the authorization files, puts the k3s this
 // build carries on disk, starts k3s server and waits for its node Ready. k3s
 // runs until Stop, not until ctx ends, so it outlives the components that use
 // it.
+//
+// k3s runs on P-384 keys. Before every start the keys k3s would otherwise
+// make are seeded, and certificates near expiry or not on P-384 are
+// re-issued. k3s writes its leaf certificates with P-256 keys at its first
+// start, so once its node is Ready they are re-issued, the serving
+// certificate is put in the k3s-serving Secret and k3s is restarted once.
 func Start(ctx context.Context, c Config) (*Managed, error) {
+	if c.K3sDataDir == "" {
+		c.K3sDataDir = k3spki.DefaultDataDir
+	}
 	host := &Host{Runner: ExecRunner{}, PodCIDR: c.PodCIDR}
 	if err := host.Setup(ctx); err != nil {
 		return nil, err
@@ -244,25 +295,99 @@ func Start(ctx context.Context, c Config) (*Managed, error) {
 	if err != nil {
 		return nil, fmt.Errorf("k3s log: %w", err)
 	}
-	srv := &Server{
+	m := &Managed{Binary: binary, srv: &Server{
 		Binary:       binary,
 		Args:         ServerArgs(authzPath, c.Kubeconfig),
+		Prepare:      func() error { return prepare(c.K3sDataDir) },
 		Log:          logFile,
 		RestartDelay: RestartDelay,
 		StopGrace:    StopGrace,
-	}
-	runCtx, stop := context.WithCancel(context.Background())
-	m := &Managed{Binary: binary, stop: stop, done: make(chan struct{})}
-	go func() {
-		defer close(m.done)
-		defer logFile.Close()
-		srv.Run(runCtx)
-	}()
+	}}
+	m.run()
 	log.Info().Str("binary", binary).Msg("Waiting for the k3s server node")
 	if err := WaitReady(ctx, c.Kubeconfig, ReadyTimeout); err != nil {
 		m.Stop()
 		return nil, err
 	}
 	log.Info().Msg("k3s server node Ready")
+
+	n, err := k3spki.Reissue(c.K3sDataDir, ReissueBefore)
+	if err == nil && n > 0 {
+		log.Info().Int("count", n).Msg("Re-issued k3s certificates with P-384 keys, restarting k3s")
+		err = restart(ctx, m, c)
+	}
+	if err != nil {
+		m.Stop()
+		return nil, fmt.Errorf("k3s certificates: %w", err)
+	}
 	return m, nil
+}
+
+// prepare seeds k3s's keys and re-issues its certificates before k3s
+// starts.
+func prepare(dataDir string) error {
+	if err := k3spki.SeedServer(dataDir); err != nil {
+		return fmt.Errorf("seeding k3s keys: %w", err)
+	}
+	n, err := k3spki.Reissue(dataDir, ReissueBefore)
+	if err != nil {
+		return fmt.Errorf("re-issuing k3s certificates: %w", err)
+	}
+	if n > 0 {
+		log.Info().Int("count", n).Msg("Re-issued k3s certificates with P-384 keys")
+	}
+	return nil
+}
+
+// restart puts the re-issued serving certificate in the k3s-serving Secret,
+// restarts k3s so it loads the re-issued certificates, and waits for its
+// node Ready.
+func restart(ctx context.Context, m *Managed, c Config) error {
+	kube, err := client(c.Kubeconfig)
+	if err != nil {
+		return err
+	}
+	if err := publishServing(ctx, kube, filepath.Join(c.K3sDataDir, "server", "tls", "dynamic-cert.json")); err != nil {
+		return fmt.Errorf("k3s-serving secret: %w", err)
+	}
+	m.halt()
+	m.run()
+	if err := WaitReady(ctx, c.Kubeconfig, ReadyTimeout); err != nil {
+		return err
+	}
+	log.Info().Msg("k3s server node Ready on P-384 certificates")
+	return nil
+}
+
+// publishServing writes the serving certificate and annotations in
+// dynamic-cert.json, k3s's file copy of the kube-system/k3s-serving Secret,
+// into the Secret. k3s prefers the file at start but syncs from the Secret
+// while it runs, so both hold the P-384 certificate.
+func publishServing(ctx context.Context, kube kubernetes.Interface, path string) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var file corev1.Secret
+	if err := json.Unmarshal(b, &file); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	secrets := kube.CoreV1().Secrets("kube-system")
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		s, err := secrets.Get(ctx, "k3s-serving", metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			_, err = secrets.Create(ctx, &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "k3s-serving", Namespace: "kube-system", Annotations: file.Annotations},
+				Data:       file.Data,
+				Type:       corev1.SecretTypeTLS,
+			}, metav1.CreateOptions{})
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		s.Annotations, s.Data = file.Annotations, file.Data
+		_, err = secrets.Update(ctx, s, metav1.UpdateOptions{})
+		return err
+	})
 }

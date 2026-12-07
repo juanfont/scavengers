@@ -79,8 +79,19 @@ func (d *linkDeleter) delete(_ context.Context, name string) error {
 
 func checkK3sCleaned(t *testing.T, root string, others []string, d *linkDeleter) {
 	t.Helper()
+	checkK3sCleanedFor(t, root, others, d, false)
+}
+
+// checkK3sCleanedFor is checkK3sCleaned. With joined, the agent keys a
+// join seeds may be there, but not the old ones.
+func checkK3sCleanedFor(t *testing.T, root string, others []string, d *linkDeleter, joined bool) {
+	t.Helper()
 	for _, p := range K3sIdentity {
-		if _, err := os.Lstat(filepath.Join(root, p)); !errors.Is(err, os.ErrNotExist) {
+		b, err := os.ReadFile(filepath.Join(root, p))
+		if joined && strings.HasSuffix(p, ".key") && err == nil && !strings.HasPrefix(string(b), "secret ") {
+			continue
+		}
+		if !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("%s still there: %v", p, err)
 		}
 	}
@@ -260,7 +271,7 @@ func TestJoinForceClean(t *testing.T) {
 	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
 		t.Fatal(err)
 	}
-	checkK3sCleaned(t, root, others, d)
+	checkK3sCleanedFor(t, root, others, d, true)
 }
 
 // A bridge alone, with no identity, does not stop join.

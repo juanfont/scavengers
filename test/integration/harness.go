@@ -136,12 +136,14 @@ func setup() (skip string, err error) {
 	if out, err := build.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("build unixget: %v\n%s", err, out)
 	}
-	logf("building fakeidp without cgo")
-	build = exec.Command("go", "build", "-o", filepath.Join(suite.dir, "bin", "fakeidp"), "./test/integration/fakeidp")
-	build.Dir = root
-	build.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := build.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("build fakeidp: %v\n%s", err, out)
+	for _, cmd := range []string{"fakeidp", "keycheck"} {
+		logf("building %s without cgo", cmd)
+		build = exec.Command("go", "build", "-o", filepath.Join(suite.dir, "bin", cmd), "./test/integration/"+cmd)
+		build.Dir = root
+		build.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, err := build.CombinedOutput(); err != nil {
+			return "", fmt.Errorf("build %s: %v\n%s", cmd, err, out)
+		}
 	}
 	return "", nil
 }
@@ -792,6 +794,8 @@ const (
 	serverPodCIDR = "10.39.255.0/24"
 
 	serverLog = "/var/log/scav-server.log"
+	// serverPIDFile holds scav-server's PID, for RestartServer.
+	serverPIDFile = "/run/scav-server.pid"
 	// srvK3sLog is where managed mode writes k3s's output, in data_dir.
 	srvK3sLog    = "/var/lib/scav-server/k3s.log"
 	serverConfig = "/etc/scav-server/config.yml"
@@ -1087,27 +1091,60 @@ k3s:
 
 	// scav-server starts k3s and waits up to 3 minutes for its node before
 	// the portal listens. Kueue goes in after, as on a real server.
-	logf("starting scav-server")
-	if _, err := run(nil, "docker", "exec", "-d", srvName, "sh", "-c",
-		fmt.Sprintf("mkdir -p /var/lib/scav-server; exec %s serve -c %s >> %s 2>&1", serverBin, serverConfig, serverLog)); err != nil {
+	if err := startScavServer(); err != nil {
 		return err
 	}
-	if err := waitFor(4*time.Minute, time.Second, func() bool {
+	if _, err := SrvKubectl("create", "namespace", tenantNS); err != nil {
+		return err
+	}
+	return installKueue()
+}
+
+// startScavServer starts scav-server serve on the server and waits until its
+// portal listens. It records its PID in serverPIDFile.
+func startScavServer() error {
+	mark := fmt.Sprintf("=== scav-server start %d ===", time.Now().UnixNano())
+	logf("starting scav-server")
+	if _, err := run(nil, "docker", "exec", "-d", srvName, "sh", "-c",
+		fmt.Sprintf("mkdir -p /var/lib/scav-server; echo '%s' >> %s; echo $$ > %s; exec %s serve -c %s >> %s 2>&1",
+			mark, serverLog, serverPIDFile, serverBin, serverConfig, serverLog)); err != nil {
+		return err
+	}
+	since := func() string {
 		out, _ := Exec(srvName, "cat", serverLog)
+		if i := strings.LastIndex(out, mark); i >= 0 {
+			return out[i:]
+		}
+		return ""
+	}
+	if err := waitFor(4*time.Minute, time.Second, func() bool {
+		out := since()
 		return strings.Contains(out, "Portal listening") || strings.Contains(out, "\nError: ")
 	}); err != nil {
 		tail, _ := Exec(srvName, "tail", "-n", "40", serverLog)
 		k3sTail, _ := Exec(srvName, "tail", "-n", "30", srvK3sLog)
 		return fmt.Errorf("scav-server did not start: %w\n%s\nk3s:\n%s", err, tail, k3sTail)
 	}
-	if out, _ := Exec(srvName, "cat", serverLog); !strings.Contains(out, "Portal listening") {
+	if out := since(); !strings.Contains(out, "Portal listening") {
 		k3sTail, _ := Exec(srvName, "tail", "-n", "30", srvK3sLog)
 		return fmt.Errorf("scav-server did not start:\n%s\nk3s:\n%s", out, k3sTail)
 	}
-	if _, err := SrvKubectl("create", "namespace", tenantNS); err != nil {
-		return err
+	return nil
+}
+
+// RestartServer stops scav-server with SIGTERM, which stops its k3s, waits
+// for it to exit and starts it again.
+func RestartServer() error {
+	if _, err := Exec(srvName, "sh", "-c", fmt.Sprintf(`p=$(cat %s)
+kill -TERM "$p"
+i=0
+while [ -d /proc/"$p" ] && ! grep -q '^State:.*Z' /proc/"$p"/status 2>/dev/null; do
+  i=$((i+1)); [ $i -gt 900 ] && { echo "scav-server still running after 90 s"; exit 1; }
+  sleep 0.1
+done`, serverPIDFile)); err != nil {
+		return fmt.Errorf("stopping scav-server: %w", err)
 	}
-	return installKueue()
+	return startScavServer()
 }
 
 // kueueManifest is the Kueue install manifest, relative to the repo root.

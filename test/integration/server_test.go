@@ -3,8 +3,14 @@
 package integration
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"net"
 	"net/netip"
 	"os/exec"
 	"regexp"
@@ -15,6 +21,7 @@ import (
 
 	"github.com/juanfont/scavengers/internal/agent/join"
 	"github.com/juanfont/scavengers/internal/joinproto"
+	"github.com/juanfont/scavengers/internal/server/k3shost"
 )
 
 // The server tests run in this order on one topology, each building on the
@@ -545,6 +552,104 @@ spec:
 		t.Fatalf("the agent log does not show the hook refusing the pod and reporting it:\n%s", log)
 	}
 	t.Logf("refused pod marked at %s, its container ended at %s", pod.markedAt(), pod.finishedAt())
+}
+
+// TestNoP256Keys checks k3s runs on P-384 keys alone: every certificate and
+// key under the server's and the joined machine's k3s data dir, the
+// k3s-serving Secret, and the certificates served on 6443, 6444 and both
+// kubelets' 10250, before and after scav-server restarts.
+func TestNoP256Keys(t *testing.T) {
+	tp := beginServer(t, "TestJoinApproveRun")
+	defer tp.done(t)
+
+	checkP384(t, tp.nodeName, "after join")
+	must(t, RestartServer())
+	if err := waitFor(3*time.Minute, time.Second, func() bool {
+		out, err := SrvKubectl("get", "node", tp.nodeName, "--no-headers")
+		return err == nil && strings.Contains(out, " Ready")
+	}); err != nil {
+		t.Fatalf("node %s not Ready after the server restarted: %v", tp.nodeName, err)
+	}
+	checkP384(t, tp.nodeName, "after a restart")
+}
+
+// checkP384 checks every certificate and key keycheck finds is P-384 and
+// every certificate is signed with ECDSA and SHA-384. The kube-apiserver's
+// loopback certificate, in memory and in temporary-certs, is the
+// exception: kube-apiserver makes it RSA at every start and only it uses
+// it, so it must only not be elliptic.
+func checkP384(t *testing.T, nodeName, when string) {
+	t.Helper()
+	const keycheck = "/opt/scav/bin/keycheck"
+	type place struct{ container, dir string }
+	certs := map[string]int{}
+	var bad []string
+	look := func(container string, args ...string) {
+		// A restarted kubelet listens a little after its node reads Ready
+		// again, from the status it last posted.
+		var out string
+		var err error
+		waitFor(2*time.Minute, 2*time.Second, func() bool {
+			out, err = Exec(container, append([]string{keycheck}, args...)...)
+			return err == nil || args[0] != "tls"
+		})
+		if err != nil {
+			t.Fatalf("%s: keycheck %v on %s: %v\n%s", when, args, container, err, out)
+		}
+		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+			f := strings.Split(line, "\t")
+			if len(f) != 4 {
+				t.Fatalf("%s: keycheck said %q", when, line)
+			}
+			where, kind, key, sig := container+":"+f[0], f[1], f[2], f[3]
+			if kind == "cert" {
+				certs[container]++
+			}
+			if strings.Contains(where, "/temporary-certs/") {
+				if !strings.HasPrefix(key, "RSA-") {
+					bad = append(bad, line)
+				}
+				continue
+			}
+			if key != "P-384" || (kind == "cert" && sig != "ECDSA-SHA384") {
+				bad = append(bad, where+" "+kind+" "+key+" "+sig)
+			}
+		}
+	}
+	for _, p := range []place{{srvName, "/var/lib/rancher/k3s"}, {agentName, "/var/lib/rancher/k3s"}} {
+		look(p.container, "files", p.dir)
+	}
+	look(srvName, "tls", "127.0.0.1:6443")
+	look(srvName, "tls", "127.0.0.1:6444")
+	// The server's kubelet listens on the API server's virtual address, the
+	// machine's on its node address.
+	look(srvName, "tls", net.JoinHostPort(k3shost.VIP, "10250"))
+	ip, err := SrvKubectl("get", "node", nodeName, "-o", `jsonpath={.status.addresses[?(@.type=="InternalIP")].address}`)
+	must(t, err)
+	look(agentName, "tls", net.JoinHostPort(strings.TrimSpace(ip), "10250"))
+	// The server's own node and the joined one each hold their client and
+	// serving certificates and the CAs; the server holds the rest.
+	if certs[srvName] < 20 || certs[agentName] < 5 {
+		t.Fatalf("%s: keycheck found %d certificates on the server and %d on the machine, too few to prove anything", when, certs[srvName], certs[agentName])
+	}
+
+	out, err := SrvKubectl("-n", "kube-system", "get", "secret", "k3s-serving", "-o", "jsonpath={.data.tls\\.crt}")
+	must(t, err)
+	pemBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(out))
+	must(t, err)
+	blk, _ := pem.Decode(pemBytes)
+	if blk == nil {
+		t.Fatalf("%s: k3s-serving holds no certificate", when)
+	}
+	c, err := x509.ParseCertificate(blk.Bytes)
+	must(t, err)
+	if k, ok := c.PublicKey.(*ecdsa.PublicKey); !ok || k.Curve != elliptic.P384() {
+		bad = append(bad, fmt.Sprintf("secret kube-system/k3s-serving %T", c.PublicKey))
+	}
+	if len(bad) > 0 {
+		t.Fatalf("%s: not P-384:\n%s", when, strings.Join(bad, "\n"))
+	}
+	t.Logf("%s: %d certificates on the server and %d on the machine, all P-384", when, certs[srvName], certs[agentName])
 }
 
 // refusedState is the part of the refused pod TestReclaimAfterJoin reads.

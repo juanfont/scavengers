@@ -27,7 +27,7 @@ go vet ./... && go vet -tags integration ./test/integration/
 go test -race ./...
 ```
 
-Integration tests run on k3s in Docker. Set `SCAV_IT_IMAGES` for an air-gapped host, otherwise the nodes pull (see `test/integration/README.md`). They take a few minutes and must stay green: 7 agent tests, 6 controller tests, 7 server tests and 7 admission tests.
+Integration tests run on k3s in Docker. Set `SCAV_IT_IMAGES` for an air-gapped host, otherwise the nodes pull (see `test/integration/README.md`). They take a few minutes and must stay green: 7 agent tests, 7 controller tests, 8 server tests and 7 admission tests.
 
 CI runs unit tests on every push and the integration suites on pull requests and nightly. The GPU acceptance tests are not in CI.
 

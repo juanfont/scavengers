@@ -96,6 +96,10 @@ They run in order on one topology and each needs the ones before it:
   the portal and Headscale's ports, so the API server is reached only
   through Scav's tailnet.
 - `scav-it-donorhs` and `scav-it-donorpeer` are the donor's own tailnet.
+- `keycheck` (`test/integration/keycheck`) lists the key of every
+  certificate and private key under a k3s data dir, or of the certificate a
+  port serves. `TestNoP256Keys` runs it on both machines, before and after
+  it restarts scav-server, which it does by SIGTERM and a new `serve`.
 - Kueue runs on `scav-it-srv`, from `deploy/kueue/kueue-v0.21.0.yaml`. The
   harness applies it once scav-server's portal listens, and waits until
   its webhook admits a LocalQueue before any test runs. The server's config has teams `team-a` and `team-b`, for the

@@ -3,8 +3,10 @@ package join
 import (
 	"bytes"
 	"context"
+	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -18,6 +20,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -309,7 +312,9 @@ func TestJoinWritesManifest(t *testing.T) {
 		if _, ok := before[p]; ok || p == ManifestPath {
 			continue
 		}
-		if !listed[p] && !strings.HasPrefix(p, BinDir+"/") {
+		// The agent keys join seeds are k3s's node identity, which leave
+		// removes by name.
+		if !listed[p] && !strings.HasPrefix(p, BinDir+"/") && !slices.Contains(K3sIdentity, p) {
 			t.Errorf("%s written but not in install.json", p)
 		}
 	}
@@ -403,6 +408,43 @@ func TestJoinWritesManifest(t *testing.T) {
 			t.Errorf("%s mode %v, want 0600", p, info.Mode().Perm())
 		}
 	}
+}
+
+// TestJoinSeedsAgentKeys checks join leaves a P-384 key at every agent key
+// path, so the k3s agent never makes a P-256 one, and leave removes them.
+func TestJoinSeedsAgentKeys(t *testing.T) {
+	root := newRoot(t)
+	before := snapshot(t, root)
+	srv := newEnrolServer(t)
+	o, _ := options(t, root, srv)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"client-kubelet.key", "serving-kubelet.key", "client-kube-proxy.key", "client-k3s-controller.key"} {
+		p := "/var/lib/rancher/k3s/agent/" + name
+		if !slices.Contains(K3sIdentity, p) {
+			t.Errorf("%s is not in K3sIdentity, leave would keep it", p)
+		}
+		b, err := os.ReadFile(filepath.Join(root, p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		blk, _ := pem.Decode(b)
+		if blk == nil {
+			t.Fatalf("%s: no PEM", p)
+		}
+		k, err := x509.ParseECPrivateKey(blk.Bytes)
+		if err != nil {
+			t.Fatalf("%s: %v", p, err)
+		}
+		if k.Curve != elliptic.P384() {
+			t.Errorf("%s: %s, want P-384", p, k.Curve.Params().Name)
+		}
+	}
+	if _, err := Leave(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	diffSnapshots(t, before, snapshot(t, root))
 }
 
 func TestJoinHookPathFlag(t *testing.T) {

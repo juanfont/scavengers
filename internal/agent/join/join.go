@@ -16,6 +16,9 @@
 //	/etc/scav/base-spec.json      containerd's default spec with the Scav hook
 //	/var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d/scav-gate.toml
 //	                              containerd drop-in that points runc and nvidia at the base spec
+//	/var/lib/rancher/k3s/agent/*.key
+//	                              P-384 keys for k3s's agent, which would make P-256 ones,
+//	                              part of K3sIdentity and not in install.json
 //	/etc/cni/net.d/10-scav-island.conflist
 //	                              island CNI: bridge cni0 and host-local on the pod range
 //	/opt/cni/bin                  symlink to k3s's CNI plugins, only if /opt/cni/bin is absent
@@ -61,6 +64,7 @@ import (
 	"github.com/juanfont/scavengers/internal/agent/statelock"
 	"github.com/juanfont/scavengers/internal/extract"
 	"github.com/juanfont/scavengers/internal/joinproto"
+	"github.com/juanfont/scavengers/internal/k3spki"
 )
 
 // Paths on the machine. Options.Root is put in front of each.
@@ -586,6 +590,12 @@ func (w *writer) join(ctx context.Context, tok string, priv *mldsa.PrivateKey) (
 	}
 	if err := w.cniBin(); err != nil {
 		return State{}, err
+	}
+	// Last, so a join that failed earlier leaves no node identity for the
+	// next one to refuse. The keys are in K3sIdentity, so leave removes
+	// them.
+	if err := k3spki.SeedAgent(o.path(k3spki.DefaultDataDir)); err != nil {
+		return State{}, fmt.Errorf("seeding k3s's agent keys: %w", err)
 	}
 	return st, nil
 }
