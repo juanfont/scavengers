@@ -2,11 +2,16 @@ package podns
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -106,7 +111,7 @@ func fakeUpstream(t *testing.T, silent bool) netip.AddrPort {
 			}
 			go func() {
 				defer c.Close()
-				q, err := readTCP(c)
+				q, err := readTCP(c, maxMsg)
 				if err != nil || silent {
 					return
 				}
@@ -120,6 +125,12 @@ func fakeUpstream(t *testing.T, silent bool) netip.AddrPort {
 func itoa(n int) string { return strconv.Itoa(n) }
 
 func start(t *testing.T, ups ...netip.AddrPort) netip.AddrPort {
+	t.Helper()
+	return startWith(t, nil, ups...)
+}
+
+// startWith is start with a hook to set the forwarder up before it serves.
+func startWith(t *testing.T, setup func(*Forwarder), ups ...netip.AddrPort) netip.AddrPort {
 	t.Helper()
 	// Port 0 would give UDP and TCP different ports, so find one free port
 	// and try it.
@@ -140,6 +151,9 @@ func start(t *testing.T, ups ...netip.AddrPort) netip.AddrPort {
 	}
 	if f == nil {
 		t.Fatal("no free port")
+	}
+	if setup != nil {
+		setup(f)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -184,7 +198,7 @@ func tcpAsk(t *testing.T, to netip.AddrPort) []byte {
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(5 * time.Second))
 	writeTCP(c, query())
-	b, err := readTCP(c)
+	b, err := readTCP(c, maxMsg)
 	if err != nil {
 		t.Fatalf("tcp: %v", err)
 	}
@@ -231,5 +245,139 @@ func TestServeNeedsAnUpstream(t *testing.T) {
 	self := f.addr
 	if err := f.Serve(context.Background(), []netip.AddrPort{self}, zerolog.Nop()); err == nil {
 		t.Fatal("want an error when the only upstream is the forwarder")
+	}
+}
+
+func TestTCPConnectionsAreBounded(t *testing.T) {
+	up := fakeUpstream(t, false)
+	addr := start(t, up)
+	before := runtime.NumGoroutine()
+	var conns []net.Conn
+	for range 4 * maxTCPConns {
+		c, err := net.Dial("tcp", addr.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, c)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if n := runtime.NumGoroutine() - before; n > maxTCPConns+32 {
+		t.Errorf("%d goroutines for %d connections, cap %d", n, len(conns), maxTCPConns)
+	}
+	// Past the cap the forwarder closes new connections at once.
+	closed := 0
+	for _, c := range conns[maxTCPConns:] {
+		c.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		if _, err := c.Read(make([]byte, 1)); err == io.EOF || errors.Is(err, syscall.ECONNRESET) {
+			closed++
+		}
+	}
+	if closed < 3*maxTCPConns-maxTCPConns/2 {
+		t.Errorf("%d of %d extra connections were closed", closed, 3*maxTCPConns)
+	}
+	for _, c := range conns {
+		c.Close()
+	}
+	// The slots free up and both transports answer again.
+	var a []byte
+	eventually(t, "a TCP answer after the flood", func() bool {
+		c, err := net.Dial("tcp", addr.String())
+		if err != nil {
+			return false
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(time.Second))
+		if writeTCP(c, query()) != nil {
+			return false
+		}
+		a, err = readTCP(c, maxMsg)
+		return err == nil
+	})
+	if a[len(a)-1] != 0xBB {
+		t.Fatalf("tcp answer %x", a)
+	}
+	if a := udpAsk(t, addr); a[len(a)-1] != 0xAA {
+		t.Fatalf("udp answer %x", a)
+	}
+}
+
+func TestTCPOversizedQueryClosed(t *testing.T) {
+	up := fakeUpstream(t, false)
+	addr := start(t, up)
+	c, err := net.Dial("tcp", addr.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	// Declares 60000 bytes and sends none of them.
+	c.Write([]byte{0xEA, 0x60})
+	c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("the connection stayed open for an oversized query: %v", err)
+	}
+}
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+func TestUpstreamsAreRefreshed(t *testing.T) {
+	dead := fakeUpstream(t, true)
+	live := fakeUpstream(t, false)
+	var mu sync.Mutex
+	cur := []netip.AddrPort{dead}
+	addr := startWith(t, func(f *Forwarder) {
+		f.RefreshEvery = 50 * time.Millisecond
+		f.Refresh = func() ([]netip.AddrPort, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return cur, nil
+		}
+	}, dead)
+	mu.Lock()
+	cur = []netip.AddrPort{live}
+	mu.Unlock()
+	eventually(t, "the new upstream", func() bool {
+		c, err := net.Dial("udp", addr.String())
+		if err != nil {
+			return false
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(300 * time.Millisecond))
+		c.Write(query())
+		_, err = c.Read(make([]byte, 512))
+		return err == nil
+	})
+}
+
+func TestWithoutAddr(t *testing.T) {
+	gw := netip.MustParseAddr("10.40.1.1")
+	in := []netip.AddrPort{netip.AddrPortFrom(gw, 53), netip.MustParseAddrPort("192.0.2.1:53")}
+	got := WithoutAddr(in, gw)
+	if len(got) != 1 || got[0] != in[1] {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestBackoff(t *testing.T) {
+	var b backoff
+	var got []time.Duration
+	for range 6 {
+		got = append(got, b.next())
+	}
+	want := []time.Duration{100, 200, 400, 800, 1000, 1000}
+	for i := range want {
+		if got[i] != want[i]*time.Millisecond {
+			t.Fatalf("steps %v", got)
+		}
+	}
+	b.reset()
+	if d := b.next(); d != 100*time.Millisecond {
+		t.Fatalf("after reset %v", d)
 	}
 }

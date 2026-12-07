@@ -38,6 +38,8 @@ func TestInstallArguments(t *testing.T) {
 	wantRestore := []string{
 		"*filter\n" +
 			":SCAV-PODS - [0:0]\n" +
+			"-A SCAV-PODS ! -i cni0 -d 10.40.3.1/32 -p udp --dport 53 -j DROP\n" +
+			"-A SCAV-PODS ! -i cni0 -d 10.40.3.1/32 -p tcp --dport 53 -j DROP\n" +
 			"-A SCAV-PODS ! -i cni0 -j RETURN\n" +
 			"-A SCAV-PODS -d 10.40.3.1/32 -p udp --dport 53 -j ACCEPT\n" +
 			"-A SCAV-PODS -d 10.40.3.1/32 -p tcp --dport 53 -j ACCEPT\n" +
@@ -70,8 +72,8 @@ func TestInstallIdempotent(t *testing.T) {
 			}
 		}
 	}
-	if n := len(f.Rules(false)); n != 6 {
-		t.Errorf("v4 chain has %d rules after three installs, want 6", n)
+	if n := len(f.Rules(false)); n != 8 {
+		t.Errorf("v4 chain has %d rules after three installs, want 8", n)
 	}
 	if n := len(f.Rules(true)); n != 2 {
 		t.Errorf("v6 chain has %d rules, want 2", n)

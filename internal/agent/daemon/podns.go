@@ -90,7 +90,7 @@ func (d *daemon) bindPodNS(st join.State) (*podns.Forwarder, []netip.AddrPort, e
 	if err := podns.WriteResolvConf(d.cfg.ResolvConf, gw); err != nil {
 		return nil, nil, fmt.Errorf("writing %s: %w", d.cfg.ResolvConf, err)
 	}
-	ups, err := podns.Upstreams(d.cfg.UpstreamFiles...)
+	ups, err := d.upstreams(gw)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -98,5 +98,25 @@ func (d *daemon) bindPodNS(st join.State) (*podns.Forwarder, []netip.AddrPort, e
 	if err != nil {
 		return nil, nil, fmt.Errorf("binding the DNS forwarder: %w", err)
 	}
+	f.Refresh = func() ([]netip.AddrPort, error) { return d.upstreams(gw) }
+	if podnsBound != nil {
+		podnsBound(f)
+	}
 	return f, ups, nil
+}
+
+// podnsBound is a test hook, called with each forwarder once it is bound.
+var podnsBound func(*podns.Forwarder)
+
+// upstreams reads the host's resolvers, less the gateway, which would loop. A
+// host with none but the gateway stays held.
+func (d *daemon) upstreams(gw netip.Addr) ([]netip.AddrPort, error) {
+	ups, err := podns.Upstreams(d.cfg.UpstreamFiles...)
+	if err != nil {
+		return nil, err
+	}
+	if ups = podns.WithoutAddr(ups, gw); len(ups) == 0 {
+		return nil, fmt.Errorf("the host's only resolver is the bridge gateway %s", gw)
+	}
+	return ups, nil
 }

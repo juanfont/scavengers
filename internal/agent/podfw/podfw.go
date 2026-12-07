@@ -128,6 +128,11 @@ func rules(v6 bool, gateway netip.Addr) []string {
 	}
 	gw := gateway.String() + "/32"
 	return []string{
+		// The gateway is local on every interface once cni0 holds it, so
+		// the DNS forwarder would answer the LAN. Drop that before the
+		// RETURN that lets everything not from pods through.
+		"! -i " + Bridge + " -d " + gw + " -p udp --dport 53 -j DROP",
+		"! -i " + Bridge + " -d " + gw + " -p tcp --dport 53 -j DROP",
 		"! -i " + Bridge + " -j RETURN",
 		"-d " + gw + " -p udp --dport 53 -j ACCEPT",
 		"-d " + gw + " -p tcp --dport 53 -j ACCEPT",

@@ -764,11 +764,11 @@ func cniConfig(podCIDR string) []byte {
 	return append(b, '\n')
 }
 
-// k3sConfig is the agent's k3s config. Kubelet hands pods the resolv.conf the
-// agent writes, which names the bridge gateway where it serves DNS. Values are JSON, which YAML reads as
+// k3sConfig is the agent's k3s config. Values are JSON, which YAML reads as
 // it is. Labels come from the server after approval, so none here. The node
 // registers with the pending taint, which the server removes on approval, so
-// no pod lands on it before then.
+// no pod lands on it before then. Kubelet hands pods the resolv.conf the
+// agent writes, which names the bridge gateway where it serves DNS.
 func k3sConfig(r joinproto.EnrolResponse) []byte {
 	q := func(s string) string { b, _ := json.Marshal(s); return string(b) }
 	return []byte("# Written by scav join. scav leave removes it.\n" +

@@ -32,6 +32,9 @@ const (
 	tryTimeout  = 2 * time.Second
 	maxMsg      = 65535
 	maxInFlight = 256
+	maxTCPConns = 64
+	// maxQuery is the largest query accepted over TCP. Answers can be longer.
+	maxQuery = 4096
 )
 
 // DefaultUpstreamFiles are read in order, the first that exists wins. The
@@ -113,6 +116,12 @@ func WriteResolvConf(path string, gateway netip.Addr) error {
 
 // Forwarder is a bound pair of UDP and TCP sockets.
 type Forwarder struct {
+	// Refresh, if set, returns the current upstreams. Serve calls it every
+	// RefreshEvery (default 60 s) and after a query no upstream answered,
+	// and keeps the old list when it fails or returns none.
+	Refresh      func() ([]netip.AddrPort, error)
+	RefreshEvery time.Duration
+
 	addr netip.AddrPort
 	udp  net.PacketConn
 	tcp  net.Listener
@@ -136,6 +145,12 @@ func Listen(addr netip.AddrPort) (*Forwarder, error) {
 	return &Forwarder{addr: addr, udp: udp, tcp: tcp}, nil
 }
 
+// Close closes both sockets, which ends Serve.
+func (f *Forwarder) Close() {
+	f.udp.Close()
+	f.tcp.Close()
+}
+
 // Serve listens on listen:53 and forwards until ctx ends.
 func Serve(ctx context.Context, listen netip.Addr, upstreams []netip.AddrPort, log zerolog.Logger) error {
 	f, err := Listen(netip.AddrPortFrom(listen, Port))
@@ -151,47 +166,98 @@ func Serve(ctx context.Context, listen netip.Addr, upstreams []netip.AddrPort, l
 func (f *Forwarder) Serve(ctx context.Context, upstreams []netip.AddrPort, log zerolog.Logger) error {
 	defer f.udp.Close()
 	defer f.tcp.Close()
-	var ups []netip.AddrPort
-	for _, u := range upstreams {
-		if u != f.addr {
-			ups = append(ups, u)
-		}
-	}
+	ups := WithoutAddr(upstreams, f.addr.Addr())
 	if len(ups) == 0 {
 		return errors.New("no upstream resolver")
 	}
+	// Whichever way a socket loop ends, the rest end with it.
+	parent := ctx
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
 	go func() {
 		<-ctx.Done()
-		f.udp.Close()
-		f.tcp.Close()
+		f.Close()
 	}()
-	s := &server{ups: ups, log: log, sem: make(chan struct{}, maxInFlight)}
+	s := &server{ups: ups, log: log, sem: make(chan struct{}, maxInFlight),
+		conns: make(chan struct{}, maxTCPConns), kick: make(chan struct{}, 1)}
 	var wg sync.WaitGroup
-	wg.Go(func() { s.serveUDP(f.udp) })
-	wg.Go(func() { s.serveTCP(f.tcp) })
+	if f.Refresh != nil {
+		every := f.RefreshEvery
+		if every <= 0 {
+			every = time.Minute
+		}
+		wg.Go(func() { s.refresh(ctx, f.Refresh, f.addr.Addr(), every) })
+	}
+	wg.Go(func() { s.serveUDP(f.udp); stop() })
+	wg.Go(func() { s.serveTCP(f.tcp); stop() })
 	wg.Wait()
-	if ctx.Err() != nil {
+	if parent.Err() != nil {
 		return nil
 	}
 	return errors.New("dns forwarder stopped")
 }
 
 type server struct {
+	mu  sync.RWMutex
 	ups []netip.AddrPort
 	log zerolog.Logger
-	sem chan struct{}
+	// sem bounds queries in flight, conns bounds TCP connections.
+	sem, conns chan struct{}
+	// kick asks refresh to run now.
+	kick chan struct{}
+}
+
+func (s *server) upstreams() []netip.AddrPort {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ups
+}
+
+// refresh swaps in new upstreams every interval and when kicked, at most
+// once a second, without touching the sockets.
+func (s *server) refresh(ctx context.Context, get func() ([]netip.AddrPort, error), self netip.Addr, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		case <-s.kick:
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+		ups, err := get()
+		if err != nil {
+			s.log.Warn().Err(err).Msg("reading the upstream resolvers failed, keeping the old ones")
+			continue
+		}
+		if ups = WithoutAddr(ups, self); len(ups) == 0 {
+			s.log.Warn().Msg("no upstream resolver found, keeping the old ones")
+			continue
+		}
+		s.mu.Lock()
+		s.ups = ups
+		s.mu.Unlock()
+	}
 }
 
 func (s *server) serveUDP(pc net.PacketConn) {
 	buf := make([]byte, maxMsg)
+	var bo backoff
 	for {
 		n, from, err := pc.ReadFrom(buf)
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
 			}
+			time.Sleep(bo.next())
 			continue
 		}
+		bo.reset()
 		if n < 12 {
 			continue
 		}
@@ -211,23 +277,33 @@ func (s *server) serveUDP(pc net.PacketConn) {
 }
 
 func (s *server) serveTCP(l net.Listener) {
+	var bo backoff
 	for {
 		c, err := l.Accept()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
 			}
+			// Out of descriptors, most likely. Do not spin.
+			time.Sleep(bo.next())
 			continue
 		}
-		go s.tcpConn(c)
+		bo.reset()
+		select {
+		case s.conns <- struct{}{}:
+			go s.tcpConn(c)
+		default:
+			c.Close()
+		}
 	}
 }
 
 func (s *server) tcpConn(c net.Conn) {
+	defer func() { <-s.conns }()
 	defer c.Close()
 	for {
 		c.SetReadDeadline(time.Now().Add(10 * time.Second))
-		q, err := readTCP(c)
+		q, err := readTCP(c, maxQuery)
 		if err != nil || len(q) < 12 {
 			return
 		}
@@ -245,7 +321,7 @@ func (s *server) tcpConn(c net.Conn) {
 // forward tries each upstream in order and returns the first answer with the
 // query's ID, or nil.
 func (s *server) forward(q []byte, network string) []byte {
-	for _, u := range s.ups {
+	for _, u := range s.upstreams() {
 		a, err := ask(u, network, q)
 		if err == nil {
 			return a
@@ -253,6 +329,10 @@ func (s *server) forward(q []byte, network string) []byte {
 		s.log.Debug().Err(err).Str("upstream", u.String()).Msg("dns upstream failed")
 	}
 	s.log.Warn().Msg("dns query unanswered by every upstream")
+	select {
+	case s.kick <- struct{}{}:
+	default:
+	}
 	return nil
 }
 
@@ -267,7 +347,7 @@ func ask(u netip.AddrPort, network string, q []byte) ([]byte, error) {
 		if err := writeTCP(c, q); err != nil {
 			return nil, err
 		}
-		a, err := readTCP(c)
+		a, err := readTCP(c, maxMsg)
 		if err != nil {
 			return nil, err
 		}
@@ -296,12 +376,16 @@ func checkID(q, a []byte) ([]byte, error) {
 	return a, nil
 }
 
-func readTCP(r io.Reader) ([]byte, error) {
+func readTCP(r io.Reader, max int) ([]byte, error) {
 	var l [2]byte
 	if _, err := io.ReadFull(r, l[:]); err != nil {
 		return nil, err
 	}
-	b := make([]byte, binary.BigEndian.Uint16(l[:]))
+	n := int(binary.BigEndian.Uint16(l[:]))
+	if n > max {
+		return nil, errors.New("message too long")
+	}
+	b := make([]byte, n)
 	_, err := io.ReadFull(r, b)
 	return b, err
 }
@@ -314,3 +398,30 @@ func writeTCP(w io.Writer, b []byte) error {
 	_, err := w.Write(append(out, b...))
 	return err
 }
+
+// WithoutAddr drops the servers at a, so a resolv.conf that names the
+// forwarder's own address is never a loop.
+func WithoutAddr(ups []netip.AddrPort, a netip.Addr) []netip.AddrPort {
+	var out []netip.AddrPort
+	for _, u := range ups {
+		if u.Addr() != a {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// backoff is the wait after a failed accept or read, 100 ms doubling to 1 s.
+type backoff struct{ d time.Duration }
+
+func (b *backoff) next() time.Duration {
+	switch {
+	case b.d == 0:
+		b.d = 100 * time.Millisecond
+	case b.d < time.Second:
+		b.d = min(2*b.d, time.Second)
+	}
+	return b.d
+}
+
+func (b *backoff) reset() { b.d = 0 }

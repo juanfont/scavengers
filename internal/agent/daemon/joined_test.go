@@ -23,6 +23,7 @@ import (
 	"github.com/juanfont/scavengers/internal/agent/gpu"
 	"github.com/juanfont/scavengers/internal/agent/join"
 	"github.com/juanfont/scavengers/internal/agent/podfw"
+	"github.com/juanfont/scavengers/internal/agent/podns"
 	"github.com/juanfont/scavengers/internal/agent/reclaim"
 	"github.com/juanfont/scavengers/internal/agent/state"
 	"github.com/juanfont/scavengers/internal/agent/tailnet"
@@ -753,7 +754,8 @@ func TestPodFWInstalledBeforeLending(t *testing.T) {
 	if len(rep.Holds) != 0 {
 		t.Errorf("holds %v", rep.Holds)
 	}
-	want := "! -i cni0 -j RETURN"
+	// The DNS drops for other interfaces come before the RETURN.
+	want := "! -i cni0 -d 10.40.1.1/32 -p udp --dport 53 -j DROP"
 	if r := fw.Rules(false); len(r) == 0 || r[0] != want {
 		t.Errorf("rules %q, want %q first", r, want)
 	}
@@ -872,5 +874,62 @@ func TestPodNSBindFailureHoldsThenClears(t *testing.T) {
 	rep = f.do(api.OpStatus)
 	if !slices.Equal(rep.Holds, []string{string(state.Pause)}) {
 		t.Errorf("holds %v after the clear, want only pause", rep.Holds)
+	}
+}
+
+// TestPodNSOnlyUpstreamIsGatewayHolds checks a host whose only resolver is
+// the bridge gateway stays held, whatever the retries do.
+func TestPodNSOnlyUpstreamIsGatewayHolds(t *testing.T) {
+	nodes(t)
+	f := newFixture(t)
+	f.joined()
+	must(t, os.WriteFile(f.cfg.UpstreamFiles[0], []byte("nameserver 10.40.1.1\n"), 0o644))
+	f.run()
+	time.Sleep(300 * time.Millisecond)
+	rep := f.do(api.OpStatus)
+	if rep.Phase != string(state.Quarantined) || !slices.Contains(rep.Holds, string(state.PodNS)) {
+		t.Fatalf("status %+v, want quarantined with podns", rep)
+	}
+	// A real resolver clears it.
+	must(t, os.WriteFile(f.cfg.UpstreamFiles[0], []byte("nameserver 192.0.2.53\n"), 0o644))
+	eventually(t, "the podns hold to clear", func() bool {
+		return !slices.Contains(f.do(api.OpStatus).Holds, string(state.PodNS))
+	})
+}
+
+// TestPodNSStoppedForwarderHoldsAndRebinds checks that when the forwarder
+// stops under a running agent the podns hold is saved, and that a rebind
+// clears it.
+func TestPodNSStoppedForwarderHoldsAndRebinds(t *testing.T) {
+	nodes(t)
+	f := newFixture(t)
+	f.joined()
+	bound := make(chan *podns.Forwarder, 4)
+	podnsBound = func(p *podns.Forwarder) { bound <- p }
+	t.Cleanup(func() { podnsBound = nil })
+	f.run()
+	fw := <-bound
+	f.waitPhase(state.Lending)
+
+	// Hold the port so the rebind fails while the stop is observed.
+	fw.Close()
+	busy, err := net.Listen("tcp", ":"+strconv.Itoa(f.cfg.PodNSPort))
+	must(t, err)
+	defer busy.Close()
+	eventually(t, "the podns hold", func() bool {
+		return slices.Contains(f.do(api.OpStatus).Holds, string(state.PodNS))
+	})
+	st, err := state.Load(f.cfg.StatePath)
+	must(t, err)
+	if _, ok := st.Holds[state.PodNS]; !ok {
+		t.Fatalf("podns hold not saved: %v", st.Holds)
+	}
+
+	busy.Close()
+	eventually(t, "the podns hold to clear", func() bool {
+		return !slices.Contains(f.do(api.OpStatus).Holds, string(state.PodNS))
+	})
+	if len(bound) == 0 {
+		t.Error("the forwarder was not bound again")
 	}
 }
