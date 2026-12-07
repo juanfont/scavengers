@@ -933,3 +933,39 @@ func TestPodNSStoppedForwarderHoldsAndRebinds(t *testing.T) {
 		t.Error("the forwarder was not bound again")
 	}
 }
+
+// TestPodFWReinstalledAfterLoss checks the pod firewall is put back when
+// something removes it, and that a failing install on a later tick sets the
+// podfw hold and a working one clears it.
+func TestPodFWReinstalledAfterLoss(t *testing.T) {
+	nodes(t)
+	f := newFixture(t)
+	f.joined()
+	fw := podfw.NewFake()
+	f.cfg.PodFW = fw
+	f.persist(state.Pause)
+	f.run()
+	f.do(api.OpStatus)
+	eventually(t, "the first install", func() bool { return fw.HasChain(false) })
+
+	fw.Wipe()
+	eventually(t, "the install to run again", func() bool {
+		return fw.HasChain(false) && fw.Jumps(false, "FORWARD") > 0
+	})
+
+	fw.Wipe()
+	fw.SetErr(errors.New("iptables: gone"))
+	eventually(t, "the podfw hold", func() bool {
+		return slices.Contains(f.do(api.OpStatus).Holds, string(state.PodFW))
+	})
+	fw.SetErr(nil)
+	eventually(t, "the podfw hold to clear", func() bool {
+		return !slices.Contains(f.do(api.OpStatus).Holds, string(state.PodFW))
+	})
+	if rep := f.do(api.OpStatus); !slices.Equal(rep.Holds, []string{string(state.Pause)}) {
+		t.Errorf("holds %v, want only pause", rep.Holds)
+	}
+	if !fw.HasChain(false) {
+		t.Error("chain not back")
+	}
+}

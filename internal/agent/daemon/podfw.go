@@ -22,23 +22,14 @@ func podRange(st join.State) (netip.Prefix, netip.Addr, error) {
 	return p, p.Addr().Next(), nil
 }
 
-// startPodFW installs the pod firewall once, before the gate can open. If
-// that fails the podfw hold is saved first, so the gate stays shut, and the
-// returned function retries every DNATInterval until it works, then clears
-// the hold. It clears no other hold. The caller runs the function beside the
-// other loops.
+// startPodFW installs the pod firewall before the gate can open. If that
+// fails the podfw hold is saved first, so the gate stays shut. The returned
+// function runs the install again every DNATInterval, since a firewall
+// reload or a flush can remove the chain. A failed install sets the hold, a
+// working one clears it, and no other hold is touched. The caller runs the
+// function beside the other loops.
 func (d *daemon) startPodFW(st join.State) func() {
-	err := d.installPodFW(st)
-	if err == nil {
-		if err := d.clearPodFW(); err != nil {
-			log.Printf("podfw: %v", err)
-		}
-		return func() {}
-	}
-	log.Printf("podfw: %v, holding the machine, retrying every %s", err, d.cfg.DNATInterval)
-	if herr := d.m.SetHold(state.PodFW, err.Error()); herr != nil {
-		log.Printf("podfw: hold: %v", herr)
-	}
+	d.checkPodFW(d.installPodFW(st))
 	return func() {
 		t := time.NewTicker(d.cfg.DNATInterval)
 		defer t.Stop()
@@ -48,16 +39,28 @@ func (d *daemon) startPodFW(st join.State) func() {
 				return
 			case <-t.C:
 			}
-			if err := d.installPodFW(st); err != nil {
-				log.Printf("podfw: %v", err)
-				continue
-			}
-			if err := d.clearPodFW(); err != nil {
-				log.Printf("podfw: %v", err)
-				continue
-			}
+			d.checkPodFW(d.installPodFW(st))
+		}
+	}
+}
+
+// checkPodFW holds the machine after a failed install and releases the
+// podfw hold after a working one.
+func (d *daemon) checkPodFW(err error) {
+	if err != nil {
+		if d.ctx.Err() != nil {
 			return
 		}
+		if !d.held(state.PodFW) {
+			log.Printf("podfw: %v, holding the machine, retrying every %s", err, d.cfg.DNATInterval)
+			if herr := d.m.SetHold(state.PodFW, err.Error()); herr != nil {
+				log.Printf("podfw: hold: %v", herr)
+			}
+		}
+		return
+	}
+	if err := d.clearPodFW(); err != nil {
+		log.Printf("podfw: %v", err)
 	}
 }
 

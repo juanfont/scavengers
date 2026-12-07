@@ -184,3 +184,11 @@ func (f *Fake) Run(_ context.Context, v6 bool, a ...string) error {
 	}
 	return nil
 }
+
+// Wipe drops every chain and jump, as a firewall reload or a flush would.
+func (f *Fake) Wipe() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.chains = map[string][]string{}
+	f.jumps = map[string]int{}
+}
