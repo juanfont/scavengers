@@ -186,9 +186,9 @@ func do(c *api.Client, op string, stderr io.Writer) (api.Reply, bool) {
 }
 
 // agentStoppedMsg is what reclaim and exec say when the agent closed the
-// connection before it answered. The agent saves the owner hold before it
-// starts a reclaim, and a restarted agent keeps it.
-const agentStoppedMsg = "reclaim failed: the agent stopped, the machine stays held"
+// connection before it answered. The agent may have died before it saved
+// the owner hold, so whether the machine is held is for scav status to say.
+const agentStoppedMsg = "reclaim failed: the agent stopped before answering, check scav status"
 
 // agentStopped reports whether err means the agent closed the owner socket
 // connection mid-request.

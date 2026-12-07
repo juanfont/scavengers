@@ -124,7 +124,8 @@ const refusedMemory = time.Hour
 // so the server marks it reclaimed and its Job keeps the retry. It goes out
 // at once, as a reclaim's pods do, since the mark has to land within about
 // a second of the pod failing. Each pod is reported once. A pod with no UID
-// cannot be marked and is not reported.
+// cannot be marked and is not reported. Before the reporter starts, early
+// in startup or on a machine that has not joined, the refusal is only logged.
 func (d *daemon) refusedStart(namespace, pod, uid string) {
 	r := d.reporter.Load()
 	switch {
@@ -132,7 +133,7 @@ func (d *daemon) refusedStart(namespace, pod, uid string) {
 		log.Printf("report: refused start of %s/%s has no pod UID, not reported", namespace, pod)
 		return
 	case r == nil:
-		log.Printf("report: refused start of %s/%s (%s) not reported, the machine has not joined", namespace, pod, uid)
+		log.Printf("report: refused %s/%s (%s) not reported, the reporter has not started", namespace, pod, uid)
 		return
 	}
 	now := time.Now()

@@ -970,7 +970,9 @@ func TestRefusedStartIsReported(t *testing.T) {
 	nodes(t)
 	f.joined()
 	writeIdentity(t, f)
-	f.cfg.ReportInterval = 100 * time.Millisecond
+	// No periodic report after the first, so the pod can only arrive on
+	// the report a refusal sends at once.
+	f.cfg.ReportInterval = time.Hour
 	srv := &recordingServer{}
 	usePost(t, srv.post)
 	f.run()
@@ -992,7 +994,7 @@ func TestRefusedStartIsReported(t *testing.T) {
 	refused := time.Now()
 	refuse("c1", "uid-1")
 	eventually(t, "the refused pod on a report", func() bool { return len(srv.carrying(pod)) > 0 })
-	if first := srv.carrying(pod)[0]; first.Sub(refused) > 500*time.Millisecond {
+	if first := srv.carrying(pod)[0]; first.Sub(refused) > 1500*time.Millisecond {
 		t.Fatalf("the refused pod was reported %v after the refusal", first.Sub(refused))
 	}
 

@@ -350,7 +350,7 @@ func serveDying(t *testing.T) {
 
 func TestReclaimSaysAgentStopped(t *testing.T) {
 	serveDying(t)
-	const want = "reclaim failed: the agent stopped, the machine stays held\n"
+	const want = "reclaim failed: the agent stopped before answering, check scav status\n"
 	code, out, errOut := run("reclaim", "--wait")
 	if code != 1 || out != "" || errOut != want {
 		t.Fatalf("reclaim: exit %d, out %q, err %q", code, out, errOut)

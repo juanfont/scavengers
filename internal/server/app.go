@@ -209,7 +209,7 @@ func (a *App) Run(ctx context.Context) (err error) {
 		HoldFunc: store.GlobalHold,
 	}
 	agentAPI := agentapi.Handler(store, a.status, controller.Answers(store, a.deps.Kube),
-		controller.OnReclaim(a.deps.Kube))
+		controller.OnReclaim(a.deps.Kube, a.config.TeamNames()))
 
 	router := mux.NewRouter()
 	apiApp, err := a.routes(ctx, router, store)
