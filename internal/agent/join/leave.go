@@ -121,7 +121,7 @@ func recoverState(ctx context.Context, o Options) error {
 }
 
 // clearServerState drops what came from the server in the agent's state
-// file: the Admin and podfw holds, NeedsReconcile and LastExchange. Nothing
+// file: the Admin, podfw and podns holds, NeedsReconcile and LastExchange. Nothing
 // would clear them once the machine no longer talks to the server or runs
 // k3s, and a later join starts its silence count from the agent start. Every
 // other hold stays. A missing or corrupt file is left alone, since the agent holds the machine on a
@@ -134,11 +134,13 @@ func clearServerState(o Options) {
 	}
 	_, admin := st.Holds[state.Admin]
 	_, podFW := st.Holds[state.PodFW]
-	if !admin && !podFW && !st.NeedsReconcile && st.LastExchange.IsZero() {
+	_, podNS := st.Holds[state.PodNS]
+	if !admin && !podFW && !podNS && !st.NeedsReconcile && st.LastExchange.IsZero() {
 		return
 	}
 	delete(st.Holds, state.Admin)
 	delete(st.Holds, state.PodFW)
+	delete(st.Holds, state.PodNS)
 	st.NeedsReconcile = false
 	st.LastExchange = time.Time{}
 	if err := state.Save(path, st); err != nil {
