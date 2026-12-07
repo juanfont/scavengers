@@ -455,21 +455,22 @@ func TestProxyCannotImpersonateSystem(t *testing.T) {
 	}
 }
 
-// tailnetDrops is the packet count of the agent's pod firewall rule that
-// drops tenant traffic to the IPv4 tailnet range.
-func tailnetDrops(t *testing.T) int64 {
+// podfwDrops is the packet count of the DROP rule in the agent's pod
+// firewall whose listing holds match: 100.64.0.0/10 for the tailnet,
+// ADDRTYPE for the host's own addresses.
+func podfwDrops(t *testing.T, match string) int64 {
 	t.Helper()
-	out, err := AgentExec("iptables", "-t", "filter", "-L", "SCAV-PODS", "-v", "-x", "-n")
+	out, err := AgentExec("iptables", "-t", "mangle", "-L", "SCAV-PODS", "-v", "-x", "-n")
 	must(t, err)
 	for _, l := range strings.Split(out, "\n") {
 		f := strings.Fields(l)
-		if len(f) > 2 && f[2] == "DROP" && slices.Contains(f, "100.64.0.0/10") {
+		if len(f) > 2 && f[2] == "DROP" && slices.Contains(f, match) {
 			n, err := strconv.ParseInt(f[0], 10, 64)
 			must(t, err)
 			return n
 		}
 	}
-	t.Fatalf("no tailnet DROP rule in SCAV-PODS:\n%s", out)
+	t.Fatalf("no DROP rule with %s in SCAV-PODS:\n%s", match, out)
 	return 0
 }
 
@@ -501,15 +502,32 @@ func TestPodsOffTailnet(t *testing.T) {
 		if _, err := podExec("true"); err != nil {
 			t.Fatalf("attempt %d: exec into the pod fails: %v", i+1, err)
 		}
-		before := tailnetDrops(t)
+		before := podfwDrops(t, "100.64.0.0/10")
 		if out, err := podExec("wget", "-q", "-T", "3", "-O-", "http://"+tp.peerIP+":8000/"); err == nil {
 			t.Fatalf("attempt %d: the pod reached the donor peer %s: %q", i+1, tp.peerIP, out)
 		}
 		// The NetworkPolicy leaves the tailnet out of the egress CIDR too.
 		// The agent's own firewall dropping it shows that layer holds alone.
-		if after := tailnetDrops(t); after <= before {
+		if after := podfwDrops(t, "100.64.0.0/10"); after <= before {
 			t.Fatalf("attempt %d: the pod firewall dropped nothing to the tailnet (%d then %d)", i+1, before, after)
 		}
+	}
+
+	// The machine's own address is inside the egress CIDR, and the
+	// NetworkPolicy lets it through. The pod firewall keeps the host's
+	// kubelet from the pod. The client, off the machine, reaches it.
+	hostIP, err := run(nil, "docker", "inspect", "-f", "{{(index .NetworkSettings.Networks \""+wanNet+"\").IPAddress}}", agentName)
+	must(t, err)
+	kubelet := "http://" + strings.TrimSpace(hostIP) + ":10250/"
+	if out, err := ClientExec("wget", "-q", "-T", "3", "-O-", kubelet); err == nil || !strings.Contains(err.Error(), "400 Bad Request") {
+		t.Fatalf("positive control: the client gets no answer from the machine's kubelet at %s: %v %s", kubelet, err, out)
+	}
+	before := podfwDrops(t, "ADDRTYPE")
+	if out, err := podExec("wget", "-q", "-T", "3", "-O-", kubelet); err == nil || strings.Contains(err.Error(), "400 Bad Request") {
+		t.Fatalf("the pod reached the machine's kubelet at %s: %v %s", kubelet, err, out)
+	}
+	if after := podfwDrops(t, "ADDRTYPE"); after <= before {
+		t.Fatalf("the pod firewall dropped nothing to the host (%d then %d)", before, after)
 	}
 
 	cidr, err := SrvKubectl("get", "node", ctrl.node, "-o", "jsonpath={.spec.podCIDR}")
