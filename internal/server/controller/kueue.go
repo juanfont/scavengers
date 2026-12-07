@@ -222,9 +222,15 @@ func ApplyKueue(ctx context.Context, dyn dynamic.Interface, d Desired) error {
 	// A refused cluster object, as a changed RuntimeClass handler can be,
 	// must not stop quota and holds, so its error waits until the end.
 	var errs []error
+	// The tenant RoleBindings need the admission policies, which are the
+	// only check on a Job's fields, so they wait until the policies apply.
+	policiesFailed := false
 	for _, o := range d.Cluster {
 		if err := applyKind(ctx, dyn, o); err != nil {
 			errs = append(errs, err)
+			if o.GroupVersionKind().Group == "admissionregistration.k8s.io" {
+				policiesFailed = true
+			}
 		}
 	}
 	for _, s := range []struct {
@@ -242,6 +248,9 @@ func ApplyKueue(ctx context.Context, dyn dynamic.Interface, d Desired) error {
 		}
 	}
 	for _, o := range d.Namespaced {
+		if policiesFailed && o.GetKind() == "RoleBinding" {
+			continue
+		}
 		if err := applyKind(ctx, dyn, o); err != nil {
 			return err
 		}

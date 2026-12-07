@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
 	k8stesting "k8s.io/client-go/testing"
 )
 
@@ -308,5 +310,41 @@ func TestRuntimeClassFailureDoesNotStopTheRest(t *testing.T) {
 		if _, err := dyn.Resource(c.gvr).Namespace(c.ns).Get(ctx, c.name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("%s %s not applied: %v", c.gvr.Resource, c.name, err)
 		}
+	}
+}
+
+func TestPolicyFailureSkipsTenantRoleBindings(t *testing.T) {
+	ctx := context.Background()
+	build := func() Desired {
+		d := KueueObjects(teams, classes, testQuota(), false)
+		d.Cluster, d.Namespaced = TenancyObjects(teams, "runc", nil)
+		d.Cluster = append(d.Cluster, PolicyObjects(map[string]types.Slot{})...)
+		return d
+	}
+	rb := func(dyn dynamic.Interface) error {
+		_, err := dyn.Resource(roleBindingGVR).Namespace("team-a").Get(ctx, "scav-tenant", metav1.GetOptions{})
+		return err
+	}
+
+	dyn := fakeDyn()
+	dyn.PrependReactor("patch", "validatingadmissionpolicies", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewInternalError(errors.New("down"))
+	})
+	if err := ApplyKueue(ctx, dyn, build()); err == nil {
+		t.Fatal("the policy error was swallowed")
+	}
+	if err := rb(dyn); !apierrors.IsNotFound(err) {
+		t.Fatalf("role binding after a policy failure: %v", err)
+	}
+	if _, err := dyn.Resource(localQueueGVR).Namespace("team-a").Get(ctx, "default", metav1.GetOptions{}); err != nil {
+		t.Fatalf("local queue not applied: %v", err)
+	}
+
+	ok := fakeDyn()
+	if err := ApplyKueue(ctx, ok, build()); err != nil {
+		t.Fatal(err)
+	}
+	if err := rb(ok); err != nil {
+		t.Fatalf("role binding with working policies: %v", err)
 	}
 }
