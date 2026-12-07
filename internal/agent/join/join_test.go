@@ -299,7 +299,7 @@ func TestJoinWritesManifest(t *testing.T) {
 	}
 	k3s := read(K3sConfigPath)
 	for _, want := range []string{`server: "https://198.18.0.1:6443"`, `token: "K10abc::server:tok1"`, `node-name: "scav-m1-1"`,
-		`node-taint: ["scav.dev/pending=true:NoSchedule"]`} {
+		`node-taint: ["scav.dev/pending=true:NoSchedule"]`, `resolv-conf: "/run/scav/resolv.conf"`} {
 		if !strings.Contains(k3s, want) {
 			t.Errorf("k3s config lacks %s:\n%s", want, k3s)
 		}
@@ -440,11 +440,16 @@ func TestLeaveRemovesOnlyManifest(t *testing.T) {
 	writeFile(t, filepath.Join(root, "etc/hosts"), "127.0.0.1 localhost\n")
 	srv := newEnrolServer(t)
 	o, _ := options(t, root, srv)
+	if err := os.MkdirAll(filepath.Join(root, "run"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	before := snapshot(t, root)
 
 	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
 		t.Fatal(err)
 	}
+	// The agent writes this one, so it is not in the manifest.
+	writeFile(t, filepath.Join(root, "run/scav/resolv.conf"), "nameserver 10.42.0.1\n")
 	kept, err := Leave(context.Background(), o)
 	if err != nil {
 		t.Fatal(err)
@@ -454,6 +459,18 @@ func TestLeaveRemovesOnlyManifest(t *testing.T) {
 	}
 	srv.check(t)
 	diffSnapshots(t, before, snapshot(t, root))
+}
+
+func TestLeaveWithoutResolvConf(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, _ := options(t, root, srv)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Leave(context.Background(), o); err != nil {
+		t.Fatalf("leave with no resolv.conf: %v", err)
+	}
 }
 
 func TestLeaveLeavesExistingCNIBin(t *testing.T) {

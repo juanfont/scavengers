@@ -50,6 +50,7 @@ import (
 	"github.com/juanfont/scavengers/internal/agent/nriplugin"
 	"github.com/juanfont/scavengers/internal/agent/owner"
 	"github.com/juanfont/scavengers/internal/agent/podfw"
+	"github.com/juanfont/scavengers/internal/agent/podns"
 	"github.com/juanfont/scavengers/internal/agent/proc"
 	"github.com/juanfont/scavengers/internal/agent/reclaim"
 	"github.com/juanfont/scavengers/internal/agent/report"
@@ -105,6 +106,14 @@ type Config struct {
 	// retried every DNATInterval.
 	PodFW        podfw.Runner
 	DNATInterval time.Duration
+	// The pod DNS forwarder. ResolvConf is what kubelet hands pods, default
+	// podns.ResolvConfPath. PodNSPort is the port on the bridge gateway,
+	// default 53. UpstreamFiles are read for the host's resolvers, default
+	// podns.DefaultUpstreamFiles. The forwarder is retried every
+	// DNATInterval.
+	ResolvConf    string
+	PodNSPort     int
+	UpstreamFiles []string
 	// IdentityPath is the incarnation key that signs reports, default
 	// identity next to StatePath. ReportInterval is the time between
 	// reports, default 5 s.
@@ -162,6 +171,10 @@ func (c Config) withDefaults() Config {
 	str(&c.K3sConfig, filepath.Join(dir, "k3s-agent.yaml"))
 	str(&c.K3s, join.DefaultK3s)
 	str(&c.ForwardAddr, dnat.ForwardAddr)
+	str(&c.ResolvConf, podns.ResolvConfPath)
+	if c.PodNSPort == 0 {
+		c.PodNSPort = podns.Port
+	}
 	if c.PodFW == nil {
 		c.PodFW = podfw.Exec{}
 	}
@@ -309,12 +322,15 @@ func Run(ctx context.Context, c Config) error {
 	// first pod firewall install and DNAT check, up to about 50 s if
 	// iptables hangs, which only keeps it shut longer. A failed pod firewall
 	// install saves the podfw hold before the gate can open, and retries.
+	// The pod DNS forwarder is the same: its resolv.conf is written and its
+	// sockets bound before k3s starts, or the podns hold is saved.
 	// Nothing else here holds it up, and k3s may start before the gate
 	// opens: the hook refuses tenants until then. The reporter starts with
 	// them; a reclaim before this point reports nothing. Run stops it all
 	// before it returns.
 	if isJoined {
 		wg.Go(d.startPodFW(jst))
+		wg.Go(d.startPodNS(jst))
 		j := startJoined(ctx, c, jst, d.snapshot)
 		var answers <-chan joinproto.ReportAnswer
 		if j.rep != nil {

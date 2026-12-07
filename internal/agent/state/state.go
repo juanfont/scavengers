@@ -25,6 +25,7 @@ const (
 	GPUUnreadable    Reason = "gpu-unreadable"
 	UnknownState     Reason = "unknown-state"
 	PodFW            Reason = "podfw"
+	PodNS            Reason = "podns"
 )
 
 // Hold records one reason the machine is not lent.

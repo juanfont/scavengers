@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -128,6 +129,13 @@ while :; do sleep 0.05; done`)
 	f.cfg.Iptables = ipt
 	f.cfg.PodFW = podfw.NewFake()
 	f.cfg.ForwardAddr = freeAddr(f.t)
+	// Kubelet's resolv.conf and the forwarder stay out of /run and port 53.
+	f.cfg.ResolvConf = filepath.Join(f.t.TempDir(), "resolv.conf")
+	_, port, _ := net.SplitHostPort(freeAddr(f.t))
+	f.cfg.PodNSPort, _ = strconv.Atoi(port)
+	up := filepath.Join(f.t.TempDir(), "upstream")
+	must(f.t, os.WriteFile(up, []byte("nameserver 192.0.2.53\n"), 0o644))
+	f.cfg.UpstreamFiles = []string{up}
 	f.cfg.DNATInterval = 50 * time.Millisecond
 	return ipt, record
 }
@@ -805,5 +813,64 @@ func TestPodFWHoldFromEarlierRunClears(t *testing.T) {
 	f.waitPhase(state.Lending)
 	if !fw.HasChain(false) {
 		t.Error("the pod firewall was never installed")
+	}
+}
+
+// TestPodNSWritesResolvConfAndServes checks a joined agent names the bridge
+// gateway in kubelet's resolv.conf and holds nothing, so the forwarder bound.
+func TestPodNSWritesResolvConfAndServes(t *testing.T) {
+	nodes(t)
+	f := newFixture(t)
+	f.joined()
+	f.run()
+	rep := f.waitPhase(state.Lending)
+	if len(rep.Holds) != 0 {
+		t.Errorf("holds %v", rep.Holds)
+	}
+	b, err := os.ReadFile(f.cfg.ResolvConf)
+	must(t, err)
+	if string(b) != "nameserver 10.40.1.1\n" {
+		t.Errorf("resolv.conf %q", b)
+	}
+}
+
+// TestPodNSBindFailureHoldsThenClears checks a forwarder that cannot bind
+// keeps the gate shut with the podns hold saved, retries, and on success
+// clears that hold and only that one.
+func TestPodNSBindFailureHoldsThenClears(t *testing.T) {
+	nodes(t)
+	f := newFixture(t)
+	f.joined()
+	// A listener on every address of the port makes the gateway bind fail.
+	busy, err := net.Listen("tcp", ":0")
+	must(t, err)
+	defer busy.Close()
+	_, port, _ := net.SplitHostPort(busy.Addr().String())
+	f.cfg.PodNSPort, _ = strconv.Atoi(port)
+	f.persist(state.Pause)
+	f.run()
+
+	rep := f.do(api.OpStatus)
+	if rep.Phase != string(state.Quarantined) || !slices.Contains(rep.Holds, string(state.PodNS)) {
+		t.Fatalf("status %+v, want quarantined with podns", rep)
+	}
+	st, err := state.Load(f.cfg.StatePath)
+	must(t, err)
+	if _, ok := st.Holds[state.PodNS]; !ok {
+		t.Fatalf("podns hold not saved: %v", st.Holds)
+	}
+	hc, err := api.Dial(f.cfg.HookSocket)
+	must(t, err)
+	if r, err := hc.Do(api.Request{Op: api.OpAdmit, ID: "c1", Namespace: "team", Pod: "p"}); err != nil || r.OK {
+		t.Fatalf("admit with the DNS forwarder down = %+v, %v", r, err)
+	}
+
+	busy.Close()
+	eventually(t, "the podns hold to clear", func() bool {
+		return !slices.Contains(f.do(api.OpStatus).Holds, string(state.PodNS))
+	})
+	rep = f.do(api.OpStatus)
+	if !slices.Equal(rep.Holds, []string{string(state.Pause)}) {
+		t.Errorf("holds %v after the clear, want only pause", rep.Holds)
 	}
 }

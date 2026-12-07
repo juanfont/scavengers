@@ -16,6 +16,7 @@ import (
 
 	"github.com/juanfont/scavengers/internal/agent/dnat"
 	"github.com/juanfont/scavengers/internal/agent/podfw"
+	"github.com/juanfont/scavengers/internal/agent/podns"
 	"github.com/juanfont/scavengers/internal/agent/state"
 	"github.com/juanfont/scavengers/internal/joinproto"
 )
@@ -29,7 +30,7 @@ var ErrNotJoined = errors.New("this machine has not joined")
 // server this install is leaving, and removes what install.json lists, newest
 // first, and join.json and the key last. It also removes the agent's DNAT rule
 // and tailnet state, k3s's node identity, Scav's pod bridge and the island's
-// address leases. A file that
+// address leases, and the pods' resolv.conf. A file that
 // changed since join wrote it is left in place and returned; join.json, the key
 // and the lock file are scav's own and go whatever they hold. It refuses while
 // the agent, or another join or leave, runs. When the server cannot be told it
@@ -155,6 +156,11 @@ func removeAgentState(ctx context.Context, o Options) {
 	if err := podfw.Remove(ctx, o.PodFW); err != nil && !errors.Is(err, exec.ErrNotFound) {
 		fmt.Fprintf(o.Stderr, "could not remove the tenant pod firewall: %v\n", err)
 	}
+	// The agent wrote pods' resolv.conf, and it may be gone already.
+	if err := os.Remove(o.path(podns.ResolvConfPath)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(o.Stderr, "could not remove %s: %v\n", podns.ResolvConfPath, err)
+	}
+	os.Remove(filepath.Dir(o.path(podns.ResolvConfPath)))
 	if err := os.RemoveAll(o.path(TailnetDir)); err != nil {
 		fmt.Fprintf(o.Stderr, "could not remove %s: %v\n", TailnetDir, err)
 	}

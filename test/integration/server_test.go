@@ -382,6 +382,23 @@ spec:
 			t.Fatalf("attempt %d: the pod reached the donor peer under default deny", i+1)
 		}
 	}
+
+	// Pods cannot reach CoreDNS, so the agent serves DNS on the bridge
+	// gateway and kubelet points pods at it. The Docker network's resolver
+	// knows the server by name, and nothing here reaches the internet.
+	gw := cidr.Masked().Addr().Next().String()
+	rc, err := SrvKubectl("-n", tenantNS, "exec", tenantPod, "--", "cat", "/etc/resolv.conf")
+	must(t, err)
+	if !strings.Contains(rc, "nameserver "+gw+"\n") {
+		t.Fatalf("the pod's resolv.conf does not name the gateway %s:\n%s", gw, rc)
+	}
+	if err := waitFor(30*time.Second, time.Second, func() bool {
+		out, err := SrvKubectl("-n", tenantNS, "exec", tenantPod, "--", "nslookup", srvName)
+		return err == nil && strings.Contains(out, tp.srvIP)
+	}); err != nil {
+		out, _ := SrvKubectl("-n", tenantNS, "exec", tenantPod, "--", "nslookup", srvName)
+		t.Fatalf("the pod cannot resolve %s through the gateway, want %s:\n%s", srvName, tp.srvIP, out)
+	}
 }
 
 func TestReplayRefused(t *testing.T) {

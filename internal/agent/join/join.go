@@ -52,6 +52,7 @@ import (
 	"github.com/juanfont/scavengers/internal/agent/dnat"
 	"github.com/juanfont/scavengers/internal/agent/gpu"
 	"github.com/juanfont/scavengers/internal/agent/podfw"
+	"github.com/juanfont/scavengers/internal/agent/podns"
 	"github.com/juanfont/scavengers/internal/agent/statelock"
 	"github.com/juanfont/scavengers/internal/joinproto"
 )
@@ -763,7 +764,8 @@ func cniConfig(podCIDR string) []byte {
 	return append(b, '\n')
 }
 
-// k3sConfig is the agent's k3s config. Values are JSON, which YAML reads as
+// k3sConfig is the agent's k3s config. Kubelet hands pods the resolv.conf the
+// agent writes, which names the bridge gateway where it serves DNS. Values are JSON, which YAML reads as
 // it is. Labels come from the server after approval, so none here. The node
 // registers with the pending taint, which the server removes on approval, so
 // no pod lands on it before then.
@@ -773,7 +775,8 @@ func k3sConfig(r joinproto.EnrolResponse) []byte {
 		"server: " + q("https://"+joinproto.APIAddress) + "\n" +
 		"token: " + q(r.K3sToken) + "\n" +
 		"node-name: " + q(r.NodeName) + "\n" +
-		"node-taint: [" + q(joinproto.PendingTaint+"=true:NoSchedule") + "]\n")
+		"node-taint: [" + q(joinproto.PendingTaint+"=true:NoSchedule") + "]\n" +
+		"resolv-conf: " + q(podns.ResolvConfPath) + "\n")
 }
 
 // ErrLocked is the answer when the state dir lock is held. The agent gives it
