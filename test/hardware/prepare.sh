@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
 # Writes the server side of the hardware run into a directory: binaries, a
-# private CA and certificate for the server's address, scav-server's config,
-# the Kueue manifest and up.sh, which starts it all in Docker.
+# private CA and certificate for the server's address, scav-server's config
+# and up.sh, which starts it all in Docker.
 #
 # Usage: prepare.sh <server address> <out dir> <bin dir>
-# <bin dir> holds scav-server and fakeidp. Copy <out dir> to the server host
-# and run up.sh there. Its user needs Docker, not root.
+# <bin dir> holds scav-server and fakeidp. scav-server is the one file
+# `just release` builds, with k3s inside, so the server runs in managed mode
+# and installs Kueue and the device plugin itself. Copy <out dir> to the
+# server host and run up.sh there. Its user needs Docker, not root. Donors
+# get the one scav that `just release` built, copied by hand, then scav join.
+# Both files should be signed with the same key, or agents refuse updates.
 set -euo pipefail
 addr=$1 out=$2 bin=$3
 root=$(cd "$(dirname "$0")/../.." && pwd)
 mkdir -p "$out/bin" "$out/tls" "$out/etc"
 cp "$bin/scav-server" "$bin/fakeidp" "$out/bin/"
-cp "$root/deploy/kueue/kueue-v0.21.0.yaml" "$out/kueue.yaml"
 cp "$(dirname "$0")/up.sh" "$(dirname "$0")/init.sh" "$out/"
 
 if [ ! -f "$out/tls/ca.pem" ]; then
@@ -61,7 +64,7 @@ tailnet:
 tenant:
   egress_cidrs: []
 k3s:
-  binary: /bin/k3s
+  managed: true
   kubeconfig: /etc/rancher/k3s/k3s.yaml
   api_upstream: "127.0.0.1:6443"
   runtime_handler: nvidia

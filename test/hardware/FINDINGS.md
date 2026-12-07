@@ -39,13 +39,13 @@ Test 17, owner probes, p50 and max:
 
 ## Gaps found
 
-1. Nothing advertised `nvidia.com/gpu`. The run used NVIDIA's device plugin as a DaemonSet in `kube-system`, with tolerations for `scav.dev/pending` and `scav.dev/held` and `runtimeClassName: nvidia`. Decided: v0.1 ships NVIDIA's plugin, applied by scav-server with those settings and a pinned version.
-2. The drop-in only covered `runc`. Fixed here for `nvidia`. Any other handler k3s finds, such as `nvidia-experimental` or `crun`, would still start without the hook. Admission pins the runtime class for tenants, so this is a second line only.
-3. No pod PID limit and no owner reservation. `scav join` writes no `pod-max-pids`, `kube-reserved` or `system-reserved`, so the node offers all 12 CPUs and 82 GB, and a fork bomb could take the host's PIDs. README.md says allocatable has the owner's reservation taken out. It doesn't yet.
-4. A start the gate refuses fails its pod without `scav.dev/Reclaimed`, so it costs a Job retry.
+1. Nothing advertised `nvidia.com/gpu`. The run used NVIDIA's device plugin as a DaemonSet in `kube-system`, with tolerations for `scav.dev/pending` and `scav.dev/held` and `runtimeClassName: nvidia`. Decided: v0.1 ships NVIDIA's plugin, applied by scav-server with those settings and a pinned version. Closed in 1f68aed.
+2. The drop-in only covered `runc`. Fixed here for `nvidia`. Any other handler k3s finds, such as `nvidia-experimental` or `crun`, would still start without the hook. Admission pins the runtime class for tenants, so this is a second line only. Closed for `nvidia` in 00487d4, on the earlier hardware branch. Other handlers are still not covered.
+3. No pod PID limit and no owner reservation. `scav join` writes no `pod-max-pids`, `kube-reserved` or `system-reserved`, so the node offers all 12 CPUs and 82 GB, and a fork bomb could take the host's PIDs. README.md says allocatable has the owner's reservation taken out. It doesn't yet. Closed in 5fdc53b.
+4. A start the gate refuses fails its pod without `scav.dev/Reclaimed`, so it costs a Job retry. Closed in 464e996 and a379829.
 5. Each reclaim pushes a Job's next start further out. Kubernetes doubles the wait between replacement pods even for failures the Job ignores, and Kueue evicts the workload when no pod appears within its 120 s `waitForPodsReady` and requeues it. After six reclaims the Job's next pod came 10.5 minutes after the last reclaim.
-6. The server's own tailnet node checks Headscale's certificate. With a private CA, scav-server needs the CA, here through `tailnet.ca_file`.
-7. `scav reclaim --wait` prints `scav: reclaim: EOF` when the agent dies mid-reclaim. It could say that the agent went away and the machine is still held.
+6. The server's own tailnet node checks Headscale's certificate. With a private CA, scav-server needs the CA, here through `tailnet.ca_file`. Closed in a0bc887.
+7. `scav reclaim --wait` prints `scav: reclaim: EOF` when the agent dies mid-reclaim. It could say that the agent went away and the machine is still held. Closed in 464e996 and a379829.
 
 ## Other notes
 

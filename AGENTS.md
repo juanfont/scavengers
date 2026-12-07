@@ -29,6 +29,8 @@ go test -race ./...
 
 Integration tests run on k3s in Docker. Set `SCAV_IT_IMAGES` for an air-gapped host, otherwise the nodes pull (see `test/integration/README.md`). They take a few minutes and must stay green: 7 agent tests, 7 controller tests, 9 server tests and 7 admission tests.
 
+Build tags. `release` turns on every embed, `withagent` adds the scav and its signature to `scav-server`. Both are set by `just release`. Without them nothing is embedded and `go test ./...` needs none of the embedded files. Release builds must not use `-trimpath`, since Go then drops `-ldflags` from the build info and the version is lost.
+
 CI runs unit tests on every push and the integration suites on pull requests and nightly. The GPU acceptance tests are not in CI.
 
 Go 1.27.4 or newer. Pinned stack: k3s v1.37.3+k3s1, containerd 2.3.7, NRI v0.12, Kueue v0.21.0, Headscale main v0.29.1-0.20261204150413-9597398856d5 embedded, with the `tailscale.com` it pins. The donor side of the tests uses stock Tailscale v1.106.4 and Headscale v0.29.8. Don't bump a pin without a reason and a test run.
@@ -59,6 +61,12 @@ Headscale's main module pins `tailscale.com`, wireguard-go and gvisor to version
 - `internal/cli/jobspec` the Job that `scav run` builds
 - `internal/joinproto` the join and leave messages and their signatures
 - `internal/update` release signatures and putting a new scav in place of the running one
+- `internal/version` the one version every binary reports
+- `internal/extract` installing the embedded k3s and hook, hash checked
+- `internal/k3spki` k3s's certificates and keys on P-384
+- `cmd/scav-hook` the small gate hook binary the base spec runs
+- `deploy/bundle` what release builds embed, fetched by `just fetch` and checked against `pins.go`
+- `deploy/release` the release public key and the signing tool
 - `cmd/scav-server` the server binary and its commands
 
 The server lives under `internal/server`:
@@ -66,6 +74,7 @@ The server lives under `internal/server`:
 - `tailnet` the embedded Headscale and the server's own node
 - `enrol` machines, incarnations, pod ranges and retirement
 - `k3s` join tokens, node labels and node deletion
+- `k3shost` the managed k3s and the host set up it needs
 - `agentapi` the signed report endpoint agents call over the tailnet
 - `controller` quota, taints and reclaimed marks from lending machines, and tenancy and admission policies
 - `controller/celtest` runs the admission rules' CEL in tests

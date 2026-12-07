@@ -31,6 +31,7 @@ One tested combination per release. `scav join` checks for cgroup v2 and this ex
 | cgroups | v2 only |
 | GPUs | NVIDIA compute cards that don't drive a display |
 | Kueue | v0.21.0 |
+| NVIDIA device plugin | v0.20.2, applied by the server |
 | Headscale | main at v0.29.1-0.20261204150413-9597398856d5, embedded in the server |
 | Tailscale | the `tailscale.com` that Headscale pins, v1.105.0-pre.0.20261112091541-a2da5fbcaa53, in the server and the agent |
 | Donor's own Tailscale | tested against tailscaled v1.106.4 and Headscale v0.29.8 |
@@ -44,6 +45,10 @@ One tested combination per release. `scav join` checks for cgroup v2 and this ex
 - The agent holds no Kubernetes credential.
 - Once joined, the agent reports its phase and holds to the server every `--report-interval`, 5 seconds by default, over the tailnet. A report names the pods the agent reclaimed, so the server marks them. The answer carries any admin hold and the pods bound to the node. Reclaim never waits on a report or an answer.
 - Losing the server kills nothing. After `--unreconciled-after`, 5 minutes by default, without an answer, the agent reconciles its pods with the first answer that lists them, and kills only containers whose pods are gone. Quota on the server drops after 15 seconds without a report, and that only stops new admissions.
+
+## Installing
+
+Each side is one file. Build both with `just release v0.1.0`, or take them from a GitHub release. Copy `scav-server` to the server host and `scav` to each donor. A release `scav-server` carries k3s, the `scav` agents update to and its signature. A release `scav` carries k3s and the gate hook. Nothing else is installed by hand. See Running the server and Joining a machine.
 
 ## Running the server
 
@@ -67,6 +72,8 @@ scav-server serve -c config.yml
 ```
 
 With `k3s.managed`, the default in a release build, it sets up the host as below, writes the authorization files from Admission, starts the k3s it carries with the flags listed in `config.example.yml`, which write its kubeconfig to `k3s.kubeconfig`, and waits up to 3 minutes for the server node to be Ready. Each step can run again at the next start. A host without root, `ip`, `nft`, nf_tables in the kernel or the dummy link type stops serve before anything changes, with `k3s host: <what> missing`. If k3s exits, the server logs it and starts it again after 5 seconds. On shutdown it sends k3s SIGTERM and kills it after 30 seconds. k3s's output goes to `k3s.log` in `data_dir`, and the previous run's to `k3s.log.1`. A build without k3s inside runs `k3s.binary`, which managed mode then needs.
+
+k3s makes P-256 certificates at its very first start. The server replaces them with P-384 ones, and does not revoke the old ones. They were only in use before any machine joined.
 
 The server, not k3s, hands each node its pod range from `10.40.0.0/13`. With `--bind-address=198.18.0.1`, k3s listens on that address and on loopback, and its kubeconfig points at `https://198.18.0.1:6443`.
 
@@ -160,7 +167,7 @@ oidc:
 
 ## Kueue and the device plugin
 
-The server applies Kueue (`deploy/kueue/kueue-v0.21.0.yaml`) and NVIDIA's device plugin (`deploy/nvidia/device-plugin-v0.20.2.yaml`) at start when `k3s.managed` is set. It pins Kueue to the server node by the `node-role.kubernetes.io/control-plane` label, keeps the device plugin off it and waits for the Kueue webhook. A failed apply stops the server. See [deploy/kueue/README.md](deploy/kueue/README.md). Its controller config manages Jobs in labelled team namespaces, waits for pods to be ready for 120 seconds and leaves `ephemeral-storage` out of quota, since every Job must limit it and no ClusterQueue covers it.
+The server applies Kueue (`deploy/kueue/kueue-v0.21.0.yaml`) and NVIDIA's device plugin (`deploy/nvidia/device-plugin-v0.20.2.yaml`) at start when `k3s.managed` is set. It pins Kueue to the server node by the `node-role.kubernetes.io/control-plane` label, keeps the device plugin off it and waits for the Kueue webhook. A failed apply stops the server. The server applies both again at every start, so manual edits to them are reverted. See [deploy/kueue/README.md](deploy/kueue/README.md). Its controller config manages Jobs in labelled team namespaces, waits for pods to be ready for 120 seconds and leaves `ephemeral-storage` out of quota, since every Job must limit it and no ClusterQueue covers it.
 
 ## Node limits
 
@@ -306,6 +313,23 @@ scav-server machine retire <machine id> -c config.yml
 
 Run the agent under systemd with `KillMode=process`. Otherwise restarting `scav` kills k3s's containers.
 
+## Updating
+
+The server carries one `scav`, and it is the version every update goes to. An admin asks a machine to update with the Update button on the Machines page, or:
+
+```
+scav-server machine update <machine id> -c config.yml
+scav-server machine update --all -c config.yml
+```
+
+The agent fetches the `scav` on its next report, checks its signature against the release key it was built with, extracts the k3s and hook of that version, and restarts on it with exit code 75. The version it reports is read from the signed binary. The gate stays shut through the restart, and the agent does not update during a reclaim or while a `scav exec` session runs. A bad signature or a partial download leaves the old `scav` running.
+
+The old `scav` is kept as `scav.old` beside it. An agent whose new version crash-loops before it starts k3s is not rolled back automatically, and the machine stays held. Put `scav.old` back by hand.
+
+On any machine, `scav update` replaces the user's own `scav` with the one the server carries, after the same signature check.
+
+The release key is `deploy/release/release.pub`. It is a development key until the owner replaces it, see `deploy/release/README.md`. Agents and `scav update` accept only a `scav` signed with the private half.
+
 ## Running a Job
 
 Log in once. The portal's address must be HTTPS, except on loopback:
@@ -426,7 +450,7 @@ scav run IMAGE [-- CMD...]
 go test -race ./...
 ```
 
-The integration suite runs the real binary on k3s in Docker with a fake GPU. It has 7 agent tests, 6 controller tests, 7 server tests and 7 admission tests. They cover reclaim, quota, taints, reclaimed pods, holds, join, approval, leave, re-joining, retirement, login, the proxy, the admission rules and pod networking. The donor tailnet in the harness can take up to about 2 minutes to warm up, which makes some runs flaky. See [test/integration/README.md](test/integration/README.md) for the images it needs.
+The integration suite runs the real binary on k3s in Docker with a fake GPU. It has 7 agent tests, 7 controller tests, 9 server tests and 7 admission tests. They cover reclaim, quota, taints, reclaimed pods, holds, join, approval, leave, re-joining, retirement, login, the proxy, the admission rules and pod networking. The donor tailnet in the harness can take up to about 2 minutes to warm up, which makes some runs flaky. See [test/integration/README.md](test/integration/README.md) for the images it needs.
 
 ```
 SCAV_IT_IMAGES=/path/to/images go test -tags integration -timeout 60m ./test/integration/
@@ -441,6 +465,13 @@ SCAV_IT_IMAGES=/path/to/images go test -tags integration -timeout 60m ./test/int
 | `internal/agent` | the agent's packages |
 | `internal/cli` | owner commands, join, leave, login, token and run |
 | `internal/server` | the portal, enrolment, controller, agent API, embedded Headscale and k3s glue |
+| `cmd/scav-hook` | the gate hook, a small binary |
+| `internal/version` | the one version every binary reports |
+| `internal/update` | release signatures and replacing a running scav |
+| `internal/extract` | installing carried files with a hash check |
+| `internal/k3spki` | k3s's keys on P-384 |
+| `deploy/bundle` | what release builds embed, fetched by `just fetch` |
+| `deploy/release` | the release public key and the signing tool |
 | `deploy/kueue` | Kueue manifest with Scavengers' config |
 | `deploy/nvidia` | NVIDIA device plugin manifest |
 | `internal/joinproto` | the join and leave protocol |
