@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/juanfont/scavengers/deploy/bundle"
+	"github.com/juanfont/scavengers/internal/server/enrol"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/viper"
@@ -475,5 +476,11 @@ func TestK3sServerPodCIDRInvalid(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: err = %v, want %q", cidr, err, want)
 		}
+	}
+}
+
+func TestAgentPoolIsEnrolClusterCIDR(t *testing.T) {
+	if agentPool != enrol.ClusterCIDR {
+		t.Fatalf("agentPool %v, enrol.ClusterCIDR %v", agentPool, enrol.ClusterCIDR)
 	}
 }

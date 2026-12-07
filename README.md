@@ -66,7 +66,7 @@ Run the server as root:
 scav-server serve -c config.yml
 ```
 
-With `k3s.managed`, the default in a release build, it sets up the host as below, writes the authorization files from Admission, starts the k3s it carries with the flags listed in `config.example.yml` and waits up to 3 minutes for the server node to be Ready. Each step can run again at the next start. A host without root, `ip`, `nft` or the dummy link type stops serve before anything changes, with `k3s host: <what> missing`. If k3s exits, the server logs it and starts it again after 5 seconds. On shutdown it sends k3s SIGTERM and kills it after 30 seconds. k3s's output goes to `k3s.log` in `data_dir`. A build without k3s inside runs `k3s.binary`, which managed mode then needs.
+With `k3s.managed`, the default in a release build, it sets up the host as below, writes the authorization files from Admission, starts the k3s it carries with the flags listed in `config.example.yml`, which write its kubeconfig to `k3s.kubeconfig`, and waits up to 3 minutes for the server node to be Ready. Each step can run again at the next start. A host without root, `ip`, `nft`, nf_tables in the kernel or the dummy link type stops serve before anything changes, with `k3s host: <what> missing`. If k3s exits, the server logs it and starts it again after 5 seconds. On shutdown it sends k3s SIGTERM and kills it after 30 seconds. k3s's output goes to `k3s.log` in `data_dir`, and the previous run's to `k3s.log.1`. A build without k3s inside runs `k3s.binary`, which managed mode then needs.
 
 The server, not k3s, hands each node its pod range from `10.40.0.0/13`. With `--bind-address=198.18.0.1`, k3s listens on that address and on loopback, and its kubeconfig points at `https://198.18.0.1:6443`.
 
@@ -95,7 +95,7 @@ With `k3s.managed: false`, run k3s yourself with those flags and set up these th
 
   Managed mode loads it at every start. By hand, load it at boot, before k3s starts, for example from `/etc/nftables.conf`. It is a table of its own, so k3s and kube-proxy don't touch it, and a drop there holds whatever their chains accept. Port 6444 is kube-apiserver itself on `127.0.0.1`, and kube-proxy turns on `route_localnet`, so it is dropped too. It needs `nft`, which hosts on iptables-nft have too. Use the bridge name from the CNI config below if yours differs. From another machine, `nc -z -w 3 <server> 6443` must fail.
 
-- A CNI config for the server's own node, since flannel is off. Use a bridge with host-local on a range outside `10.40.0.0/13`, so it never overlaps the agents' pool. Managed mode uses `k3s.server_pod_cidr`, `10.39.255.0/24` by default. Managed mode refuses a real `/opt/cni/bin` directory, since another CNI owns it:
+- A CNI config for the server's own node, since flannel is off. Use a bridge with host-local on a range outside `10.40.0.0/13`, so it never overlaps the agents' pool. Managed mode uses `k3s.server_pod_cidr`, `10.39.255.0/24` by default. Managed mode refuses an `/opt/cni/bin` that is anything but this link, since another CNI owns it:
 
   ```
   mkdir -p /etc/cni/net.d /opt/cni

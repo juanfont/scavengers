@@ -13,7 +13,7 @@ import (
 )
 
 func TestK3sServerArgs(t *testing.T) {
-	got := ServerArgs("/var/lib/scav-server/authz/authz.yaml")
+	got := ServerArgs("/var/lib/scav-server/authz/authz.yaml", "/etc/rancher/k3s/k3s.yaml")
 	want := []string{
 		"server",
 		"--flannel-backend=none",
@@ -26,9 +26,47 @@ func TestK3sServerArgs(t *testing.T) {
 		"--disable", "metrics-server",
 		"--disable", "servicelb",
 		"--kube-apiserver-arg=authorization-config=/var/lib/scav-server/authz/authz.yaml",
+		"--write-kubeconfig=/etc/rancher/k3s/k3s.yaml",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("args:\n%q\nwant:\n%q", got, want)
+	}
+}
+
+func logFile(t *testing.T, dir string) *os.File {
+	t.Helper()
+	f, err := os.Create(filepath.Join(dir, "k3s.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	return f
+}
+
+func TestOpenLogKeepsOneOlderRun(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "k3s.log")
+	for _, run := range []string{"one", "two", "three"} {
+		f, err := openLog(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.WriteString(run + "\n")
+		f.Close()
+	}
+	if b, _ := os.ReadFile(path); string(b) != "three\n" {
+		t.Errorf("k3s.log = %q", b)
+	}
+	if b, _ := os.ReadFile(path + ".1"); string(b) != "two\n" {
+		t.Errorf("k3s.log.1 = %q", b)
+	}
+	if _, err := os.Stat(path + ".2"); !os.IsNotExist(err) {
+		t.Error("a third log was kept")
+	}
+}
+
+func TestOpenLogFailsAtOnce(t *testing.T) {
+	if _, err := openLog(filepath.Join(t.TempDir(), "missing", "k3s.log")); err == nil {
+		t.Fatal("opened a log in a directory that does not exist")
 	}
 }
 
@@ -63,18 +101,16 @@ func TestServerRestartsK3sThatExits(t *testing.T) {
 	starts := filepath.Join(dir, "starts")
 	s := &Server{
 		Binary:       script(t, "echo start >> "+starts+"\nexit 1\n"),
-		LogPath:      filepath.Join(dir, "k3s.log"),
+		Log:          logFile(t, dir),
 		RestartDelay: 20 * time.Millisecond,
 		StopGrace:    time.Second,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- s.Run(ctx) }()
+	go func() { s.Run(ctx); done <- nil }()
 	waitUntil(t, 5*time.Second, func() bool { return lines(starts) >= 3 })
 	cancel()
-	if err := <-done; err != nil {
-		t.Fatalf("Run: %v", err)
-	}
+	<-done
 }
 
 func TestServerStopsK3sWithSIGTERM(t *testing.T) {
@@ -83,13 +119,13 @@ func TestServerStopsK3sWithSIGTERM(t *testing.T) {
 	s := &Server{
 		Binary:       script(t, "trap 'echo term > "+term+"; exit 0' TERM\necho > "+started+"\nwhile :; do sleep 0.05; done\n"),
 		Args:         []string{"server"},
-		LogPath:      filepath.Join(dir, "k3s.log"),
+		Log:          logFile(t, dir),
 		RestartDelay: time.Hour,
 		StopGrace:    10 * time.Second,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- s.Run(ctx) }()
+	go func() { s.Run(ctx); done <- nil }()
 	waitUntil(t, 5*time.Second, func() bool { return lines(started) == 1 })
 	cancel()
 	select {
@@ -107,13 +143,13 @@ func TestServerKillsK3sAfterTheGrace(t *testing.T) {
 	started := filepath.Join(dir, "started")
 	s := &Server{
 		Binary:       script(t, "trap '' TERM\necho > "+started+"\nwhile :; do sleep 0.05; done\n"),
-		LogPath:      filepath.Join(dir, "k3s.log"),
+		Log:          logFile(t, dir),
 		RestartDelay: time.Hour,
 		StopGrace:    200 * time.Millisecond,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- s.Run(ctx) }()
+	go func() { s.Run(ctx); done <- nil }()
 	waitUntil(t, 5*time.Second, func() bool { return lines(started) == 1 })
 	stopped := time.Now()
 	cancel()
@@ -132,13 +168,13 @@ func TestServerLogsK3sOutput(t *testing.T) {
 	logPath := filepath.Join(dir, "k3s.log")
 	s := &Server{
 		Binary:       script(t, "echo hello from k3s\nexit 0\n"),
-		LogPath:      logPath,
+		Log:          logFile(t, dir),
 		RestartDelay: time.Hour,
 		StopGrace:    time.Second,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- s.Run(ctx) }()
+	go func() { s.Run(ctx); done <- nil }()
 	waitUntil(t, 5*time.Second, func() bool {
 		b, _ := os.ReadFile(logPath)
 		return strings.Contains(string(b), "hello from k3s")

@@ -14,6 +14,7 @@ import (
 type fakeRunner struct {
 	missing  map[string]bool // commands not on PATH
 	noDummy  bool            // the kernel has no dummy link type
+	noNFT    bool            // the kernel has no nf_tables
 	links    map[string]bool
 	calls    []string
 	nftInput []string
@@ -46,6 +47,10 @@ func (f *fakeRunner) Run(_ context.Context, stdin, name string, args ...string) 
 			return errors.New("File exists")
 		}
 		f.links[args[2]] = true
+	case call == "nft list tables":
+		if f.noNFT {
+			return errors.New("Error: Could not process rule: Protocol not supported")
+		}
 	case call == "nft -f -":
 		f.nftInput = append(f.nftInput, stdin)
 	}
@@ -146,11 +151,12 @@ func TestHostSetupNamesWhatIsMissing(t *testing.T) {
 		setup func(*fakeRunner)
 		want  string
 	}{
-		"not root":  {1000, func(*fakeRunner) {}, "k3s host: root missing"},
-		"no nft":    {0, func(r *fakeRunner) { r.missing["nft"] = true }, "k3s host: nft missing"},
-		"no ip":     {0, func(r *fakeRunner) { r.missing["ip"] = true }, "k3s host: ip missing"},
-		"no dummy":  {0, func(r *fakeRunner) { r.noDummy = true }, "k3s host: dummy link type missing"},
-		"all three": {1000, func(r *fakeRunner) { r.missing["nft"] = true; r.noDummy = true }, "k3s host: root missing"},
+		"not root":     {1000, func(*fakeRunner) {}, "k3s host: root missing"},
+		"no nft":       {0, func(r *fakeRunner) { r.missing["nft"] = true }, "k3s host: nft missing"},
+		"no ip":        {0, func(r *fakeRunner) { r.missing["ip"] = true }, "k3s host: ip missing"},
+		"no dummy":     {0, func(r *fakeRunner) { r.noDummy = true }, "k3s host: dummy link type missing"},
+		"no nf_tables": {0, func(r *fakeRunner) { r.noNFT = true }, "k3s host: nf_tables missing"},
+		"all three":    {1000, func(r *fakeRunner) { r.missing["nft"] = true; r.noDummy = true }, "k3s host: root missing"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newFakeRunner()
@@ -164,6 +170,10 @@ func TestHostSetupNamesWhatIsMissing(t *testing.T) {
 			if len(r.nftInput) != 0 {
 				t.Errorf("nft table loaded before the check failed")
 			}
+			// Adding the link is the dummy check itself, and the last one.
+			if name != "no dummy" && r.ran("ip link add") != 0 {
+				t.Errorf("link added before the check failed: %v", r.calls)
+			}
 			if n := r.ran("ip addr") + r.ran("ip link set"); n != 0 {
 				t.Errorf("link configured before the check failed: %v", r.calls)
 			}
@@ -174,17 +184,34 @@ func TestHostSetupNamesWhatIsMissing(t *testing.T) {
 	}
 }
 
-func TestHostSetupRefusesARealCNIBinDir(t *testing.T) {
-	r := newFakeRunner()
-	h := testHost(t, r, 0)
-	if err := os.MkdirAll(filepath.Join(h.Root, "opt/cni/bin"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	err := h.Setup(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "/opt/cni/bin is a directory") {
-		t.Fatalf("err = %v", err)
-	}
-	if len(r.calls) != 0 {
-		t.Errorf("ran %v before refusing", r.calls)
+func TestHostSetupRefusesAForeignCNIBin(t *testing.T) {
+	for name, tc := range map[string]struct {
+		make func(path string) error
+		want string
+	}{
+		"directory":  {func(p string) error { return os.MkdirAll(p, 0o755) }, "/opt/cni/bin is a directory"},
+		"file":       {func(p string) error { return os.WriteFile(p, nil, 0o755) }, "/opt/cni/bin is a file"},
+		"other link": {func(p string) error { return os.Symlink("/usr/lib/cni", p) }, `/opt/cni/bin links to "/usr/lib/cni"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newFakeRunner()
+			h := testHost(t, r, 0)
+			bin := filepath.Join(h.Root, "opt/cni/bin")
+			if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.make(bin); err != nil {
+				t.Fatal(err)
+			}
+			err := h.Setup(context.Background())
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+			for _, c := range r.calls {
+				if c != "nft list tables" {
+					t.Errorf("ran %q before refusing", c)
+				}
+			}
+		})
 	}
 }

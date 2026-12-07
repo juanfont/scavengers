@@ -455,8 +455,9 @@ func validateTailnet() string {
 	return errorText
 }
 
-// agentPool is the range the server hands agents' pod ranges from,
-// enrol.ClusterCIDR.
+// agentPool is the range the server hands agents' pod ranges from. It must
+// equal enrol.ClusterCIDR, which a test checks. types does not import enrol,
+// which pulls in Headscale.
 var agentPool = netip.MustParsePrefix("10.40.0.0/13")
 
 func validateK3s() string {

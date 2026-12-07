@@ -74,11 +74,11 @@ type Host struct {
 }
 
 // Setup checks the host, then puts VIP on VIPLink, loads the nftables table
-// and writes the server node's CNI config. A host without root, ip, nft or
-// the dummy link type fails before anything is changed, with an error naming
+// and writes the server node's CNI config. A host without root, ip, nft,
+// nf_tables or the dummy link type fails before anything is changed, with an error naming
 // what is missing. Each step can run again.
 func (h *Host) Setup(ctx context.Context) error {
-	if err := h.check(); err != nil {
+	if err := h.check(ctx); err != nil {
 		return err
 	}
 	if err := h.addLink(ctx); err != nil {
@@ -102,7 +102,7 @@ func (h *Host) Setup(ctx context.Context) error {
 }
 
 // check finds what the host lacks without changing anything.
-func (h *Host) check() error {
+func (h *Host) check(ctx context.Context) error {
 	euid := os.Geteuid
 	if h.Euid != nil {
 		euid = h.Euid
@@ -115,11 +115,26 @@ func (h *Host) check() error {
 			return fmt.Errorf("k3s host: %s missing", name)
 		}
 	}
-	// A real directory there belongs to another CNI. Replacing it with the
-	// link would break that.
+	// nft runs without nf_tables in the kernel, but then cannot load a table.
+	if err := h.Runner.Run(ctx, "", "nft", "list", "tables"); err != nil {
+		return fmt.Errorf("k3s host: nf_tables missing: %w", err)
+	}
+	// Anything else there belongs to another CNI. Replacing it with the link
+	// would break that.
 	bin := h.path(cniBinPath)
-	if st, err := os.Lstat(bin); err == nil && st.Mode()&fs.ModeSymlink == 0 {
+	st, err := os.Lstat(bin)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		return fmt.Errorf("k3s host: %w", err)
+	case st.Mode()&fs.ModeSymlink != 0:
+		if link, err := os.Readlink(bin); err != nil || link != k3sCNIDir {
+			return fmt.Errorf("k3s host: /%s links to %q, the server node needs it to link to %s", cniBinPath, link, k3sCNIDir)
+		}
+	case st.IsDir():
 		return fmt.Errorf("k3s host: /%s is a directory, the server node needs it to link to %s", cniBinPath, k3sCNIDir)
+	default:
+		return fmt.Errorf("k3s host: /%s is a file, the server node needs it to link to %s", cniBinPath, k3sCNIDir)
 	}
 	return nil
 }
