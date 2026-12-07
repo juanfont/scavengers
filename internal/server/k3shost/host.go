@@ -1,5 +1,5 @@
 // Package k3shost sets up the server host for k3s and runs the k3s server, as
-// README.md's server host section describes.
+// docs/operating.md describes.
 package k3shost
 
 import (

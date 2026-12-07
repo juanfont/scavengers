@@ -97,7 +97,7 @@ data_dir: "/var/lib/scav-server"
 # The k3s server on this host. With managed on, the default in a release
 # build, scav-server serve runs as root and sets up the host itself: it puts
 # 198.18.0.1/32 on the dummy interface scav-vip, loads the nftables table from
-# README.md, writes the server node's bridge CNI config on server_pod_cidr,
+# docs/operating.md, writes the server node's bridge CNI config on server_pod_cidr,
 # writes the authorization files and starts k3s server with these flags:
 #   --flannel-backend=none
 #   --advertise-address=198.18.0.1
@@ -109,8 +109,8 @@ data_dir: "/var/lib/scav-server"
 #   --kube-apiserver-arg=authorization-config=<data_dir>/authz/authz.yaml
 #   --write-kubeconfig=<k3s.kubeconfig>
 # The server, not k3s, hands each node its pod range from 10.40.0.0/13.
-# With managed off, do all of that by hand before serve starts. README.md has
-# the commands.
+# With managed off, do all of that by hand before serve starts. docs/operating.md
+# has the commands.
 k3s:
   managed: true
   # The k3s to run. A release build runs the one it carries and ignores
