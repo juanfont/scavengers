@@ -265,9 +265,11 @@ On the machine, as root:
 echo "$TOKEN" | scav join --server https://scav.example.com:8080
 ```
 
-Add `--ca ca.pem` when the portal's certificate comes from a private CA. It covers the portal only. The agent's tailnet node checks Headscale's certificate, at `tailnet.server_url`, against the system's roots, so that one must come from a public CA or a CA the system trusts. `scav` must be installed at `/opt/scav/bin/scav`, because the base runtime spec points the gate hook there. Build it with cgo so it has NVML.
+Add `--ca ca.pem` when the portal's certificate comes from a private CA. It covers the portal only. The agent's tailnet node checks Headscale's certificate, at `tailnet.server_url`, against the system's roots, so that one must come from a public CA or a CA the system trusts.
 
-Join writes the machine's identity, the containerd drop-in, the base runtime spec, the island CNI config and the k3s agent config. Then start the agent with `scav agent`, which supervises k3s. Start it within 10 minutes of `scav join`: that is how long k3s's bootstrap token lasts. If it lapses, run `scav leave`, get a new join token and join again.
+A release `scav` carries k3s and the gate hook, `scav-hook`. Join extracts both into `/var/lib/scav/bin/<version>/`, points the base runtime spec at that hook, copies `scav` to `/opt/scav/bin/scav` and installs `/etc/systemd/system/scav-agent.service`. A build without the `release` tag carries neither, so give join `--hook` and `--k3s`, and the agent `--k3s`. `scav version --bundle` lists what a build carries. Build it with cgo so it has NVML.
+
+Join also writes the machine's identity, the containerd drop-in, the island CNI config and the k3s agent config. Then start the agent with `systemctl enable --now scav-agent`. It supervises k3s, and refuses to start while the hook the base runtime spec runs is missing. Start it within 10 minutes of `scav join`: that is how long k3s's bootstrap token lasts. If it lapses, run `scav leave`, get a new join token and join again.
 
 The node registers with the `scav.dev/pending` NoSchedule taint and without tenant labels, so no pod runs on it. An admin approves it in the portal, or on the server:
 
@@ -279,11 +281,11 @@ After approval the server labels the node and removes the taint, and it can lend
 
 ## Leaving
 
-To take a machine out, stop the agent, then run `scav leave` as root. Leave refuses while the agent runs.
+To take a machine out, stop the agent with `systemctl disable --now scav-agent`, then run `scav leave` as root. Leave refuses while the agent runs.
 
 Stopping the agent stops k3s, but borrowed containers keep running. Leave kills every process in the pods' cgroups with `cgroup.kill`, waits for them to empty, and checks through NVML that nothing borrowed is left on the GPU. When NVML does not open it checks the cgroups only and says so. If it cannot show the borrowed processes gone it fails with `leave failed: borrowed containers still running` and changes nothing.
 
-Then it tells the server, which deletes the node and expires the tailnet node, and removes what join wrote. It also removes k3s's node identity, the certificates, keys and kubeconfigs in `/var/lib/rancher/k3s/agent` and `/etc/rancher/node/password`, deletes the `cni0` bridge and removes the island network's address leases in `/var/lib/cni/networks/scav-island`, so the machine can join again as a new node. It deletes `cni0` only when Scav's island CNI config or leases are there, since otherwise the bridge may be another network's, and says so when it keeps it. The rest of `/var/lib/rancher/k3s`, images and containerd's data among it, and k3s's iptables chains stay. Remove them by hand if you won't run k3s again.
+Then it tells the server, which deletes the node and expires the tailnet node, and removes what join wrote, the unit, `/opt/scav/bin/scav` and `/var/lib/scav/bin` among it. It also removes k3s's node identity, the certificates, keys and kubeconfigs in `/var/lib/rancher/k3s/agent` and `/etc/rancher/node/password`, deletes the `cni0` bridge and removes the island network's address leases in `/var/lib/cni/networks/scav-island`, so the machine can join again as a new node. It deletes `cni0` only when Scav's island CNI config or leases are there, since otherwise the bridge may be another network's, and says so when it keeps it. The rest of `/var/lib/rancher/k3s`, images and containerd's data among it, and k3s's iptables chains stay. Remove them by hand if you won't run k3s again.
 
 Join refuses to start when it finds k3s's node identity files and the machine has not joined. It names the files. `scav join --force-clean` removes them, and Scav's own `cni0` bridge if it is there. If you run k3s yourself on the machine, stop or remove it before you join.
 

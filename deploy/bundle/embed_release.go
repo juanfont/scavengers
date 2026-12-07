@@ -8,6 +8,9 @@ import (
 	"github.com/juanfont/scavengers/internal/version"
 )
 
+// Release reports whether this build carries its files.
+const Release = true
+
 //go:embed k3s
 var k3sData []byte
 

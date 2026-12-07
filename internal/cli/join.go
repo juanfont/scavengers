@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/juanfont/scavengers/deploy/bundle"
 	"github.com/juanfont/scavengers/internal/agent/gpu"
 	"github.com/juanfont/scavengers/internal/agent/join"
 )
@@ -33,9 +34,9 @@ func joinCmd(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("scav join", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	server := fs.String("server", "", "the portal's https address")
-	k3s := fs.String("k3s", join.DefaultK3s, "k3s binary")
+	k3s := fs.String("k3s", "", "k3s binary. Default the one this build carries, or "+join.DefaultK3s)
 	ca := fs.String("ca", "", "PEM file of CAs to trust for the portal, on top of the system's. The agent's tailnet node checks Headscale against the system's roots only")
-	hook := fs.String("hook", join.DefaultHookPath, "where scav is installed, run by the base spec as the OCI hook")
+	hook := fs.String("hook", "", "scav-hook, or scav, that the base spec runs as the OCI hook on every container start. Default the scav-hook this build carries")
 	forceClean := fs.Bool("force-clean", false, "remove k3s's node identity files, and Scav's own cni0 bridge if it is there, before joining")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *server == "" {
 		return badUsage(stderr)
@@ -50,6 +51,12 @@ func joinCmd(args []string, stdout, stderr io.Writer) int {
 		*ca = abs
 	}
 	o := join.Options{ServerURL: *server, K3s: *k3s, HookPath: *hook, CAFile: *ca, Stderr: stderr, ForceClean: *forceClean}
+	if f, ok := bundle.K3s(); ok {
+		o.K3sFile = &f
+	}
+	if f, ok := bundle.Hook(); ok {
+		o.HookFile = &f
+	}
 	joinOptions(&o)
 	var found join.K3sLeftovers
 	if o.ForceClean {

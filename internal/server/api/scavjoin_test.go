@@ -34,15 +34,21 @@ func TestScavJoinAndLeave(t *testing.T) {
 	if err := os.WriteFile(k3s, []byte("#!/bin/sh\necho 'k3s version "+join.K3sVersion+" (abc)'\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	hook := filepath.Join(root, join.DefaultHookPath)
+	const hookPath = "/usr/local/bin/scav-hook"
+	hook := filepath.Join(root, hookPath)
 	if err := os.MkdirAll(filepath.Dir(hook), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(hook, []byte("scav"), 0o755); err != nil {
+	if err := os.WriteFile(hook, []byte("hook"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	self := filepath.Join(t.TempDir(), "scav")
+	if err := os.WriteFile(self, []byte("scav"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	var warn bytes.Buffer
-	o := join.Options{Root: root, ServerURL: srv.URL, K3s: k3s, Hostname: "gpu-box", Client: srv.Client(), Stderr: &warn, Iptables: dnat.NewFake(), PodFW: podfw.NewFake()}
+	o := join.Options{Root: root, ServerURL: srv.URL, K3s: k3s, HookPath: hookPath, Self: self, Hostname: "gpu-box",
+		Client: srv.Client(), Stderr: &warn, Iptables: dnat.NewFake(), PodFW: podfw.NewFake()}
 
 	st, err := join.Join(t.Context(), o, func() (string, error) { return c.Token, nil })
 	if err != nil {

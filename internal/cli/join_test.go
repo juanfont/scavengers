@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"net/http"
@@ -13,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/juanfont/scavengers/deploy/bundle"
 	"github.com/juanfont/scavengers/internal/agent/dnat"
 	"github.com/juanfont/scavengers/internal/agent/join"
 	"github.com/juanfont/scavengers/internal/joinproto"
@@ -53,9 +56,18 @@ func joinMachine(t *testing.T) (root string, srv *httptest.Server, refuse *atomi
 		}
 	}))
 	t.Cleanup(srv.Close)
+	hook := []byte("scav-hook binary")
+	sum := sha256.Sum256(hook)
+	self := filepath.Join(t.TempDir(), "scav")
+	if err := os.WriteFile(self, []byte("scav binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	old := joinOptions
 	joinOptions = func(o *join.Options) {
 		o.Root, o.K3s, o.Client, o.Iptables = root, k3s, srv.Client(), dnat.NewFake()
+		// A dev build carries no hook; this stands in for a release build's.
+		o.HookFile = &bundle.File{Name: join.HookName, Version: "v0.1.0", SHA256: hex.EncodeToString(sum[:]), Data: hook}
+		o.Self = self
 	}
 	t.Cleanup(func() { joinOptions = old })
 	t.Setenv(EnvOwnerSocket, "/run/scav/agent.sock")

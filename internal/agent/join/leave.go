@@ -30,9 +30,10 @@ var ErrNotJoined = errors.New("this machine has not joined")
 // server this install is leaving, and removes what install.json lists, newest
 // first, and join.json and the key last. It also removes the agent's DNAT rule
 // and tailnet state, k3s's node identity, Scav's pod bridge and the island's
-// address leases, and the pods' resolv.conf. A file that
-// changed since join wrote it is left in place and returned; join.json, the key
-// and the lock file are scav's own and go whatever they hold. It refuses while
+// address leases, the pods' resolv.conf, and every k3s and scav-hook
+// extracted into BinDir. A file that changed since join wrote it is left in
+// place and returned; join.json, the key, the lock file and the installed
+// scav are scav's own and go whatever they hold. It refuses while
 // the agent, or another join or leave, runs. When the server cannot be told it
 // warns and goes on: an admin can retire the machine on the portal's Machines
 // page or with scav-server machine retire.
@@ -83,6 +84,9 @@ func Leave(ctx context.Context, o Options) (kept []string, err error) {
 	if err := cleanK3s(ctx, o); err != nil {
 		return nil, fmt.Errorf("%w, run scav leave again once that is fixed", err)
 	}
+	if err := removeBin(o); err != nil {
+		return nil, fmt.Errorf("%w, run scav leave again once that is fixed", err)
+	}
 
 	if lock.Created {
 		m.put(Entry{Kind: KindFile, Path: LockPath, SHA256: sum(nil)})
@@ -93,8 +97,8 @@ func Leave(ctx context.Context, o Options) (kept []string, err error) {
 }
 
 // recoverState handles join.json without install.json: it tells the server,
-// then removes join.json and the key, so join can run again. What else join
-// wrote is unknown, so it stays.
+// then removes join.json, the key and BinDir, so join can run again. What
+// else join wrote is unknown, so it stays.
 func recoverState(ctx context.Context, o Options) error {
 	if agentRunning(o.path(o.OwnerSocket)) {
 		return errors.New("the scav agent is running, stop it first")
@@ -111,12 +115,15 @@ func recoverState(ctx context.Context, o Options) error {
 	if err := cleanK3s(ctx, o); err != nil {
 		return err
 	}
+	if err := removeBin(o); err != nil {
+		return err
+	}
 	for _, p := range []string{StatePath, IdentityPath} {
 		if err := os.Remove(o.path(p)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
-	fmt.Fprintf(o.Stderr, "%s was missing, so only %s and %s were removed. Anything else join wrote is still there\n", ManifestPath, StatePath, IdentityPath)
+	fmt.Fprintf(o.Stderr, "%s was missing, so only %s, %s and %s were removed. Anything else join wrote is still there\n", ManifestPath, StatePath, IdentityPath, BinDir)
 	return nil
 }
 
@@ -166,6 +173,15 @@ func removeAgentState(ctx context.Context, o Options) {
 	if err := os.RemoveAll(o.path(TailnetDir)); err != nil {
 		fmt.Fprintf(o.Stderr, "could not remove %s: %v\n", TailnetDir, err)
 	}
+}
+
+// removeBin removes BinDir: the k3s and scav-hook versions join and the agent
+// extracted. k3s is stopped by now and the base spec goes with the rest.
+func removeBin(o Options) error {
+	if err := os.RemoveAll(o.path(BinDir)); err != nil {
+		return fmt.Errorf("removing %s: %w", BinDir, err)
+	}
+	return nil
 }
 
 // agentRunning reports whether something answers on the owner socket.
@@ -364,7 +380,8 @@ func (l *leaver) remove(e Entry) (done bool, err error) {
 func (l *leaver) keep(p string) { l.kept = append(l.kept, p) }
 
 // scavOwned are files only scav uses. leave removes them whatever they hold.
-var scavOwned = map[string]bool{StatePath: true, IdentityPath: true, LockPath: true}
+// An update replaces ScavPath.
+var scavOwned = map[string]bool{StatePath: true, IdentityPath: true, LockPath: true, ScavPath: true}
 
 // AgentStateKept reports whether the agent's own state file is on the machine.
 // leave keeps it, since join did not write it.

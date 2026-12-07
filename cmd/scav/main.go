@@ -4,16 +4,19 @@
 //	scav hook                   the OCI createRuntime hook, state on stdin
 //	scav join --server URL      join a cluster, as root
 //	scav leave                  leave it and remove what join wrote, as root
-//	scav version                print the version
+//	scav version [--bundle]     print the version, or the files this build carries
 //	scav status|pause|resume|reclaim --wait|exec -- CMD|release
 //	                            owner commands
 package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -21,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/juanfont/scavengers/deploy/bundle"
 	"github.com/juanfont/scavengers/internal/agent/daemon"
 	"github.com/juanfont/scavengers/internal/agent/exempt"
 	"github.com/juanfont/scavengers/internal/agent/gpu"
@@ -47,8 +51,7 @@ func main() {
 		case "hook":
 			os.Exit(runHook())
 		case "version":
-			fmt.Println(version.String())
-			return
+			os.Exit(versionCmd(os.Args[2:], os.Stdout, os.Stderr))
 		}
 	}
 	cli.OpenGPU = func() (gpu.GPU, func(), error) {
@@ -94,7 +97,7 @@ func parseAgentFlags(args []string) (agentFlags, error) {
 	fs.StringVar(&o.fakeExtra, "gpu-fake-extra", "", "with fake-mirror, a file of extra GPU processes, one \"pid usedBytes compute\" per line")
 	fs.StringVar(&o.procRoot, "proc-root", "/proc", "proc root")
 	fs.StringVar(&o.cgroupRoot, "cgroup-root", "/sys/fs/cgroup", "cgroup v2 root")
-	fs.StringVar(&o.k3s, "k3s", join.DefaultK3s, "k3s binary, run as the k3s agent once this machine has joined")
+	fs.StringVar(&o.k3s, "k3s", "", "k3s binary, run as the k3s agent once this machine has joined. Default the one this build carries, or "+join.DefaultK3s)
 	fs.DurationVar(&o.reportInterval, "report-interval", 5*time.Second, "time between reports to the server, once this machine has joined. The server treats a report older than "+serverReportFresh.String()+" as stale and stops lending the machine, so keep this at "+reportIntervalWarn.String()+" or less")
 	fs.DurationVar(&o.cooldown, "cooldown", machine.Cooldown, "quiet time after the owner leaves before lending again")
 	fs.DurationVar(&o.unreconciledAfter, "unreconciled-after", 5*time.Minute, "time without an answer from the server before the agent reconciles its pods with the next answer that lists them. Nothing is killed meanwhile")
@@ -141,7 +144,17 @@ func (o agentFlags) config() daemon.Config {
 		ReportInterval:    o.reportInterval,
 		Cooldown:          o.cooldown,
 		UnreconciledAfter: o.unreconciledAfter,
+		K3sFile:           carried(bundle.K3s),
+		HookFile:          carried(bundle.Hook),
 	}
+}
+
+// carried is the file fn returns, or nil when this build does not carry it.
+func carried(fn func() (bundle.File, bool)) *bundle.File {
+	if f, ok := fn(); ok {
+		return &f
+	}
+	return nil
 }
 
 func runAgent(args []string) int {
@@ -254,4 +267,46 @@ func tenantPIDs(cri *runtime.CRI, procRoot string) []int {
 		}
 	}
 	return pids
+}
+
+// versionCmd prints the version, or with --bundle one line per file this
+// build carries. A release build that lacks one, or carries one that does
+// not match its pin, exits 1.
+func versionCmd(args []string, stdout, stderr io.Writer) int {
+	switch {
+	case len(args) == 0:
+		fmt.Fprintln(stdout, version.String())
+		return 0
+	case len(args) == 1 && args[0] == "--bundle":
+		return bundleReport(stdout, stderr, bundle.Release, bundle.K3s, bundle.Hook)
+	}
+	fmt.Fprintln(stderr, "usage: scav version [--bundle]")
+	return 2
+}
+
+func bundleReport(stdout, stderr io.Writer, release bool, k3s, hook func() (bundle.File, bool)) int {
+	if !release {
+		fmt.Fprintln(stdout, "dev build, nothing embedded")
+		return 0
+	}
+	code := 0
+	for _, c := range []struct {
+		name string
+		fn   func() (bundle.File, bool)
+	}{{"k3s", k3s}, {join.HookName, hook}} {
+		f, ok := c.fn()
+		if !ok || len(f.Data) == 0 {
+			fmt.Fprintf(stderr, "%s is not embedded\n", c.name)
+			code = 1
+			continue
+		}
+		s := sha256.Sum256(f.Data)
+		if got := hex.EncodeToString(s[:]); got != f.SHA256 {
+			fmt.Fprintf(stderr, "%s has sha256 %s, pin %s\n", f.Name, got, f.SHA256)
+			code = 1
+			continue
+		}
+		fmt.Fprintf(stdout, "%s %s %s\n", f.Name, f.Version, f.SHA256)
+	}
+	return code
 }

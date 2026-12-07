@@ -4,13 +4,45 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	goruntime "runtime"
 	"syscall"
 	"time"
+
+	"github.com/juanfont/scavengers/internal/agent/join"
+	"github.com/juanfont/scavengers/internal/extract"
 )
+
+// carried extracts the scav-hook this build carries, and its k3s unless K3s
+// is set, then checks the hook the base spec runs is there. Extracting checks
+// the hash of a file already there. Any error means k3s must not start.
+func (c *Config) carried() error {
+	if c.HookFile != nil {
+		if _, err := extract.Install(c.BinDir, *c.HookFile); err != nil {
+			return fmt.Errorf("scav-hook: %w, refusing to start k3s", err)
+		}
+	}
+	if c.K3s == "" {
+		p, err := extract.Install(c.BinDir, *c.K3sFile)
+		if err != nil {
+			return fmt.Errorf("k3s: %w, refusing to start k3s", err)
+		}
+		c.K3s = p
+	}
+	hook, err := join.SpecHook(c.BaseSpec)
+	if err != nil {
+		return fmt.Errorf("base spec: %w, refusing to start k3s", err)
+	}
+	if info, err := os.Stat(hook); err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("hook %s missing, refusing to start k3s", hook)
+	}
+	log.Printf("k3s %s, hook %s", c.K3s, hook)
+	return nil
+}
 
 // k3s agent supervision defaults.
 const (

@@ -1394,7 +1394,8 @@ func ScavServer(args ...string) (stdout, stderr string, err error) {
 	return Exec2(srvName, append([]string{serverBin}, append(args, "-c", serverConfig)...)...)
 }
 
-// ScavJoin runs scav join on the joining machine with token on stdin.
+// ScavJoin runs scav join on the joining machine with token on stdin. The
+// test build of scav carries no k3s or scav-hook, so join is given both.
 func ScavJoin(token string) (string, error) {
 	return run(strings.NewReader(token+"\n"), "docker", "exec", "-i", agentName, scavBin, "join", "--hook", hookBin,
 		"--server", fmt.Sprintf("https://%s:%d", srvName, portalPort), "--ca", caPath, "--k3s", "/bin/k3s")

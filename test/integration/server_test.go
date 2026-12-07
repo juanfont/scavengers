@@ -445,16 +445,17 @@ func TestReplayRefused(t *testing.T) {
 	// The machine has joined, so scav join refuses to run again there. A
 	// second, empty root on the same machine stands in for another machine
 	// that got hold of the token: scav join runs in a chroot with only what it
-	// needs, and a k3s that only tells its version.
+	// needs, and a k3s that only tells its version. The test build carries no
+	// k3s or scav-hook, so it is given both, as ScavJoin does.
 	out, err := AgentSh(fmt.Sprintf(`set -e
 R=/tmp/replay-root; rm -rf $R; mkdir -p $R/bin $R/dev $R/sys/fs/cgroup $R/opt/scav/bin
 mknod $R/dev/null c 1 3; chmod 666 $R/dev/null
 cp /bin/busybox $R/bin/; ln -s busybox $R/bin/sh
 printf '#!/bin/sh\necho "k3s version %s (replay)"\n' > $R/bin/k3s; chmod +x $R/bin/k3s
 echo cpu > $R/sys/fs/cgroup/cgroup.controllers
-cp %s $R/opt/scav/bin/scav; cp %s $R/ca.pem
-echo %s | chroot $R /opt/scav/bin/scav join --server https://%s:%d --ca /ca.pem --k3s /bin/k3s 2>&1 || echo "exit $?"
-rm -rf $R`, join.K3sVersion, scavBin, caPath, tp.token, tp.srvIP, portalPort))
+cp %s $R/opt/scav/bin/scav; cp %s $R/opt/scav/bin/scav-hook; cp %s $R/ca.pem
+echo %s | chroot $R /opt/scav/bin/scav join --server https://%s:%d --ca /ca.pem --k3s /bin/k3s --hook /opt/scav/bin/scav-hook 2>&1 || echo "exit $?"
+rm -rf $R`, join.K3sVersion, scavBin, hookBin, caPath, tp.token, tp.srvIP, portalPort))
 	must(t, err)
 	t.Logf("scav join with the used token: %s", strings.TrimSpace(out))
 	if !strings.Contains(out, "the server said 403 join token not valid") || !strings.Contains(out, "exit 1") {

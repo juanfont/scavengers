@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/mldsa"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -21,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/juanfont/scavengers/deploy/bundle"
 	"github.com/juanfont/scavengers/internal/agent/dnat"
 	"github.com/juanfont/scavengers/internal/agent/podfw"
 	"github.com/juanfont/scavengers/internal/agent/state"
@@ -183,6 +186,22 @@ func fakeK3s(t *testing.T, version string) string {
 	return path
 }
 
+// fakeFile stands in for a file a release build carries.
+func fakeFile(name, version, data string) *bundle.File {
+	s := sha256.Sum256([]byte(data))
+	return &bundle.File{Name: name, Version: version, SHA256: hex.EncodeToString(s[:]), Data: []byte(data)}
+}
+
+// fakeSelf is the running scav that join copies to ScavPath.
+func fakeSelf(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "scav")
+	if err := os.WriteFile(path, []byte("scav binary\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func options(t *testing.T, root string, srv *enrolServer) (Options, *bytes.Buffer) {
 	t.Helper()
 	var warn bytes.Buffer
@@ -190,6 +209,8 @@ func options(t *testing.T, root string, srv *enrolServer) (Options, *bytes.Buffe
 		Root:      root,
 		ServerURL: srv.URL,
 		K3s:       fakeK3s(t, K3sVersion),
+		HookFile:  fakeFile(HookName, "v0.1.0", "scav-hook binary\n"),
+		Self:      fakeSelf(t),
 		Hostname:  "gpu-box",
 		Client:    srv.Client(),
 		Stderr:    &warn,
@@ -286,11 +307,12 @@ func TestJoinWritesManifest(t *testing.T) {
 		if _, ok := before[p]; ok || p == ManifestPath {
 			continue
 		}
-		if !listed[p] {
+		if !listed[p] && !strings.HasPrefix(p, BinDir+"/") {
 			t.Errorf("%s written but not in install.json", p)
 		}
 	}
-	for _, p := range []string{IdentityPath, StatePath, DropInPath, BaseSpecPath, CNIConfPath, CNIBinPath, K3sConfigPath, "/etc/scav", "/etc/cni/net.d"} {
+	for _, p := range []string{IdentityPath, StatePath, DropInPath, BaseSpecPath, CNIConfPath, CNIBinPath, K3sConfigPath, "/etc/scav", "/etc/cni/net.d",
+		BinDir, ScavPath, UnitPath} {
 		if !listed[p] {
 			t.Errorf("%s not in install.json", p)
 		}
@@ -359,11 +381,12 @@ func TestJoinWritesManifest(t *testing.T) {
 	if err := json.Unmarshal([]byte(read(BaseSpecPath)), &spec); err != nil {
 		t.Fatal(err)
 	}
-	if len(spec.Hooks.CreateRuntime) != 1 || spec.Hooks.CreateRuntime[0].Path != DefaultHookPath {
+	if h := spec.Hooks.CreateRuntime; len(h) != 1 || h[0].Path != "/var/lib/scav/bin/v0.1.0/scav-hook" ||
+		len(h[0].Args) != 1 || h[0].Args[0] != "scav-hook" {
 		t.Errorf("base spec hooks = %+v", spec.Hooks)
 	}
-	if !strings.Contains(warn.String(), "scav is not at "+DefaultHookPath) {
-		t.Errorf("no warning about the missing hook binary: %q", warn.String())
+	if warn.Len() != 0 {
+		t.Errorf("warnings: %q", warn.String())
 	}
 	if !strings.Contains(read(DropInPath), `base_runtime_spec = "/etc/scav/base-spec.json"`) {
 		t.Errorf("drop-in = %s", read(DropInPath))
@@ -380,20 +403,213 @@ func TestJoinWritesManifest(t *testing.T) {
 }
 
 func TestJoinHookPathFlag(t *testing.T) {
-	root := newRoot(t)
-	srv := newEnrolServer(t)
-	o, _ := options(t, root, srv)
-	o.HookPath = "/usr/local/bin/scav"
-	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
-		t.Fatal(err)
+	for _, c := range []struct {
+		path string
+		args []string
+	}{
+		{"/usr/local/bin/scav", []string{"scav", "hook"}},
+		{"/usr/local/bin/scav-hook", []string{"scav-hook"}},
+	} {
+		t.Run(c.path, func(t *testing.T) {
+			root := newRoot(t)
+			srv := newEnrolServer(t)
+			o, _ := options(t, root, srv)
+			o.HookPath = c.path
+			writeFile(t, filepath.Join(root, c.path), "hook")
+			if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+				t.Fatal(err)
+			}
+			if path, args := specHook(t, root); path != c.path || strings.Join(args, " ") != strings.Join(c.args, " ") {
+				t.Errorf("base spec hook %s %v, want %s %v", path, args, c.path, c.args)
+			}
+			if _, err := os.Lstat(filepath.Join(root, BinDir)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("join extracted a hook it was not asked for: %v", err)
+			}
+		})
 	}
+}
+
+// specHook is the base spec's hook path and args.
+func specHook(t *testing.T, root string) (string, []string) {
+	t.Helper()
 	b, err := os.ReadFile(filepath.Join(root, BaseSpecPath))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(b), `"/usr/local/bin/scav"`) || strings.Contains(string(b), DefaultHookPath) {
-		t.Errorf("base spec does not use the hook path flag")
+	var spec struct {
+		Hooks struct {
+			CreateRuntime []struct {
+				Path string   `json:"path"`
+				Args []string `json:"args"`
+			} `json:"createRuntime"`
+		} `json:"hooks"`
 	}
+	if err := json.Unmarshal(b, &spec); err != nil {
+		t.Fatal(err)
+	}
+	if len(spec.Hooks.CreateRuntime) != 1 {
+		t.Fatalf("base spec hooks = %+v", spec.Hooks)
+	}
+	h := spec.Hooks.CreateRuntime[0]
+	return h.Path, h.Args
+}
+
+// TestJoinExtractsAndPointsSpecAtHook checks join extracts the k3s and
+// scav-hook it carries, and the base spec runs that hook, which exists.
+func TestJoinExtractsAndPointsSpecAtHook(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, _ := options(t, root, srv)
+	o.K3s = ""
+	o.K3sFile = fakeFile("k3s", K3sVersion, "k3s binary\n")
+	o.HookFile = fakeFile(HookName, "v0.2.0", "scav-hook binary\n")
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	path, args := specHook(t, root)
+	if path != "/var/lib/scav/bin/v0.2.0/scav-hook" || len(args) != 1 || args[0] != "scav-hook" {
+		t.Fatalf("base spec hook %s %v", path, args)
+	}
+	for p, want := range map[string]string{path: "scav-hook binary\n", "/var/lib/scav/bin/" + K3sVersion + "/k3s": "k3s binary\n"} {
+		b, err := os.ReadFile(filepath.Join(root, p))
+		if err != nil || string(b) != want {
+			t.Errorf("%s = %q, %v, want %q", p, b, err, want)
+		}
+		if info, err := os.Stat(filepath.Join(root, p)); err != nil || info.Mode().Perm() != 0o755 {
+			t.Errorf("%s mode %v, %v", p, info.Mode(), err)
+		}
+	}
+}
+
+// TestJoinRefusesWithoutHook checks join refuses before changing anything
+// when it neither carries scav-hook nor is told where one is.
+func TestJoinRefusesWithoutHook(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		set  func(o *Options)
+		want string
+	}{
+		{"nothing carried", func(o *Options) { o.HookFile = nil }, "--hook"},
+		{"hook flag missing", func(o *Options) { o.HookPath = "/usr/local/bin/scav-hook" }, "/usr/local/bin/scav-hook"},
+		{"carried k3s wrong", func(o *Options) {
+			o.K3s = ""
+			o.K3sFile = fakeFile("k3s", "v1.36.0+k3s1", "k3s")
+		}, K3sVersion},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := newRoot(t)
+			srv := newEnrolServer(t)
+			o, _ := options(t, root, srv)
+			c.set(&o)
+			before := snapshot(t, root)
+			_, err := Join(context.Background(), o, token("scav_TOKEN1"))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want it to mention %q", err, c.want)
+			}
+			diffSnapshots(t, before, snapshot(t, root))
+		})
+	}
+}
+
+// TestJoinInstallsUnit checks join copies scav to ScavPath and installs the
+// agent's unit, and copies nothing when scav runs from ScavPath.
+func TestJoinInstallsUnit(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, _ := options(t, root, srv)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	const unit = `[Unit]
+Description=Scavengers agent
+
+[Service]
+ExecStart=/opt/scav/bin/scav agent
+KillMode=process
+Restart=on-failure
+RestartForceExitStatus=75
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
+`
+	b, err := os.ReadFile(filepath.Join(root, UnitPath))
+	if err != nil || string(b) != unit {
+		t.Fatalf("unit = %q, %v, want %q", b, err, unit)
+	}
+	if UnitPath != "/etc/systemd/system/scav-agent.service" || ScavPath != "/opt/scav/bin/scav" {
+		t.Fatalf("unit at %s, scav at %s", UnitPath, ScavPath)
+	}
+	b, err = os.ReadFile(filepath.Join(root, ScavPath))
+	if err != nil || string(b) != "scav binary\n" {
+		t.Fatalf("scav = %q, %v", b, err)
+	}
+	if info, _ := os.Stat(filepath.Join(root, ScavPath)); info.Mode().Perm() != 0o755 {
+		t.Errorf("scav mode %v", info.Mode())
+	}
+
+	// Run from ScavPath, join leaves scav where it is.
+	root = newRoot(t)
+	o, _ = options(t, root, srv)
+	writeFile(t, filepath.Join(root, ScavPath), "installed scav\n")
+	o.Self = filepath.Join(root, ScavPath)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN2")); err != nil {
+		t.Fatal(err)
+	}
+	if readManifest(t, root).has(ScavPath) {
+		t.Error("join recorded a scav it did not write")
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, ScavPath)); string(b) != "installed scav\n" {
+		t.Errorf("scav = %q", b)
+	}
+}
+
+// TestJoinRefusesForeignScav checks join will not replace a scav at
+// ScavPath that it did not write.
+func TestJoinRefusesForeignScav(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, _ := options(t, root, srv)
+	writeFile(t, filepath.Join(root, ScavPath), "other scav\n")
+	before := snapshot(t, root)
+	_, err := Join(context.Background(), o, token("scav_TOKEN1"))
+	if err == nil || !strings.Contains(err.Error(), ScavPath) {
+		t.Fatalf("err = %v", err)
+	}
+	diffSnapshots(t, before, snapshot(t, root))
+}
+
+// TestLeaveRemovesBinariesAndUnit checks leave removes the unit, every
+// extracted version and the installed scav, even after an update changed
+// them.
+func TestLeaveRemovesBinariesAndUnit(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, _ := options(t, root, srv)
+	o.K3s = ""
+	o.K3sFile = fakeFile("k3s", K3sVersion, "k3s binary\n")
+	before := snapshot(t, root)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	// What an update leaves: a newer version beside the first, and a new scav.
+	writeFile(t, filepath.Join(root, BinDir, "v0.2.0", HookName), "newer hook")
+	if err := os.WriteFile(filepath.Join(root, ScavPath), []byte("newer scav"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	kept, err := Leave(context.Background(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(kept) != 0 {
+		t.Errorf("kept = %v", kept)
+	}
+	for _, p := range []string{UnitPath, BinDir, ScavPath} {
+		if _, err := os.Lstat(filepath.Join(root, p)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s left: %v", p, err)
+		}
+	}
+	diffSnapshots(t, before, snapshot(t, root))
 }
 
 func TestEnrolRequestSigned(t *testing.T) {
@@ -577,6 +793,9 @@ func TestPreflightRefusesBeforeChanges(t *testing.T) {
 		{"foreign file", func(t *testing.T, root string, o *Options) {
 			writeFile(t, filepath.Join(root, CNIConfPath), "{}")
 		}, CNIConfPath},
+		{"foreign unit", func(t *testing.T, root string, o *Options) {
+			writeFile(t, filepath.Join(root, UnitPath), "[Unit]\n")
+		}, UnitPath},
 		{"plain url", func(t *testing.T, root string, o *Options) {
 			o.ServerURL = strings.Replace(o.ServerURL, "https://", "http://", 1)
 		}, "https"},

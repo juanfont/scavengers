@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/juanfont/scavengers/deploy/bundle"
 	"github.com/juanfont/scavengers/internal/agent/api"
 	"github.com/juanfont/scavengers/internal/agent/dnat"
 	"github.com/juanfont/scavengers/internal/agent/gpu"
@@ -122,6 +123,9 @@ func (f *fixture) joined() (*dnat.Fake, string) {
 		ServerURL: "https://scav.example.com",
 	}
 	must(f.t, st.Save(filepath.Join(dir, "join.json")))
+	hook := filepath.Join(f.t.TempDir(), "scav-hook")
+	must(f.t, os.WriteFile(hook, []byte("#!/bin/sh\n"), 0o755))
+	f.cfg.BaseSpec = writeSpec(f.t, hook)
 	record := filepath.Join(f.t.TempDir(), "k3s-record")
 	f.cfg.K3s = script(f.t, `echo "$@" >> `+record+`
 trap 'echo term >> `+record+`; exit 0' TERM
@@ -139,6 +143,18 @@ while :; do sleep 0.05; done`)
 	f.cfg.UpstreamFiles = []string{up}
 	f.cfg.DNATInterval = 50 * time.Millisecond
 	return ipt, record
+}
+
+// writeSpec writes a base spec that runs hook, and returns its path.
+func writeSpec(t *testing.T, hook string) string {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{"ociVersion": "1.2.1", "hooks": map[string]any{
+		"createRuntime": []any{map[string]any{"path": hook, "args": []string{filepath.Base(hook)}, "timeout": 10}},
+	}})
+	must(t, err)
+	p := filepath.Join(t.TempDir(), "base-spec.json")
+	must(t, os.WriteFile(p, b, 0o644))
+	return p
 }
 
 // run starts the agent and waits for its owner socket. stop ends it and
@@ -360,8 +376,14 @@ func TestCorruptJoinStateLeavesGateAlone(t *testing.T) {
 // writes them, and k3s to the same binary join checked.
 func TestJoinedDefaults(t *testing.T) {
 	c := Config{StatePath: "/var/lib/scav/state.json"}.withDefaults()
-	if c.JoinPath != join.StatePath || c.TailnetDir != join.TailnetDir || c.K3sConfig != join.K3sConfigPath || c.K3s != join.DefaultK3s {
-		t.Fatalf("defaults %q %q %q %q", c.JoinPath, c.TailnetDir, c.K3sConfig, c.K3s)
+	if c.JoinPath != join.StatePath || c.TailnetDir != join.TailnetDir || c.K3sConfig != join.K3sConfigPath || c.K3s != join.DefaultK3s ||
+		c.BaseSpec != join.BaseSpecPath || c.BinDir != join.BinDir {
+		t.Fatalf("defaults %q %q %q %q %q %q", c.JoinPath, c.TailnetDir, c.K3sConfig, c.K3s, c.BaseSpec, c.BinDir)
+	}
+	// A build that carries k3s runs that one unless told otherwise.
+	c = Config{StatePath: "/var/lib/scav/state.json", K3sFile: &bundle.File{}}.withDefaults()
+	if c.K3s != "" {
+		t.Fatalf("k3s default %q with a carried k3s", c.K3s)
 	}
 }
 

@@ -19,10 +19,14 @@
 //	/etc/cni/net.d/10-scav-island.conflist
 //	                              island CNI: bridge cni0 and host-local on the pod range
 //	/opt/cni/bin                  symlink to k3s's CNI plugins, only if /opt/cni/bin is absent
+//	/var/lib/scav/bin/<version>/  the k3s and scav-hook this build carries
+//	/opt/scav/bin/scav            a copy of scav, unless it runs from there
+//	/etc/systemd/system/scav-agent.service
+//	                              the agent's unit
 //
-// plus any directory above them that was missing. The base spec runs
-// /opt/scav/bin/scav hook on every container start, so scav must be installed
-// there, or at the path given with --hook. Without it no container starts.
+// plus any directory above them that was missing. The base spec runs the
+// extracted scav-hook, or the one given with --hook, on every container
+// start. Without it no container starts.
 package join
 
 import (
@@ -47,12 +51,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/juanfont/scavengers/deploy/bundle"
 	"github.com/juanfont/scavengers/deploy/k3s"
 	"github.com/juanfont/scavengers/internal/agent/dnat"
 	"github.com/juanfont/scavengers/internal/agent/gpu"
 	"github.com/juanfont/scavengers/internal/agent/podfw"
 	"github.com/juanfont/scavengers/internal/agent/podns"
 	"github.com/juanfont/scavengers/internal/agent/statelock"
+	"github.com/juanfont/scavengers/internal/extract"
 	"github.com/juanfont/scavengers/internal/joinproto"
 )
 
@@ -75,18 +81,42 @@ const (
 	// never does, so leave keeps it.
 	AgentStatePath = "/var/lib/scav/state.json"
 	LockPath       = StateDir + "/" + statelock.Name
-	cgroupV2Probe  = "/sys/fs/cgroup/cgroup.controllers"
+	// BinDir holds the carried k3s and scav-hook, one directory per
+	// version. Join and the agent extract into it; leave removes it.
+	BinDir = "/var/lib/scav/bin"
+	// ScavPath is where scav is installed and the unit runs it from.
+	ScavPath = "/opt/scav/bin/scav"
+	// UnitPath is the agent's systemd unit.
+	UnitPath = "/etc/systemd/system/scav-agent.service"
+	// HookName is the hook binary's name.
+	HookName      = "scav-hook"
+	cgroupV2Probe = "/sys/fs/cgroup/cgroup.controllers"
 )
 
 // Defaults for Options.
 const (
-	DefaultHookPath    = "/opt/scav/bin/scav"
 	DefaultK3s         = "/usr/local/bin/k3s"
 	DefaultOwnerSocket = "/run/scav/agent.sock"
 )
 
 // K3sVersion is the only k3s join accepts.
 const K3sVersion = "v1.37.3+k3s1"
+
+// Unit is the agent's systemd unit. The agent exits 75 once it has updated
+// itself, to be started again.
+const Unit = `[Unit]
+Description=Scavengers agent
+
+[Service]
+ExecStart=` + ScavPath + ` agent
+KillMode=process
+Restart=on-failure
+RestartForceExitStatus=75
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
+`
 
 // ClusterCIDR holds every pod range the server hands out.
 var ClusterCIDR = netip.MustParsePrefix("10.40.0.0/13")
@@ -103,11 +133,18 @@ type Options struct {
 	Root string
 	// ServerURL is the portal's HTTPS address, with no path.
 	ServerURL string
-	// K3s is the k3s binary, an absolute path used as is. Default DefaultK3s.
+	// K3s is the k3s binary, an absolute path used as is. Empty means
+	// K3sFile, or DefaultK3s when there is none.
 	K3s string
-	// HookPath is where the base spec runs scav hook from. Default
-	// DefaultHookPath.
+	// HookPath is the hook the base spec runs, a machine path. Empty means
+	// HookFile, extracted into BinDir. With neither, join refuses.
 	HookPath string
+	// K3sFile and HookFile are the k3s and scav-hook this build carries. Nil
+	// in a build without the release tag.
+	K3sFile, HookFile *bundle.File
+	// Self is the running scav, copied to ScavPath unless it is that file.
+	// Default os.Executable.
+	Self string
 	// Hostname is sent to the server for admins to see. Default os.Hostname.
 	// One the server would refuse is sent empty.
 	Hostname string
@@ -151,11 +188,11 @@ func (o Options) withDefaults() Options {
 	if o.Root == "" {
 		o.Root = "/"
 	}
-	if o.K3s == "" {
+	if o.K3s == "" && o.K3sFile == nil {
 		o.K3s = DefaultK3s
 	}
-	if o.HookPath == "" {
-		o.HookPath = DefaultHookPath
+	if o.Self == "" {
+		o.Self = self()
 	}
 	if o.OwnerSocket == "" {
 		o.OwnerSocket = DefaultOwnerSocket
@@ -182,6 +219,21 @@ func (o Options) withDefaults() Options {
 		o.DeleteLink, o.linkTool = ipLinkDelete, ipOnPath
 	}
 	return o
+}
+
+// self is the running scav. Without /proc, in a chroot for one, it is
+// looked up from the command line. Empty when neither works, and join says it
+// cannot read scav.
+func self() string {
+	if p, err := os.Executable(); err == nil {
+		return p
+	}
+	if p, err := exec.LookPath(os.Args[0]); err == nil {
+		if abs, err := filepath.Abs(p); err == nil {
+			return abs
+		}
+	}
+	return ""
 }
 
 // client is o.Client, or the default client trusting caFile.
@@ -335,9 +387,6 @@ func Join(ctx context.Context, o Options, readToken func() (string, error)) (Sta
 	if err != nil {
 		return State{}, w.halfJoined(err)
 	}
-	if _, err := os.Stat(o.path(o.HookPath)); err != nil {
-		fmt.Fprintf(o.Stderr, "scav is not at %s, install it there before k3s starts, no container starts without it\n", o.HookPath)
-	}
 	return st, nil
 }
 
@@ -351,8 +400,8 @@ func Preflight(ctx context.Context, o Options) (Manifest, error) {
 	if _, err := serverURL(o.ServerURL); err != nil {
 		return Manifest{}, err
 	}
-	if !filepath.IsAbs(o.HookPath) || filepath.Clean(o.HookPath) != o.HookPath {
-		return Manifest{}, fmt.Errorf("hook path %q must be absolute", o.HookPath)
+	if err := checkHook(o); err != nil {
+		return Manifest{}, err
 	}
 	if o.CAFile != "" {
 		if _, err := loadCA(o.CAFile); err != nil {
@@ -365,8 +414,12 @@ func Preflight(ctx context.Context, o Options) (Manifest, error) {
 	if _, err := os.Stat(o.path(cgroupV2Probe)); err != nil {
 		return Manifest{}, fmt.Errorf("this machine needs cgroup v2: %w", err)
 	}
-	if err := checkK3s(ctx, o.K3s); err != nil {
-		return Manifest{}, err
+	if o.K3s != "" {
+		if err := checkK3s(ctx, o.K3s); err != nil {
+			return Manifest{}, err
+		}
+	} else if o.K3sFile.Version != K3sVersion {
+		return Manifest{}, fmt.Errorf("this build carries k3s %s, want %s", o.K3sFile.Version, K3sVersion)
 	}
 	if _, err := os.Lstat(o.path(StatePath)); err == nil {
 		return Manifest{}, errors.New("this machine has joined already, run scav leave first")
@@ -386,7 +439,11 @@ func Preflight(ctx context.Context, o Options) (Manifest, error) {
 	} else if err != nil {
 		return Manifest{}, err
 	}
-	for _, p := range []string{IdentityPath, K3sConfigPath, BaseSpecPath, DropInPath, CNIConfPath} {
+	paths := []string{IdentityPath, K3sConfigPath, BaseSpecPath, DropInPath, CNIConfPath, UnitPath}
+	if !o.runsInstalled() {
+		paths = append(paths, ScavPath)
+	}
+	for _, p := range paths {
 		if _, err := os.Lstat(o.path(p)); err == nil && !m.has(p) {
 			return Manifest{}, fmt.Errorf("%s exists and scav did not write it, move it away first", p)
 		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -394,6 +451,35 @@ func Preflight(ctx context.Context, o Options) (Manifest, error) {
 		}
 	}
 	return m, nil
+}
+
+// checkHook checks there is a hook for the base spec: HookPath, a file on the
+// machine, or a carried scav-hook.
+func checkHook(o Options) error {
+	if o.HookPath == "" {
+		if o.HookFile == nil {
+			return errors.New("this build carries no scav-hook, give its path with --hook")
+		}
+		return nil
+	}
+	if !filepath.IsAbs(o.HookPath) || filepath.Clean(o.HookPath) != o.HookPath {
+		return fmt.Errorf("hook path %q must be absolute", o.HookPath)
+	}
+	info, err := os.Stat(o.path(o.HookPath))
+	if err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("hook %s is not there, no container could start without it", o.HookPath)
+	}
+	return nil
+}
+
+// runsInstalled reports whether Self is the scav at ScavPath.
+func (o Options) runsInstalled() bool {
+	self, err := os.Stat(o.Self)
+	if err != nil {
+		return false
+	}
+	installed, err := os.Stat(o.path(ScavPath))
+	return err == nil && os.SameFile(self, installed)
 }
 
 // serverURL checks that raw is an https address with no path, and returns it
@@ -451,6 +537,11 @@ func (w *writer) join(ctx context.Context, tok string, priv *mldsa.PrivateKey) (
 	if err := w.stateDir(); err != nil {
 		return State{}, err
 	}
+	// Everything local goes in before the token is spent.
+	if err := w.install(); err != nil {
+		return State{}, err
+	}
+	o = w.o
 	// The key is on disk before the server knows it, so leave can always sign.
 	if err := w.file(IdentityPath, priv.Bytes(), 0o600); err != nil {
 		return State{}, err
@@ -496,6 +587,46 @@ func (w *writer) join(ctx context.Context, tok string, priv *mldsa.PrivateKey) (
 		return State{}, err
 	}
 	return st, nil
+}
+
+// install extracts the carried k3s and scav-hook, pointing HookPath at the
+// hook, copies scav to ScavPath and writes the unit.
+func (w *writer) install() error {
+	if w.o.K3s == "" {
+		if _, err := w.extract(*w.o.K3sFile); err != nil {
+			return err
+		}
+	}
+	if w.o.HookPath == "" {
+		p, err := w.extract(*w.o.HookFile)
+		if err != nil {
+			return err
+		}
+		w.o.HookPath = p
+	}
+	if !w.o.runsInstalled() {
+		b, err := os.ReadFile(w.o.Self)
+		if err != nil {
+			return fmt.Errorf("reading scav to install it: %w", err)
+		}
+		if err := w.file(ScavPath, b, 0o755); err != nil {
+			return err
+		}
+	}
+	return w.file(UnitPath, []byte(Unit), 0o644)
+}
+
+// extract writes f into BinDir and returns its machine path. BinDir is
+// recorded; what is in it is leave's to remove whatever it holds, since
+// the agent extracts there too.
+func (w *writer) extract(f bundle.File) (string, error) {
+	if err := w.dir(BinDir); err != nil {
+		return "", err
+	}
+	if _, err := extract.Install(w.o.path(BinDir), f); err != nil {
+		return "", err
+	}
+	return filepath.Join(BinDir, f.Version, f.Name), nil
 }
 
 // halfJoined says what a failed join left behind.
@@ -715,7 +846,8 @@ func checkResponse(r joinproto.EnrolResponse) error {
 	return nil
 }
 
-// baseSpec is the embedded spec with its hook at hookPath.
+// baseSpec is the embedded spec with its hook at hookPath. A hook named
+// scav-hook runs as itself; any other is scav, run as scav hook.
 func baseSpec(hookPath string) ([]byte, error) {
 	var spec map[string]any
 	if err := json.Unmarshal(k3s.BaseSpec, &spec); err != nil {
@@ -731,11 +863,38 @@ func baseSpec(hookPath string) ([]byte, error) {
 		return nil, errors.New("embedded base spec has no Scav hook")
 	}
 	h["path"] = hookPath
+	if filepath.Base(hookPath) == HookName {
+		h["args"] = []any{HookName}
+	} else {
+		h["args"] = []any{"scav", "hook"}
+	}
 	b, err := json.MarshalIndent(spec, "", "  ")
 	if err != nil {
 		return nil, err
 	}
 	return append(b, '\n'), nil
+}
+
+// SpecHook is the hook path the base spec at path runs.
+func SpecHook(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	var spec struct {
+		Hooks struct {
+			CreateRuntime []struct {
+				Path string `json:"path"`
+			} `json:"createRuntime"`
+		} `json:"hooks"`
+	}
+	if err := json.Unmarshal(b, &spec); err != nil {
+		return "", fmt.Errorf("%s: %w", path, err)
+	}
+	if h := spec.Hooks.CreateRuntime; len(h) != 1 || h[0].Path == "" {
+		return "", fmt.Errorf("%s runs no hook", path)
+	}
+	return spec.Hooks.CreateRuntime[0].Path, nil
 }
 
 // cniConfig is the island network: a local bridge on the incarnation's pod

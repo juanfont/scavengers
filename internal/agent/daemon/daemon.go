@@ -40,6 +40,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/juanfont/scavengers/deploy/bundle"
 	"github.com/juanfont/scavengers/internal/agent/api"
 	"github.com/juanfont/scavengers/internal/agent/dnat"
 	"github.com/juanfont/scavengers/internal/agent/exempt"
@@ -98,8 +99,9 @@ type Config struct {
 	// A joined machine. JoinPath is join.json, default join.json next to
 	// StatePath; without it none of the rest is used. TailnetDir defaults to
 	// tailnet next to StatePath, K3sConfig to k3s-agent.yaml next to it, K3s
-	// to join.DefaultK3s, ForwardAddr to 127.0.0.1:16443, Iptables to
-	// dnat.Exec, and DNATInterval, how often the rule is checked, to 30 s.
+	// to the extracted K3sFile or else join.DefaultK3s, ForwardAddr to
+	// 127.0.0.1:16443, Iptables to dnat.Exec, and DNATInterval, how often
+	// the rule is checked, to 30 s.
 	JoinPath, TailnetDir, K3s, K3sConfig, ForwardAddr string
 	Iptables                                          dnat.Iptables
 	// PodFW installs the tenant pod firewall, default podfw.Exec. It is
@@ -124,6 +126,14 @@ type Config struct {
 	// the default not-ready toleration. The mark holds nothing and kills
 	// nothing.
 	UnreconciledAfter time.Duration
+
+	// K3sFile and HookFile are the k3s and scav-hook this build carries,
+	// nil in a build without the release tag. A joined machine extracts
+	// them into BinDir, default bin next to StatePath, at every start.
+	// BaseSpec is the base spec join wrote, default join.BaseSpecPath. k3s
+	// never starts while the hook it runs is missing.
+	K3sFile, HookFile *bundle.File
+	BinDir, BaseSpec  string
 
 	// Cooldown is the quiet time after the owner leaves, default
 	// machine.Cooldown.
@@ -169,7 +179,11 @@ func (c Config) withDefaults() Config {
 	str(&c.TailnetDir, filepath.Join(dir, "tailnet"))
 	str(&c.IdentityPath, filepath.Join(dir, "identity"))
 	str(&c.K3sConfig, filepath.Join(dir, "k3s-agent.yaml"))
-	str(&c.K3s, join.DefaultK3s)
+	if c.K3sFile == nil {
+		str(&c.K3s, join.DefaultK3s)
+	}
+	str(&c.BinDir, filepath.Join(dir, "bin"))
+	str(&c.BaseSpec, join.BaseSpecPath)
 	str(&c.ForwardAddr, dnat.ForwardAddr)
 	str(&c.ResolvConf, podns.ResolvConfPath)
 	if c.PodNSPort == 0 {
@@ -283,6 +297,14 @@ func Run(ctx context.Context, c Config) error {
 	if p := m.Phase(false); p != state.Lending {
 		log.Printf("startup: machine is %s, killing leftover tenants", p)
 		d.reclaimLocking()
+	}
+	// A joined machine runs k3s, so the binaries it carries and the hook
+	// the base spec runs must be in place first.
+	if isJoined {
+		if err := c.carried(); err != nil {
+			return err
+		}
+		d.cfg = c
 	}
 
 	// (4) and (5) The sockets, hook first.

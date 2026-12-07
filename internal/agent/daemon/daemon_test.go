@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net"
 	"os"
@@ -14,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/juanfont/scavengers/deploy/bundle"
 	"github.com/juanfont/scavengers/internal/agent/api"
 	"github.com/juanfont/scavengers/internal/agent/gpu"
 	"github.com/juanfont/scavengers/internal/agent/gpu/fake"
@@ -805,5 +808,82 @@ func TestShutdownDuringReclaimNotVerifyFailed(t *testing.T) {
 	}
 	if _, ok := st.Holds[state.Owner]; !ok {
 		t.Fatalf("owner hold lost: %+v", st.Holds)
+	}
+}
+
+// carried is a file a release build carries.
+func carried(name, version, data string) *bundle.File {
+	s := sha256.Sum256([]byte(data))
+	return &bundle.File{Name: name, Version: version, SHA256: hex.EncodeToString(s[:]), Data: []byte(data)}
+}
+
+// TestAgentRefusesMissingHook checks a joined agent never starts k3s while
+// the hook the base spec runs is missing, or the spec cannot be read.
+func TestAgentRefusesMissingHook(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		set  func(f *fixture) string
+	}{
+		{"hook missing", func(f *fixture) string {
+			missing := filepath.Join(t.TempDir(), "scav-hook")
+			f.cfg.BaseSpec = writeSpec(t, missing)
+			return "hook " + missing + " missing, refusing to start k3s"
+		}},
+		{"spec missing", func(f *fixture) string {
+			f.cfg.BaseSpec = filepath.Join(t.TempDir(), "base-spec.json")
+			return "refusing to start k3s"
+		}},
+		{"spec without hook", func(f *fixture) string {
+			f.cfg.BaseSpec = filepath.Join(t.TempDir(), "base-spec.json")
+			must(t, os.WriteFile(f.cfg.BaseSpec, []byte(`{"hooks":{}}`), 0o644))
+			return "refusing to start k3s"
+		}},
+		{"carried hook tampered", func(f *fixture) string {
+			f.cfg.BinDir = t.TempDir()
+			f.cfg.HookFile = carried("scav-hook", "v0.1.0", "hook")
+			hook := filepath.Join(f.cfg.BinDir, "v0.1.0", "scav-hook")
+			must(t, os.MkdirAll(filepath.Dir(hook), 0o755))
+			must(t, os.WriteFile(hook, []byte("evil"), 0o755))
+			f.cfg.BaseSpec = writeSpec(t, hook)
+			return "refusing to start k3s"
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			nodes(t)
+			f := newFixture(t)
+			_, record := f.joined()
+			want := c.set(f)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err := Run(ctx, f.cfg)
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("Run = %v, want %q", err, want)
+			}
+			if _, err := os.Stat(record); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("k3s ran: %v", err)
+			}
+		})
+	}
+}
+
+// TestAgentRunsCarriedK3s checks a joined agent extracts the k3s and hook
+// it carries and runs that k3s.
+func TestAgentRunsCarriedK3s(t *testing.T) {
+	nodes(t)
+	f := newFixture(t)
+	f.joined()
+	record := filepath.Join(t.TempDir(), "k3s-record")
+	f.cfg.K3s = ""
+	f.cfg.K3sFile = carried("k3s", "v1.37.3+k3s1", "#!/bin/sh\necho \"$@\" >> "+record+"\nexec sleep 60\n")
+	f.cfg.HookFile = carried("scav-hook", "v0.1.0", "#!/bin/sh\n")
+	f.cfg.BinDir = t.TempDir()
+	f.cfg.BaseSpec = writeSpec(t, filepath.Join(f.cfg.BinDir, "v0.1.0", "scav-hook"))
+	f.start()
+	eventually(t, "the carried k3s", func() bool {
+		b, _ := os.ReadFile(record)
+		return strings.Contains(string(b), "agent --config")
+	})
+	if _, err := os.Stat(filepath.Join(f.cfg.BinDir, "v1.37.3+k3s1", "k3s")); err != nil {
+		t.Fatal(err)
 	}
 }
