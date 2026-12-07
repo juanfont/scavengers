@@ -60,14 +60,36 @@ func TestSignVerifyRoundTrip(t *testing.T) {
 }
 
 func TestSignWithoutKeyFails(t *testing.T) {
-	cmd := exec.Command("go", "run", "sign.go", "sign_test.go")
+	file := filepath.Join(t.TempDir(), "scav")
+	if err := os.WriteFile(file, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("go", "run", "sign.go", file)
 	cmd.Env = append(os.Environ(), "SCAV_RELEASE_KEY=")
 	if err := cmd.Run(); err == nil {
 		t.Fatal("signed without a key")
 	}
-	if _, err := os.Stat("sign_test.go.sig"); err == nil {
-		os.Remove("sign_test.go.sig")
+	if _, err := os.Stat(file + ".sig"); err == nil {
 		t.Fatal("wrote a signature without a key")
+	}
+}
+
+func TestVerifyChecksAgainstPub(t *testing.T) {
+	dir := t.TempDir()
+	pub := filepath.Join(dir, "release.pub")
+	seed := strings.TrimSpace(run(t, "", "-genkey", "-pub", pub))
+	file := filepath.Join(dir, "scav")
+	if err := os.WriteFile(file, []byte("bytes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run(t, seed, file)
+	run(t, "", "-verify", "-pub", pub, file)
+
+	other := filepath.Join(dir, "other.pub")
+	run(t, "", "-genkey", "-pub", other)
+	cmd := exec.Command("go", "run", "sign.go", "-verify", "-pub", other, file)
+	if err := cmd.Run(); err == nil {
+		t.Fatal("verified against a different key")
 	}
 }
 

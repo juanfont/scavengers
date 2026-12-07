@@ -22,8 +22,12 @@ build:
 fetch:
     deploy/bundle/fetch.sh
 
-# Build release scav and scav-server with their files inside
-release version="dev": fetch
+# Build release scav and scav-server with their files inside, signing scav
+# when SCAV_RELEASE_KEY is set
+release version="dev": fetch (release-scav version) release-sign (release-server version)
+
+# Build release scav, with scav-hook and k3s inside, into deploy/bundle
+release-scav version="dev": fetch
     #!/usr/bin/env bash
     set -euo pipefail
     ldflags="-X github.com/juanfont/scavengers/internal/version.Version={{version}}"
@@ -36,10 +40,28 @@ release version="dev": fetch
     go build -tags release -ldflags "$ldflags" -o scav ./cmd/scav
     ./scav version --bundle
     cp scav $b/scav
-    # Agents update only to a signed scav. Without SCAV_RELEASE_KEY this is an
-    # unsigned dev build, and without $b/scav.sig the server carries scav but
-    # never offers it.
-    if [ -n "${SCAV_RELEASE_KEY:-}" ]; then go run ./deploy/release/sign.go $b/scav; fi
+
+# Sign deploy/bundle/scav with SCAV_RELEASE_KEY and check the signature
+# against deploy/release/release.pub. Without the key it does nothing, and
+# the server built after it is an unsigned dev build.
+release-sign:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -n "${SCAV_RELEASE_KEY:-}" ]; then
+        go run ./deploy/release/sign.go deploy/bundle/scav
+        go run ./deploy/release/sign.go -verify deploy/bundle/scav
+    else
+        echo "SCAV_RELEASE_KEY is not set, scav is not signed"
+    fi
+
+# Build release scav-server, carrying the scav and signature in deploy/bundle
+release-server version="dev":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ldflags="-X github.com/juanfont/scavengers/internal/version.Version={{version}}"
+    b=deploy/bundle
+    # Agents update only to a signed scav. Without $b/scav.sig the server
+    # carries scav but never offers it.
     printf '//go:build release && withagent\n\npackage bundle\n\nconst ScavSHA256 = "%s"\n\nconst ScavSig = "%s"\n' \
         "$(sha256sum $b/scav | cut -d' ' -f1)" "$(tr -d '\n' < $b/scav.sig 2>/dev/null || true)" > $b/built_agent.go
     go build -tags release,withagent -ldflags "$ldflags" -o scav-server ./cmd/scav-server

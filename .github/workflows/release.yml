@@ -12,48 +12,72 @@ jobs:
     runs-on: ubuntu-24.04
     # glibc for the scav that links NVML
     container: golang:1.27.4-bookworm
+    # The environment holds SCAV_RELEASE_KEY. Only the steps that sign read it.
+    environment: release
     permissions:
       contents: write
     env:
-      SCAV_RELEASE_KEY: ${{ secrets.SCAV_RELEASE_KEY }}
       VERSION: ${{ github.ref_name }}
     steps:
-      - name: release key
-        run: test -n "$SCAV_RELEASE_KEY" || { echo "secret SCAV_RELEASE_KEY is not set" >&2; exit 1; }
+      - name: tag and key
+        env:
+          SCAV_RELEASE_KEY: ${{ secrets.SCAV_RELEASE_KEY }}
+        run: |
+          printf '%s' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' \
+            || { echo "tag $VERSION is not a version" >&2; exit 1; }
+          test -n "$SCAV_RELEASE_KEY" || { echo "secret SCAV_RELEASE_KEY is not set" >&2; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: just
+      - name: tools
         run: |
           curl -fsSL -o just.tgz https://github.com/casey/just/releases/download/1.40.0/just-1.40.0-x86_64-unknown-linux-musl.tar.gz
           echo "181b91d0ceebe8a57723fb648ed2ce1a44d849438ce2e658339df4f8db5f1263  just.tgz" | sha256sum -c -
           tar -xzf just.tgz -C /usr/local/bin just
-          rm just.tgz
-      # No -trimpath anywhere. Go drops -ldflags from the build info with it,
-      # and agents read the version from there.
-      - name: build
-        run: |
+          curl -fsSL -o gh.tgz https://github.com/cli/cli/releases/download/v2.106.1/gh_2.106.1_linux_amd64.tar.gz
+          echo "1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d  gh.tgz" | sha256sum -c -
+          tar -xzf gh.tgz --strip-components=2 -C /usr/local/bin gh_2.106.1_linux_amd64/bin/gh
+          rm just.tgz gh.tgz
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          just release "$VERSION"
+      # No -trimpath anywhere. Go drops -ldflags from the build info with it,
+      # and agents read the version from there. The web and Go builds run
+      # without the key.
+      - name: build scav
+        run: just release-scav "$VERSION"
+      - name: sign scav
+        env:
+          SCAV_RELEASE_KEY: ${{ secrets.SCAV_RELEASE_KEY }}
+        run: |
+          test -n "$SCAV_RELEASE_KEY"
+          just release-sign
+      - name: build scav-server
+        run: just release-server "$VERSION"
       - name: check versions
         run: |
           for f in scav scav-server; do
             go version -m "$f" | grep -F "internal/version.Version=$VERSION" \
               || { echo "$f was not built as $VERSION" >&2; exit 1; }
           done
-      - name: sign
+      - name: sign scav-server
+        env:
+          SCAV_RELEASE_KEY: ${{ secrets.SCAV_RELEASE_KEY }}
         run: |
-          cp deploy/bundle/scav.sig scav.sig
           go run ./deploy/release/sign.go scav-server
+          cp deploy/bundle/scav.sig scav.sig
+      # Both signatures against the key every build embeds, as an agent checks.
+      - name: verify signatures
+        run: |
+          go run ./deploy/release/sign.go -verify scav
+          go run ./deploy/release/sign.go -verify scav-server
           sha256sum scav scav.sig scav-server scav-server.sig > SHA256SUMS
       - name: upload
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends gh
           gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --title "$VERSION" --generate-notes \
             scav scav.sig scav-server scav-server.sig SHA256SUMS
