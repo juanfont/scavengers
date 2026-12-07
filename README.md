@@ -322,11 +322,20 @@ scav-server machine update <machine id> -c config.yml
 scav-server machine update --all -c config.yml
 ```
 
-The agent fetches the `scav` on its next report, checks its signature against the release key it was built with, extracts the k3s and hook of that version, and restarts on it with exit code 75. The version it reports is read from the signed binary. The gate stays shut through the restart, and the agent does not update during a reclaim or while a `scav exec` session runs. A bad signature or a partial download leaves the old `scav` running.
+A server that carries no signed `scav` of its own version refuses both, as there is nothing to update to.
 
-The old `scav` is kept as `scav.old` beside it. An agent whose new version crash-loops before it starts k3s is not rolled back automatically, and the machine stays held. Put `scav.old` back by hand.
+The agent fetches the `scav` on its next report, checks its signature against the release key it was built with, extracts the k3s and hook of that version, and restarts on it with exit code 75. The version it reports is read from the signed binary. The gate stays shut through the restart, and the agent does not update during a reclaim or while a `scav exec` session runs. A bad signature or a partial download leaves the old `scav` running. An agent whose own version is not a release, such as a dev build, ignores every update.
 
-On any machine, `scav update` replaces the user's own `scav` with the one the server carries, after the same signature check.
+The old `scav` is kept as `scav.old` beside it until the new agent has started k3s and containerd answers. A new agent that crash-loops before that is not rolled back automatically, and the machine is not safe. With the agent down, k3s is down too, but the containerd shims and the borrowed containers keep running on the card. The owner socket is closed, so `scav reclaim` cannot take the card back. Only new container starts are refused. To recover, put the old binary back and restart the unit:
+
+```
+sudo mv /opt/scav/bin/scav.old /opt/scav/bin/scav
+sudo systemctl restart scav-agent
+```
+
+`machine update --all` with a bad build does this to every machine at once. Update one machine first and check it reports the new version before updating the rest.
+
+On any machine, `scav update` replaces the user's own `scav` with the one the server carries, after the same signature check. It checks the new `scav` is for this OS and architecture and runs it before and after it takes the old one's place. If it does not run, the old one is put back. A `scav` whose own version is not a release, such as a dev build, is never updated.
 
 The release key is `deploy/release/release.pub`. It is a development key until the owner replaces it, see `deploy/release/README.md`. Agents and `scav update` accept only a `scav` signed with the private half.
 
