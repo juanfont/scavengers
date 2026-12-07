@@ -214,6 +214,13 @@ func (m *Machine) BeginSession() (string, error) {
 	return id, nil
 }
 
+// Sessions is the number of owner sessions open now.
+func (m *Machine) Sessions() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.sessions)
+}
+
 // EndSession ends a session. The last one out, with no host job running,
 // clears the Owner hold and starts cooldown. With host jobs running, a
 // session hold that is not carried goes back to a host-job hold.

@@ -236,8 +236,9 @@ type daemon struct {
 	// the answers goroutine uses it.
 	retrying bool
 
-	// reclaimMu serialises reclaims. reclaiming is true while one runs.
-	reclaimMu  sync.Mutex
+	// reclaimMu serialises reclaims. reclaiming is true while one runs. An
+	// update keeps it until the process exits.
+	reclaimMu  ctxMutex
 	reclaiming atomic.Bool
 	// verifiedSince is the Since of the Owner hold under which the last
 	// reclaim verified. While that same hold stands the gate has stayed
@@ -297,7 +298,8 @@ func Run(ctx context.Context, c Config) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	g := gate.New()
-	d := &daemon{cfg: c, ctx: ctx, g: g, rt: rt, start: c.Clock(), offers: make(chan joinproto.AgentUpdate, 1)}
+	d := &daemon{cfg: c, ctx: ctx, g: g, rt: rt, start: c.Clock(), offers: make(chan joinproto.AgentUpdate, 1),
+		reclaimMu: newCtxMutex()}
 	m, err := machine.New(c.StatePath, g, c.Clock,
 		machine.WithCooldown(c.Cooldown), machine.WithOrphans(d.killOrphans))
 	if err != nil {
@@ -414,6 +416,36 @@ func Run(ctx context.Context, c Config) error {
 	wg.Wait()
 	return runErr
 }
+
+// errStopping is a reclaim that could not start because the agent stops.
+var errStopping = errors.New("the agent is stopping, its next start reclaims")
+
+// ctxMutex is a mutex whose Lock gives up when a context ends.
+type ctxMutex struct{ ch chan struct{} }
+
+func newCtxMutex() ctxMutex { return ctxMutex{ch: make(chan struct{}, 1)} }
+
+// Lock takes the mutex, or returns false once ctx ends.
+func (m *ctxMutex) Lock(ctx context.Context) bool {
+	select {
+	case m.ch <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// TryLock takes the mutex if it is free.
+func (m *ctxMutex) TryLock() bool {
+	select {
+	case m.ch <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *ctxMutex) Unlock() { <-m.ch }
 
 // lockStateDir takes an exclusive lock on scav.lock next to the state file.
 // A lock held by another process means another agent, or a scav join or
@@ -558,8 +590,13 @@ func (d *daemon) admit(a gate.Admission) error {
 }
 
 // reclaimLocking runs one reclaim, waiting for any running one first.
+// When the daemon stops first, as it does after an update, the reclaim does
+// not run and the result says so; the hold that asked for it is saved, and
+// the next start reclaims under it.
 func (d *daemon) reclaimLocking() reclaim.Result {
-	d.reclaimMu.Lock()
+	if !d.reclaimMu.Lock(d.ctx) {
+		return reclaim.Result{Err: errStopping}
+	}
 	defer d.reclaimMu.Unlock()
 	return d.reclaimLocked()
 }

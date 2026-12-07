@@ -12,11 +12,13 @@ package update
 import (
 	"bytes"
 	"crypto/mldsa"
+	"debug/buildinfo"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // Context is the ML-DSA context of every release signature.
@@ -64,36 +66,97 @@ func ParseSignature(b []byte) ([]byte, error) {
 	return sig, nil
 }
 
+// versionVar is the variable a release sets with -ldflags -X.
+const versionVar = "github.com/juanfont/scavengers/internal/version.Version"
+
+// EmbeddedVersion reads the version a Go binary was built with, from the
+// -ldflags -X setting of internal/version.Version in its build info. A
+// binary without one is an error, so its version is never taken on trust.
+func EmbeddedVersion(data []byte) (string, error) {
+	bi, err := buildinfo.Read(bytes.NewReader(data))
+	if err != nil {
+		return "", fmt.Errorf("no Go build info: %w", err)
+	}
+	for _, s := range bi.Settings {
+		if s.Key != "-ldflags" {
+			continue
+		}
+		if v, ok := ldflagVersion(s.Value); ok {
+			return v, nil
+		}
+	}
+	return "", errors.New("built without a version")
+}
+
+// ldflagVersion returns the last value -X gives versionVar in flags.
+func ldflagVersion(flags string) (string, bool) {
+	fields := strings.Fields(flags)
+	v, found := "", false
+	for i, f := range fields {
+		arg := ""
+		switch {
+		case f == "-X" || f == "--X":
+			if i+1 < len(fields) {
+				arg = fields[i+1]
+			}
+		case strings.HasPrefix(f, "-X="):
+			arg = f[len("-X="):]
+		default:
+			continue
+		}
+		arg = strings.Trim(arg, `'"`)
+		if rest, ok := strings.CutPrefix(arg, versionVar+"="); ok && rest != "" {
+			v, found = rest, true
+		}
+	}
+	return v, found
+}
+
 // syncFile is (*os.File).Sync. Tests replace it.
 var syncFile = (*os.File).Sync
 
 // Apply replaces exe with data, mode 0755. The file exe held stays as
-// exe.old until DropOld. data is written to a temp file next to exe and
-// fsynced, exe.old is linked to the current file, then the temp file is
-// renamed over exe and the directory fsynced. exe is never missing, and on
-// any error it is the file it was.
+// exe.old until DropOld. It is Stage followed by Install.
 func Apply(exe string, data []byte) error {
+	staged, err := Stage(exe, data)
+	if err != nil {
+		return err
+	}
+	return Install(exe, staged)
+}
+
+// Stage writes data next to exe, mode 0755, fsynced, and returns its path.
+// The new file can be run from there before it replaces exe.
+func Stage(exe string, data []byte) (string, error) {
 	dir, base := filepath.Split(exe)
 	if dir == "" {
 		dir = "."
 	}
 	tmp := filepath.Join(dir, "."+base+".new")
 	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return "", err
 	}
 	if err := writeNew(tmp, data); err != nil {
 		os.Remove(tmp)
-		return fmt.Errorf("writing %s: %w", tmp, err)
+		return "", fmt.Errorf("writing %s: %w", tmp, err)
 	}
+	return tmp, nil
+}
+
+// Install puts the file Stage wrote in place of exe. exe.old is linked to
+// the current file, then staged is renamed over exe and the directory
+// fsynced. exe is never missing, and on any error it is the file it was and
+// staged is removed.
+func Install(exe, staged string) error {
 	if err := keepOld(exe); err != nil {
-		os.Remove(tmp)
+		os.Remove(staged)
 		return fmt.Errorf("keeping %s.old: %w", exe, err)
 	}
-	if err := os.Rename(tmp, exe); err != nil {
-		os.Remove(tmp)
+	if err := os.Rename(staged, exe); err != nil {
+		os.Remove(staged)
 		return err
 	}
-	return syncDir(dir)
+	return syncDir(filepath.Dir(exe))
 }
 
 func writeNew(path string, data []byte) error {

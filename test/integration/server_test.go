@@ -726,8 +726,10 @@ var ansi = regexp.MustCompile("\x1b\\[[0-9;]*m")
 const borrowerPod = "borrower"
 
 // TestAgentUpdates checks machine update: the agent fetches the scav the
-// server carries, checks it and starts again on it. While it restarts no
-// start is admitted, and every container that ran was admitted by a hook.
+// server carries, checks it and starts again on it, and every container
+// that ran meanwhile was admitted by a hook. The machine runs join --hook,
+// so the base spec rewrite and the prune of the old version are left to the
+// daemon's unit tests and the hardware run.
 func TestAgentUpdates(t *testing.T) {
 	tp := beginServer(t, "TestJoinApproveRun")
 	defer tp.done(t)
@@ -808,12 +810,9 @@ spec:
 		t.Fatalf("the server never saw the agent report %s:\n%s", newVersion, ServerLogTail(40))
 	}
 
-	// From the old agent's exit to the new one's start nothing is admitted.
-	i := strings.Index(log, exited)
-	j := i + strings.Index(log[i:], "agent started")
-	if gap := log[i:j]; strings.Contains(gap, "hook: admitted") {
-		t.Fatalf("a start was admitted while the agent restarted:\n%s", gap)
-	}
+	// No agent writes the log while none runs, so the log cannot show the
+	// gate shut during the restart. The check below that every container
+	// that ran was admitted covers it: with no agent, the hook refuses.
 	// kubelet starts the borrower again once k3s is back: the new agent
 	// admits or refuses it.
 	decided := regexp.MustCompile(`hook: (admitted|refused) \S+ ` + tenantNS + `/` + borrowerPod)

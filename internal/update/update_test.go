@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/juanfont/scavengers/deploy"
+	"github.com/juanfont/scavengers/internal/update/updatetest"
 )
 
 func newKey(t *testing.T) *mldsa.PrivateKey {
@@ -231,5 +232,37 @@ func leftovers(t *testing.T, dir string, names ...string) {
 	}
 	for n := range want {
 		t.Errorf("missing from %s: %s", dir, n)
+	}
+}
+
+func TestEmbeddedVersion(t *testing.T) {
+	for _, v := range []string{"v0.2.0", "v1.10.3"} {
+		got, err := EmbeddedVersion(updatetest.Scav(t, v))
+		if err != nil || got != v {
+			t.Fatalf("EmbeddedVersion = %q, %v, want %s", got, err, v)
+		}
+	}
+	if got, err := EmbeddedVersion(updatetest.Scav(t, "")); err == nil {
+		t.Fatalf("a build without a version gave %q", got)
+	}
+	if _, err := EmbeddedVersion([]byte("not a binary")); err == nil {
+		t.Fatal("bytes that are no binary gave a version")
+	}
+}
+
+func TestLdflagVersion(t *testing.T) {
+	const pkg = "github.com/juanfont/scavengers/internal/version.Version="
+	for flags, want := range map[string]string{
+		"-X " + pkg + "v0.1.0":                      "v0.1.0",
+		"-s -w -X=" + pkg + "v0.1.0":                "v0.1.0",
+		"-X '" + pkg + "v0.1.0'":                    "v0.1.0",
+		"-X " + pkg + "v0.1.0 -X " + pkg + "v0.2.0": "v0.2.0",
+		"-X main.Version=v0.1.0":                    "",
+		"-s -w":                                     "",
+	} {
+		got, ok := ldflagVersion(flags)
+		if got != want || ok != (want != "") {
+			t.Errorf("ldflagVersion(%q) = %q, %v, want %q", flags, got, ok, want)
+		}
 	}
 }

@@ -752,3 +752,23 @@ func (f *fixture) withOptions(opts ...Option) {
 	}
 	f.m = m
 }
+
+func TestSessionsCounts(t *testing.T) {
+	f := newFixture(t)
+	f.m.Start()
+	if n := f.m.Sessions(); n != 0 {
+		t.Fatalf("sessions %d at start", n)
+	}
+	a, err := f.m.BeginSession()
+	must(t, err)
+	b, err := f.m.BeginSession()
+	must(t, err)
+	if n := f.m.Sessions(); n != 2 {
+		t.Fatalf("sessions %d, want 2", n)
+	}
+	must(t, f.m.EndSession(a))
+	must(t, f.m.EndSession(b))
+	if n := f.m.Sessions(); n != 0 {
+		t.Fatalf("sessions %d after both ended", n)
+	}
+}
