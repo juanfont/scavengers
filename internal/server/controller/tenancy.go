@@ -187,33 +187,22 @@ func egressRules(egress []netip.Prefix) []any {
 		},
 	}}
 	for _, p := range egress {
-		block, inside := map[string]any{"cidr": p.String()}, false
-		for _, tn := range tailnets {
-			switch {
-			case !tn.Overlaps(p):
-			case p.Bits() >= tn.Bits():
-				// Inside a tailnet range. An except must lie inside its cidr,
-				// so the whole CIDR goes.
-				inside = true
-			default:
+		// Inside a tailnet range, the whole CIDR goes: an except must lie
+		// inside its cidr. Config load logs it.
+		if types.InsideTailnet(p) {
+			continue
+		}
+		block := map[string]any{"cidr": p.String()}
+		for _, tn := range types.TailnetRanges {
+			if tn.Overlaps(p) {
 				block["except"] = strs(tn.String())
 			}
-		}
-		if inside {
-			continue
 		}
 		rules = append(rules, map[string]any{
 			"to": []any{map[string]any{"ipBlock": block}},
 		})
 	}
 	return rules
-}
-
-// tailnets are the Tailscale address ranges, which an egress CIDR never
-// opens to tenant pods. The agent's pod firewall drops them too.
-var tailnets = []netip.Prefix{
-	netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("fd7a:115c:a1e0::/48"),
 }
 
 // gvrOf returns the resource of an object TenancyObjects made.

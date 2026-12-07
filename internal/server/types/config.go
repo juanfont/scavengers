@@ -227,6 +227,9 @@ func GetConfig() (*Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("tenant.egress_cidrs: %q is not a CIDR", raw)
 		}
+		if InsideTailnet(p) {
+			log.Warn().Str("cidr", p.String()).Msg("tenant.egress_cidrs: this range lies inside a tailnet range, tenant pods never get it")
+		}
 		egress = append(egress, p)
 	}
 
@@ -497,4 +500,21 @@ func validateSlots(classes []string) string {
 		}
 	}
 	return errorText
+}
+
+// TailnetRanges are the Tailscale address ranges, which an egress CIDR never
+// opens to tenant pods.
+var TailnetRanges = []netip.Prefix{
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("fd7a:115c:a1e0::/48"),
+}
+
+// InsideTailnet reports whether p lies wholly inside a tailnet range.
+func InsideTailnet(p netip.Prefix) bool {
+	for _, tn := range TailnetRanges {
+		if tn.Overlaps(p) && p.Bits() >= tn.Bits() {
+			return true
+		}
+	}
+	return false
 }

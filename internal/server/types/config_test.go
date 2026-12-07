@@ -1,12 +1,15 @@
 package types
 
 import (
+	"bytes"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/spf13/viper"
 	"k8s.io/apimachinery/pkg/api/resource"
 )
@@ -344,5 +347,29 @@ func TestSmallestSlotOfMap(t *testing.T) {
 	})
 	if s.CPU.Cmp(resource.MustParse("8")) != 0 || s.Memory.Cmp(resource.MustParse("32Gi")) != 0 {
 		t.Fatalf("smallest %v", s)
+	}
+}
+
+func TestEgressInsideTailnetLogged(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Logger
+	log.Logger = zerolog.New(&buf)
+	t.Cleanup(func() { log.Logger = old })
+	_, err := loadConfig(t, baseConfig+`  tls_cert: c
+  tls_key: k
+tenant:
+  egress_cidrs: ["100.100.0.0/16", "0.0.0.0/0", "fd7a:115c:a1e0:ab::/64"]
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, c := range []string{"100.100.0.0/16", "fd7a:115c:a1e0:ab::/64"} {
+		if strings.Count(out, c) != 1 {
+			t.Errorf("log does not name %s once:\n%s", c, out)
+		}
+	}
+	if strings.Contains(out, "0.0.0.0/0") {
+		t.Errorf("log names 0.0.0.0/0, which is kept:\n%s", out)
 	}
 }
