@@ -387,7 +387,10 @@ The page lists each machine with its class, team, owner for admins, state, lendi
 ```
 CGO_ENABLED=1 go build -o scav ./cmd/scav     # with NVML, for real machines
 CGO_ENABLED=0 go build -o scav ./cmd/scav     # static, fake GPU only (used by the integration tests)
+just release v0.1.0                           # scav and scav-server with k3s inside
 ```
+
+`just release` needs Node for the portal. With `SCAV_RELEASE_KEY` set it signs scav, so agents accept it. Pushing a `v*` tag does the same in CI and publishes the files. `deploy/release/README.md` says how the owner makes the key and where the secret goes.
 
 ## Commands
 

@@ -36,8 +36,10 @@ release version="dev": fetch
     go build -tags release -ldflags "$ldflags" -o scav ./cmd/scav
     ./scav version --bundle
     cp scav $b/scav
-    # Agents update only to a signed scav. Without $b/scav.sig the server
-    # carries scav but never offers it.
+    # Agents update only to a signed scav. Without SCAV_RELEASE_KEY this is an
+    # unsigned dev build, and without $b/scav.sig the server carries scav but
+    # never offers it.
+    if [ -n "${SCAV_RELEASE_KEY:-}" ]; then go run ./deploy/release/sign.go $b/scav; fi
     printf '//go:build release && withagent\n\npackage bundle\n\nconst ScavSHA256 = "%s"\n\nconst ScavSig = "%s"\n' \
         "$(sha256sum $b/scav | cut -d' ' -f1)" "$(tr -d '\n' < $b/scav.sig 2>/dev/null || true)" > $b/built_agent.go
     go build -tags release,withagent -ldflags "$ldflags" -o scav-server ./cmd/scav-server
