@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 // The controller tests run on the server topology before the server tests,
@@ -906,4 +908,39 @@ func (tp *Topology) ctrlLeave() error {
 	}
 	ctrl.joined = false
 	return nil
+}
+
+// nodeQuantity reads a node's capacity or allocatable resource as a quantity.
+func nodeQuantity(t *testing.T, node, field, res string) resource.Quantity {
+	t.Helper()
+	out, err := SrvKubectl("get", "node", node, "-o", "jsonpath={.status."+field+"."+res+"}")
+	must(t, err)
+	q, err := resource.ParseQuantity(strings.TrimSpace(out))
+	if err != nil {
+		t.Fatalf("node %s %s %s = %q: %v", node, field, res, out, err)
+	}
+	return q
+}
+
+// TestNodeReservesForOwner checks the node leaves out the owner's reservation
+// and the kubelet limits pod pids, as the server's node config says.
+func TestNodeReservesForOwner(t *testing.T) {
+	beginController(t)
+
+	cpu := nodeQuantity(t, ctrl.node, "capacity", "cpu")
+	cpu.Sub(nodeQuantity(t, ctrl.node, "allocatable", "cpu"))
+	if want := resource.MustParse("2"); cpu.Cmp(want) != 0 {
+		t.Fatalf("capacity minus allocatable cpu = %s, want 2", cpu.String())
+	}
+	// The kubelet's eviction threshold comes out of memory as well.
+	mem := nodeQuantity(t, ctrl.node, "capacity", "memory")
+	mem.Sub(nodeQuantity(t, ctrl.node, "allocatable", "memory"))
+	if want := resource.MustParse("4Gi"); mem.Cmp(want) < 0 {
+		t.Fatalf("capacity minus allocatable memory = %s, want at least 4Gi", mem.String())
+	}
+	conf, err := AgentExec("cat", "/var/lib/scav/k3s-agent.yaml")
+	must(t, err)
+	if want := `kubelet-arg: ["pod-max-pids=4096", "system-reserved=cpu=2,memory=4Gi"]`; !strings.Contains(conf, want) {
+		t.Fatalf("k3s-agent.yaml lacks %s:\n%s", want, conf)
+	}
 }

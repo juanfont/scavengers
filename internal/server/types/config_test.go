@@ -384,3 +384,36 @@ func TestEgressCIDRsAreMasked(t *testing.T) {
 		t.Fatalf("egress %v, want 10.0.0.0/24", got)
 	}
 }
+
+func TestConfigNodeDefaults(t *testing.T) {
+	t.Setenv("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR", "127.0.0.1:0")
+	cfg, err := loadConfig(t, baseConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Node.PodMaxPIDs != 4096 || cfg.Node.Reserve.CPU != "2" || cfg.Node.Reserve.Memory != "4Gi" {
+		t.Fatalf("node = %+v", cfg.Node)
+	}
+	cfg, err = loadConfig(t, baseConfig+"node:\n  pod_max_pids: 100\n  reserve: {cpu: 500m, memory: 1Gi}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Node.PodMaxPIDs != 100 || cfg.Node.Reserve.CPU != "500m" || cfg.Node.Reserve.Memory != "1Gi" {
+		t.Fatalf("node = %+v", cfg.Node)
+	}
+}
+
+func TestConfigNodeInvalid(t *testing.T) {
+	t.Setenv("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR", "127.0.0.1:0")
+	for want, extra := range map[string]string{
+		"node.pod_max_pids must be positive":    "node: {pod_max_pids: 0}\n",
+		"node.reserve.cpu is not a quantity":    "node: {reserve: {cpu: lots}}\n",
+		"node.reserve.memory is not a quantity": "node: {reserve: {memory: \"4 GB\"}}\n",
+		"node.reserve.cpu must be positive":     "node: {reserve: {cpu: \"0\"}}\n",
+	} {
+		_, err := loadConfig(t, baseConfig+extra)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want %q", err, want)
+		}
+	}
+}

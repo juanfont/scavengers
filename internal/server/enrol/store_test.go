@@ -100,6 +100,8 @@ func newHarness(t *testing.T) *harness {
 		ControlURL:      "https://hs.example.com",
 		Classes:         []string{"rtx4090-24g", "a100-80g"},
 		Teams:           []string{"team-a", "team-b"},
+		PodMaxPIDs:      4096,
+		Reserve:         joinproto.Reserve{CPU: "2", Memory: "4Gi"},
 		Now:             func() time.Time { return h.now },
 	})
 	return h
@@ -157,6 +159,8 @@ func TestEnrol(t *testing.T) {
 		K3sToken:        "abc001.secretsecret0000",
 		APIAddress:      "198.18.0.1:6443",
 		ControlURL:      "https://hs.example.com",
+		PodMaxPIDs:      4096,
+		Reserve:         joinproto.Reserve{CPU: "2", Memory: "4Gi"},
 	}
 	if *resp != want {
 		t.Fatalf("Enrol = %+v, want %+v", *resp, want)

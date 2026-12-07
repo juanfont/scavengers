@@ -78,6 +78,18 @@ type EnrolResponse struct {
 	// ControlURL is Headscale's public URL, the control server the agent's
 	// tailnet node registers with.
 	ControlURL string `json:"control_url"`
+	// PodMaxPIDs is the kubelet's pod-max-pids, so a fork bomb in a borrowed
+	// pod cannot take the host.
+	PodMaxPIDs int `json:"pod_max_pids"`
+	// Reserve is what the owner keeps, as kubelet system-reserved. The node's
+	// allocatable, and so the quota, leaves it out.
+	Reserve Reserve `json:"reserve"`
+}
+
+// Reserve is CPU and memory as Kubernetes quantities.
+type Reserve struct {
+	CPU    string `json:"cpu"`
+	Memory string `json:"memory"`
 }
 
 // LeaveRequest names the incarnation that leaves, by node name, by id, or both.

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/juanfont/scavengers/internal/joinproto"
 	"github.com/juanfont/scavengers/internal/server/agentapi"
 	"github.com/juanfont/scavengers/internal/server/api"
 	"github.com/juanfont/scavengers/internal/server/authz"
@@ -188,6 +189,8 @@ func (a *App) Run(ctx context.Context) (err error) {
 		Tokens:          tokens,
 		Classes:         a.config.Classes,
 		Teams:           a.config.TeamNames(),
+		PodMaxPIDs:      a.config.Node.PodMaxPIDs,
+		Reserve:         joinproto.Reserve{CPU: a.config.Node.Reserve.CPU, Memory: a.config.Node.Reserve.Memory},
 	})
 	binder := &k3s.Binder{Client: a.deps.Kube, Store: store, Tokens: tokens}
 	retirer := &enrol.Retirer{Store: store}

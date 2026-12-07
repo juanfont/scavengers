@@ -157,6 +157,10 @@ oidc:
 
 Apply `deploy/kueue/kueue-v0.21.0.yaml` before starting the server. See [deploy/kueue/README.md](deploy/kueue/README.md). Its controller config manages Jobs in labelled team namespaces, waits for pods to be ready for 120 seconds and leaves `ephemeral-storage` out of quota, since every Job must limit it and no ClusterQueue covers it.
 
+## Node limits
+
+`node` in the config sets what every joined machine's kubelet is told. `pod_max_pids` is the most processes one pod may run, 4096 by default. `reserve` is the CPU and memory the owner keeps, 2 CPUs and 4Gi by default. The server sends both at enrolment and `scav join` writes them into the k3s agent config as `pod-max-pids` and `system-reserved`. `scav join` refuses an answer with a missing or invalid value. A machine enrolled before this change has no limits until it leaves and joins again.
+
 ## Quota
 
 Each ClusterQueue's quota is the sum over the team's lending machines, per class, of `nvidia.com/gpu`, CPU and memory. CPU and memory are the node's allocatable, which already has the owner's reservation taken out. A machine lends only when all of these hold:

@@ -40,6 +40,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -820,6 +821,19 @@ func firstLine(b []byte) string {
 	return line
 }
 
+// checkQuantity accepts a positive Kubernetes quantity. It keeps a comma or
+// anything else that is not one out of the kubelet argument.
+func checkQuantity(s string) error {
+	q, err := resource.ParseQuantity(s)
+	if err != nil {
+		return err
+	}
+	if q.Sign() <= 0 {
+		return errors.New("not positive")
+	}
+	return nil
+}
+
 func checkResponse(r joinproto.EnrolResponse) error {
 	if !nodeNameRE.MatchString(r.NodeName) {
 		return fmt.Errorf("node name %q", r.NodeName)
@@ -836,6 +850,15 @@ func checkResponse(r joinproto.EnrolResponse) error {
 	}
 	if u, err := url.Parse(r.ControlURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 		return fmt.Errorf("control URL %q", r.ControlURL)
+	}
+	if r.PodMaxPIDs <= 0 {
+		return fmt.Errorf("pod max pids %d", r.PodMaxPIDs)
+	}
+	if err := checkQuantity(r.Reserve.CPU); err != nil {
+		return fmt.Errorf("reserve cpu %q", r.Reserve.CPU)
+	}
+	if err := checkQuantity(r.Reserve.Memory); err != nil {
+		return fmt.Errorf("reserve memory %q", r.Reserve.Memory)
 	}
 	if checkToken(r.K3sToken) != nil {
 		return errors.New("k3s token")
@@ -927,7 +950,9 @@ func cniConfig(podCIDR string) []byte {
 // it is. Labels come from the server after approval, so none here. The node
 // registers with the pending taint, which the server removes on approval, so
 // no pod lands on it before then. Kubelet hands pods the resolv.conf the
-// agent writes, which names the bridge gateway where it serves DNS.
+// agent writes, which names the bridge gateway where it serves DNS. The
+// kubelet limits pod pids and reserves the owner's share, both from the
+// server.
 func k3sConfig(r joinproto.EnrolResponse) []byte {
 	q := func(s string) string { b, _ := json.Marshal(s); return string(b) }
 	return []byte("# Written by scav join. scav leave removes it.\n" +
@@ -935,7 +960,9 @@ func k3sConfig(r joinproto.EnrolResponse) []byte {
 		"token: " + q(r.K3sToken) + "\n" +
 		"node-name: " + q(r.NodeName) + "\n" +
 		"node-taint: [" + q(joinproto.PendingTaint+"=true:NoSchedule") + "]\n" +
-		"resolv-conf: " + q(podns.ResolvConfPath) + "\n")
+		"resolv-conf: " + q(podns.ResolvConfPath) + "\n" +
+		"kubelet-arg: [" + q(fmt.Sprintf("pod-max-pids=%d", r.PodMaxPIDs)) + ", " +
+		q("system-reserved=cpu="+r.Reserve.CPU+",memory="+r.Reserve.Memory) + "]\n")
 }
 
 // ErrLocked is the answer when the state dir lock is held. The agent gives it

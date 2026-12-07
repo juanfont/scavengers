@@ -121,6 +121,8 @@ func (s *enrolServer) serve(w http.ResponseWriter, r *http.Request) {
 			K3sToken:        fmt.Sprintf("K10abc::server:tok%d", s.seq),
 			APIAddress:      joinproto.APIAddress,
 			ControlURL:      s.controlURL(),
+			PodMaxPIDs:      4096,
+			Reserve:         joinproto.Reserve{CPU: "2", Memory: "4Gi"},
 		})
 	case r.Method == http.MethodPost && r.URL.Path == "/api/leave":
 		var req joinproto.LeaveRequest
@@ -327,7 +329,8 @@ func TestJoinWritesManifest(t *testing.T) {
 	}
 	k3s := read(K3sConfigPath)
 	for _, want := range []string{`server: "https://198.18.0.1:6443"`, `token: "K10abc::server:tok1"`, `node-name: "scav-m1-1"`,
-		`node-taint: ["scav.dev/pending=true:NoSchedule"]`, `resolv-conf: "/run/scav/resolv.conf"`} {
+		`node-taint: ["scav.dev/pending=true:NoSchedule"]`, `resolv-conf: "/run/scav/resolv.conf"`,
+		`kubelet-arg: ["pod-max-pids=4096", "system-reserved=cpu=2,memory=4Gi"]`} {
 		if !strings.Contains(k3s, want) {
 			t.Errorf("k3s config lacks %s:\n%s", want, k3s)
 		}
@@ -1507,5 +1510,45 @@ func TestLeaveRemovesPodFW(t *testing.T) {
 	}
 	if !strings.Contains(warn.String(), "pod firewall") {
 		t.Errorf("no warning about the pod firewall: %q", warn.String())
+	}
+}
+
+func goodResponse() joinproto.EnrolResponse {
+	return joinproto.EnrolResponse{
+		NodeName: "scav-m1-1", PodCIDR: "10.40.1.0/24", TailnetKey: "tskey", ServerTailnetIP: "100.64.0.1",
+		K3sToken: "K10tok", APIAddress: joinproto.APIAddress, ControlURL: "https://hs.example.com",
+		PodMaxPIDs: 4096, Reserve: joinproto.Reserve{CPU: "2", Memory: "4Gi"},
+	}
+}
+
+func TestK3sConfigHasLimits(t *testing.T) {
+	r := goodResponse()
+	r.PodMaxPIDs = 1000
+	r.Reserve = joinproto.Reserve{CPU: "500m", Memory: "2Gi"}
+	want := `kubelet-arg: ["pod-max-pids=1000", "system-reserved=cpu=500m,memory=2Gi"]` + "\n"
+	if got := string(k3sConfig(r)); !strings.Contains(got, want) {
+		t.Fatalf("k3s config lacks %q:\n%s", want, got)
+	}
+}
+
+func TestCheckResponseLimits(t *testing.T) {
+	if err := checkResponse(goodResponse()); err != nil {
+		t.Fatal(err)
+	}
+	for name, mut := range map[string]func(*joinproto.EnrolResponse){
+		"no pids":       func(r *joinproto.EnrolResponse) { r.PodMaxPIDs = 0 },
+		"negative pids": func(r *joinproto.EnrolResponse) { r.PodMaxPIDs = -1 },
+		"no cpu":        func(r *joinproto.EnrolResponse) { r.Reserve.CPU = "" },
+		"no memory":     func(r *joinproto.EnrolResponse) { r.Reserve.Memory = "" },
+		"bad cpu":       func(r *joinproto.EnrolResponse) { r.Reserve.CPU = "lots" },
+		"injected cpu":  func(r *joinproto.EnrolResponse) { r.Reserve.CPU = "2,memory=0" },
+		"zero memory":   func(r *joinproto.EnrolResponse) { r.Reserve.Memory = "0" },
+		"negative cpu":  func(r *joinproto.EnrolResponse) { r.Reserve.CPU = "-1" },
+	} {
+		r := goodResponse()
+		mut(&r)
+		if err := checkResponse(r); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }

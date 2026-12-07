@@ -70,7 +70,8 @@ func newTestEnvWith(t *testing.T, change func(*types.Config)) *testEnv {
 		change(cfg)
 	}
 	store := enrol.New(db.DB(), enrol.Config{Keys: stubKeys{}, Bootstrap: stubBoot{}, ServerTailnetIP: "100.64.0.1", ControlURL: "https://hs.example.com",
-		Classes: cfg.Classes, Teams: cfg.TeamNames()})
+		Classes: cfg.Classes, Teams: cfg.TeamNames(),
+		PodMaxPIDs: 4096, Reserve: joinproto.Reserve{CPU: "2", Memory: "4Gi"}})
 	router := mux.NewRouter()
 	app, err := NewApp(context.Background(), cfg, db, nil, store, router)
 	if err != nil {

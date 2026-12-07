@@ -48,6 +48,7 @@ func joinMachine(t *testing.T) (root string, srv *httptest.Server, refuse *atomi
 				MachineID: "m1", NodeName: "scav-m1-1", PodCIDR: "10.40.1.0/24",
 				TailnetKey: "tskey", ServerTailnetIP: "100.64.0.1", K3sToken: "K10tok",
 				APIAddress: joinproto.APIAddress, ControlURL: "https://hs.example.com",
+				PodMaxPIDs: 4096, Reserve: joinproto.Reserve{CPU: "2", Memory: "4Gi"},
 			})
 		case "/api/leave":
 			w.Write([]byte(`{}`))

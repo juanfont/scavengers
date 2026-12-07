@@ -116,6 +116,20 @@ var reservedTeams = map[string]bool{
 // certificate.
 const insecureTLSKnob = "HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR"
 
+// NodeConfig is what the server tells every machine to set on its kubelet.
+type NodeConfig struct {
+	// PodMaxPIDs is the most processes one pod may have.
+	PodMaxPIDs int `mapstructure:"pod_max_pids"`
+	// Reserve is what the owner keeps, out of the node's allocatable.
+	Reserve NodeReserve `mapstructure:"reserve"`
+}
+
+// NodeReserve is CPU and memory as Kubernetes quantities.
+type NodeReserve struct {
+	CPU    string `mapstructure:"cpu"`
+	Memory string `mapstructure:"memory"`
+}
+
 type Config struct {
 	ListenAddr       string        `mapstructure:"listen_addr"`
 	AdvertiseURL     string        `mapstructure:"advertise_url"`
@@ -132,6 +146,7 @@ type Config struct {
 	Portal   PortalConfig   `mapstructure:"portal"`
 	Tailnet  TailnetConfig  `mapstructure:"tailnet"`
 	K3s      K3sConfig      `mapstructure:"k3s"`
+	Node     NodeConfig     `mapstructure:"node"`
 
 	// Teams and Classes are what a machine may be given. A class is a GPU class
 	// like rtx4090-24g.
@@ -203,6 +218,9 @@ func ReadViperConfig(path string, isFile bool) error {
 	viper.SetDefault("k3s.authz_listen", "127.0.0.1:7445")
 	viper.SetDefault("k3s.runtime_handler", "nvidia")
 	viper.SetDefault("oidc.groups_claim", "groups")
+	viper.SetDefault("node.pod_max_pids", 4096)
+	viper.SetDefault("node.reserve.cpu", "2")
+	viper.SetDefault("node.reserve.memory", "4Gi")
 
 	if err := viper.ReadInConfig(); err != nil {
 		return err
@@ -237,9 +255,16 @@ func GetConfig() (*Config, error) {
 	zerolog.SetGlobalLevel(logConfig.Level)
 
 	return &Config{
-		Teams:            teams,
-		Classes:          viper.GetStringSlice("classes"),
-		Slots:            slots,
+		Teams:   teams,
+		Classes: viper.GetStringSlice("classes"),
+		Slots:   slots,
+		Node: NodeConfig{
+			PodMaxPIDs: viper.GetInt("node.pod_max_pids"),
+			Reserve: NodeReserve{
+				CPU:    viper.GetString("node.reserve.cpu"),
+				Memory: viper.GetString("node.reserve.memory"),
+			},
+		},
 		Tenant:           TenantConfig{EgressCIDRs: egress},
 		ListenAddr:       viper.GetString("listen_addr"),
 		AdvertiseURL:     viper.GetString("advertise_url"),
@@ -455,6 +480,7 @@ func validateTeamsAndClasses() string {
 		seen[c] = true
 	}
 	errorText += validateSlots(classes)
+	errorText += validateNode()
 	return errorText
 }
 
@@ -485,6 +511,18 @@ func parseQuantity(key string) (resource.Quantity, string) {
 		return resource.Quantity{}, key + " must be positive\n"
 	}
 	return q, ""
+}
+
+func validateNode() string {
+	var errorText string
+	if viper.GetInt("node.pod_max_pids") <= 0 {
+		errorText += "node.pod_max_pids must be positive\n"
+	}
+	for _, k := range []string{"cpu", "memory"} {
+		_, msg := parseQuantity("node.reserve." + k)
+		errorText += msg
+	}
+	return errorText
 }
 
 func validateSlots(classes []string) string {

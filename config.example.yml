@@ -21,6 +21,13 @@ slots:
   rtx4090-24g: {cpu: "8", memory: 32Gi}
   a100-80g: {cpu: "16", memory: 96Gi}
 
+# What every machine's kubelet is told. pod_max_pids caps the processes in one
+# borrowed pod. reserve is what the owner keeps: it comes out of the node's
+# allocatable, so quota never counts it. These are the defaults.
+node:
+  pod_max_pids: 4096
+  reserve: {cpu: "2", memory: 4Gi}
+
 # Teams share quota. A team's name is its namespace, so it must not be one that
 # exists already, like default or kube-system. group is the identity provider
 # group whose members belong to the team. A machine with no team lends nothing.

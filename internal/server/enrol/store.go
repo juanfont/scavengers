@@ -72,6 +72,10 @@ type Config struct {
 	// ControlURL is Headscale's public URL, config tailnet.server_url. Agents
 	// register their tailnet node there.
 	ControlURL string
+	// PodMaxPIDs and Reserve are the kubelet limits every machine gets, from
+	// config node.
+	PodMaxPIDs int
+	Reserve    joinproto.Reserve
 	// Nodes, Tailnet and Tokens run the cleanup of a retired incarnation. Until
 	// they are set, a retirement is recorded and its cleanup waits.
 	Nodes   NodeDeleter
@@ -418,6 +422,8 @@ func (s *Store) Enrol(ctx context.Context, req joinproto.EnrolRequest) (*joinpro
 		K3sToken:        k3sToken,
 		APIAddress:      joinproto.APIAddress,
 		ControlURL:      s.cfg.ControlURL,
+		PodMaxPIDs:      s.cfg.PodMaxPIDs,
+		Reserve:         s.cfg.Reserve,
 	}
 	err = s.withTx(ctx, func(tx *sqlx.Tx) error {
 		if _, err := s.tokenMachine(ctx, tx, hash); err != nil {
