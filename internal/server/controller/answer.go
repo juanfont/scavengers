@@ -27,7 +27,7 @@ type MachineReader interface {
 // Answers answers each report with the machine's admin hold and the pods
 // bound to its node. A machine that cannot be read is an error, so an admin
 // hold is never answered as cleared by mistake. When an admin asked the
-// machine to run rel's version and the report is from an older one, the
+// machine to run rel's version and the report is from an older release, the
 // answer offers rel. rel may be nil.
 //
 // The pods come from a direct List with a field selector on spec.nodeName,
@@ -44,7 +44,7 @@ func Answers(store MachineReader, kube kubernetes.Interface, rel *agentapi.Relea
 			AdminNote: m.AdminNote,
 			LivePods:  livePods(ctx, kube, seen.Incarnation.NodeName),
 		}
-		if rel != nil && m.DesiredVersion == rel.Version && version.Compare(rel.Version, seen.Report.Version) > 0 {
+		if rel != nil && m.DesiredVersion == rel.Version && version.Newer(rel.Version, seen.Report.Version) {
 			ans.Update = &joinproto.AgentUpdate{Version: rel.Version, SHA256: rel.SHA256}
 		}
 		return ans, nil

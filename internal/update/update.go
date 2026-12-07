@@ -88,6 +88,27 @@ func EmbeddedVersion(data []byte) (string, error) {
 	return "", errors.New("built without a version")
 }
 
+// EmbeddedPlatform reads the GOOS and GOARCH a Go binary was built for, from
+// its build info.
+func EmbeddedPlatform(data []byte) (goos, goarch string, err error) {
+	bi, err := buildinfo.Read(bytes.NewReader(data))
+	if err != nil {
+		return "", "", fmt.Errorf("no Go build info: %w", err)
+	}
+	for _, s := range bi.Settings {
+		switch s.Key {
+		case "GOOS":
+			goos = s.Value
+		case "GOARCH":
+			goarch = s.Value
+		}
+	}
+	if goos == "" || goarch == "" {
+		return "", "", errors.New("build info names no GOOS or GOARCH")
+	}
+	return goos, goarch, nil
+}
+
 // ldflagVersion returns the last value -X gives versionVar in flags.
 func ldflagVersion(flags string) (string, bool) {
 	fields := strings.Fields(flags)

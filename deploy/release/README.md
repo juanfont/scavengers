@@ -27,8 +27,11 @@ writes `<file>.sig`, the raw signature in base64.
 
 ## Releasing
 
-Push a tag `vMAJOR.MINOR.PATCH`, with an optional `-suffix`. The `release`
-workflow fails at once on another tag or when the secret is missing.
+Push a tag `vMAJOR.MINOR.PATCH`, digits only. There are no prerelease
+tags. Agents and `scav update` only move between versions of that form,
+and a binary of any other version, a dev build included, is never updated.
+The `release` workflow fails at once on another tag or when the secret is
+missing.
 Otherwise it builds `scav` and `scav-server` with the tag as their version.
 Only the signing steps see the seed. It signs both, checks both signatures
 against `release.pub` as an agent does, and uploads them with their `.sig`

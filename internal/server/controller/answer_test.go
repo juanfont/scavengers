@@ -127,7 +127,8 @@ func TestAnswerOffersUpdate(t *testing.T) {
 		want                   bool
 	}{
 		{"asked, older", "v0.2.0", "v0.1.0", rel, true},
-		{"asked, dev build", "v0.2.0", "dev-123", rel, true},
+		{"asked, dev build", "v0.2.0", "dev-123", rel, false},
+		{"asked, prerelease", "v0.2.0", "v0.3.0-rc1", rel, false},
 		{"not asked", "", "v0.1.0", rel, false},
 		{"asked for another", "v0.3.0", "v0.1.0", rel, false},
 		{"already there", "v0.2.0", "v0.2.0", rel, false},

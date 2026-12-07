@@ -10,7 +10,9 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -41,7 +43,23 @@ var (
 	agentScav = join.ScavPath
 	// releaseKey is the key a downloaded scav is checked against.
 	releaseKey = func() (*mldsa.PublicKey, error) { return update.ParsePublicKey(deploy.ReleasePub) }
+	// runVersion runs the scav at path with the argument version.
+	runVersion = func(ctx context.Context, path string) error {
+		ctx, cancel := context.WithTimeout(ctx, versionTimeout)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, path, "version").CombinedOutput()
+		if err != nil {
+			if msg := strings.TrimSpace(string(out)); msg != "" {
+				return fmt.Errorf("%w: %s", err, msg)
+			}
+			return err
+		}
+		return nil
+	}
 )
+
+// versionTimeout bounds one run of a new scav's version command.
+const versionTimeout = 30 * time.Second
 
 func updateCmd(args []string, stdout, stderr io.Writer) int {
 	if len(args) != 0 {
@@ -83,7 +101,11 @@ func updateCmd(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	running := runningVersion()
-	if cfg.Version == "" || version.Compare(cfg.Version, running) <= 0 {
+	if !version.Valid(running) {
+		fmt.Fprintf(stderr, "scav update: this scav is %s, not a release, so it is not updated\n", running)
+		return 1
+	}
+	if !version.Newer(cfg.Version, running) {
 		fmt.Fprintf(stdout, "scav is up to date (%s)\n", running)
 		return 0
 	}
@@ -102,16 +124,45 @@ func updateCmd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "scav update: the scav offered as %s is %s\n", cfg.Version, built)
 		return 1
 	}
-	if version.Compare(built, running) <= 0 {
+	if !version.Newer(built, running) {
 		fmt.Fprintf(stderr, "scav update: the scav offered is %s, not newer than %s\n", built, running)
 		return 1
 	}
-	if err := update.Apply(exe, data); err != nil {
+	goos, goarch, err := update.EmbeddedPlatform(data)
+	if err != nil {
+		fmt.Fprintf(stderr, "scav update: the scav offered as %s: %v\n", cfg.Version, err)
+		return 1
+	}
+	if goos != runtime.GOOS || goarch != runtime.GOARCH {
+		fmt.Fprintf(stderr, "scav update: the server's scav is for %s/%s, this is %s/%s\n", goos, goarch, runtime.GOOS, runtime.GOARCH)
+		return 1
+	}
+	staged, err := update.Stage(exe, data)
+	if err != nil {
 		fmt.Fprintf(stderr, "cannot replace %s: %v\n", exe, err)
 		return 1
 	}
-	// The old file is only kept for an agent that may have to roll back.
-	_ = update.DropOld(exe)
+	if err := runVersion(ctx, staged); err != nil {
+		os.Remove(staged)
+		fmt.Fprintf(stderr, "scav update: the scav offered as %s does not run: %v\n", built, err)
+		return 1
+	}
+	if err := update.Install(exe, staged); err != nil {
+		fmt.Fprintf(stderr, "cannot replace %s: %v\n", exe, err)
+		return 1
+	}
+	// exe.old stays until the new scav has run where it is.
+	if err := runVersion(ctx, exe); err != nil {
+		if rerr := update.Rollback(exe); rerr != nil {
+			fmt.Fprintf(stderr, "scav update: the new scav does not run: %v, putting the old one back: %v\n", err, rerr)
+			return 1
+		}
+		fmt.Fprintf(stderr, "scav update: the new scav does not run, the old one is back: %v\n", err)
+		return 1
+	}
+	if err := update.DropOld(exe); err != nil {
+		fmt.Fprintf(stderr, "scav update: removing %s.old: %v\n", exe, err)
+	}
 	fmt.Fprintf(stdout, "scav updated from %s to %s\n", running, built)
 	return 0
 }
@@ -177,7 +228,7 @@ func warnIfBehind(cfg *joinproto.CLIConfig, stderr io.Writer) {
 	if cfg == nil || cfg.Version == "" {
 		return
 	}
-	if running := runningVersion(); version.Compare(cfg.Version, running) > 0 {
+	if running := runningVersion(); version.Newer(cfg.Version, running) {
 		fmt.Fprintf(stderr, "scav %s is older than the server's %s, run scav update\n", running, cfg.Version)
 	}
 }

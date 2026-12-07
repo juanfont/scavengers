@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/juanfont/scavengers/deploy"
@@ -232,6 +233,24 @@ func leftovers(t *testing.T, dir string, names ...string) {
 	}
 	for n := range want {
 		t.Errorf("missing from %s: %s", dir, n)
+	}
+}
+
+func TestEmbeddedPlatform(t *testing.T) {
+	goos, goarch, err := EmbeddedPlatform(updatetest.Scav(t, "v0.2.0"))
+	if err != nil || goos != runtime.GOOS || goarch != runtime.GOARCH {
+		t.Fatalf("EmbeddedPlatform = %s/%s, %v, want %s/%s", goos, goarch, err, runtime.GOOS, runtime.GOARCH)
+	}
+	other := "arm64"
+	if runtime.GOARCH == "arm64" {
+		other = "amd64"
+	}
+	goos, goarch, err = EmbeddedPlatform(updatetest.Build(t, updatetest.Options{Version: "v0.2.0", GOOS: "linux", GOARCH: other}))
+	if err != nil || goos != "linux" || goarch != other {
+		t.Fatalf("EmbeddedPlatform = %s/%s, %v, want linux/%s", goos, goarch, err, other)
+	}
+	if _, _, err := EmbeddedPlatform([]byte("not a binary")); err == nil {
+		t.Fatal("bytes that are no binary gave a platform")
 	}
 }
 

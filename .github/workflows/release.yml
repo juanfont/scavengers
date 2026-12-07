@@ -23,7 +23,7 @@ jobs:
         env:
           SCAV_RELEASE_KEY: ${{ secrets.SCAV_RELEASE_KEY }}
         run: |
-          printf '%s' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' \
+          printf '%s' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' \
             || { echo "tag $VERSION is not a version" >&2; exit 1; }
           test -n "$SCAV_RELEASE_KEY" || { echo "secret SCAV_RELEASE_KEY is not set" >&2; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

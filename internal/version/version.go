@@ -60,6 +60,21 @@ func Compare(a, b string) int {
 	return 0
 }
 
+// Valid reports whether v is a release version, vMAJOR.MINOR.PATCH. A dev
+// build and a prerelease tag are not.
+func Valid(v string) bool {
+	_, ok := parse(v)
+	return ok
+}
+
+// Newer is the one rule every update decision follows. It reports whether
+// offered should replace running: both must be release versions and offered
+// must be the newer. A build whose own version is not a release is never
+// updated, as nothing says the offer is newer than it.
+func Newer(offered, running string) bool {
+	return Valid(offered) && Valid(running) && Compare(offered, running) > 0
+}
+
 func parse(v string) ([3]int, bool) {
 	var out [3]int
 	rest, ok := strings.CutPrefix(v, "v")

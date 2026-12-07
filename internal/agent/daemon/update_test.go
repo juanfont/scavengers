@@ -319,22 +319,27 @@ func TestAgentRefusesBadUpdate(t *testing.T) {
 	}
 	for _, c := range []struct {
 		name    string
+		running string
 		serve   release
 		offer   joinproto.AgentUpdate
 		fetched bool
 		log     string
 	}{
-		{"signed by another key", release{data: good.data, sig: other.sig}, offer(good, "v0.2.0"), true, "update failed: release signature not valid"},
-		{"truncated signature", release{data: good.data, sig: good.sig[:100]}, offer(good, "v0.2.0"), true, "update failed: "},
-		{"hash differs", release{data: append(slices.Clone(good.data), 0), sig: good.sig}, offer(good, "v0.2.0"), true, "update failed: "},
-		{"signed older scav offered as newer", older, offer(older, "v0.2.0"), true, "update failed: the scav offered as v0.2.0 is v0.0.9"},
-		{"signed running scav offered as newer", same, offer(same, "v9.9.9"), true, "update failed: the scav offered as v9.9.9 is v0.1.0"},
-		{"signed scav of another version", third, offer(third, "v0.2.0"), true, "update failed: the scav offered as v0.2.0 is v0.3.0"},
-		{"signed scav without a version", unversioned, offer(unversioned, "v0.2.0"), true, "update failed: the scav offered as v0.2.0: built without a version"},
-		{"signed bytes that are no binary", plain, offer(plain, "v0.2.0"), true, "update failed: the scav offered as v0.2.0: no Go build info"},
-		{"same version", good, offer(good, "v0.1.0"), false, ""},
-		{"older version", good, offer(good, "v0.0.9"), false, ""},
-		{"not a version", good, offer(good, "latest"), false, ""},
+		{"signed by another key", "", release{data: good.data, sig: other.sig}, offer(good, "v0.2.0"), true, "update failed: release signature not valid"},
+		{"truncated signature", "", release{data: good.data, sig: good.sig[:100]}, offer(good, "v0.2.0"), true, "update failed: "},
+		{"hash differs", "", release{data: append(slices.Clone(good.data), 0), sig: good.sig}, offer(good, "v0.2.0"), true, "update failed: "},
+		{"signed older scav offered as newer", "", older, offer(older, "v0.2.0"), true, "update failed: the scav offered as v0.2.0 is v0.0.9"},
+		{"signed running scav offered as newer", "", same, offer(same, "v9.9.9"), true, "update failed: the scav offered as v9.9.9 is v0.1.0"},
+		{"signed scav of another version", "", third, offer(third, "v0.2.0"), true, "update failed: the scav offered as v0.2.0 is v0.3.0"},
+		{"signed scav without a version", "", unversioned, offer(unversioned, "v0.2.0"), true, "update failed: the scav offered as v0.2.0: built without a version"},
+		{"signed bytes that are no binary", "", plain, offer(plain, "v0.2.0"), true, "update failed: the scav offered as v0.2.0: no Go build info"},
+		{"same version", "", good, offer(good, "v0.1.0"), false, ""},
+		{"older version", "", good, offer(good, "v0.0.9"), false, ""},
+		{"not a version", "", good, offer(good, "latest"), false, ""},
+		// A running version that is not a release never updates, as
+		// nothing says the offer is newer.
+		{"running a dev build", "dev-abc123", good, offer(good, "v0.2.0"), false, "update: running dev-abc123, not a release, so updates are ignored"},
+		{"running a prerelease", "v0.2.0-rc1", same, offer(same, "v0.1.0"), false, "update: running v0.2.0-rc1, not a release, so updates are ignored"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			logs := captureLog(t)
@@ -342,6 +347,9 @@ func TestAgentRefusesBadUpdate(t *testing.T) {
 			srv := &answerServer{}
 			srv.set(joinproto.ReportAnswer{LivePods: []string{}}, nil)
 			f, installs := updateFixture(t, srv, good)
+			if c.running != "" {
+				f.cfg.Version = c.running
+			}
 			if c.serve.pub != nil {
 				f.cfg.ReleasePub = c.serve.pub
 			}

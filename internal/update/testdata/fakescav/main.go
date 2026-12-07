@@ -4,8 +4,17 @@ package main
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/juanfont/scavengers/internal/version"
 )
 
-func main() { fmt.Println(version.String()) }
+// fail, set with -ldflags -X, makes it exit 1 without printing.
+var fail string
+
+func main() {
+	if fail != "" {
+		os.Exit(1)
+	}
+	fmt.Println(version.String())
+}

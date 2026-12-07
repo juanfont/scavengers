@@ -130,11 +130,12 @@ func (d *daemon) offerUpdate(u joinproto.AgentUpdate) {
 
 // updater applies the server's offers one at a time until one is in place,
 // then signals done. A version that is not newer than the running one is
-// ignored. A failure is logged and the next try waits UpdateRetry. An offer
+// ignored, and so is every offer when the running version is not a
+// release. A failure is logged and the next try waits UpdateRetry. An offer
 // made while a reclaim or an owner session runs waits for the next answer.
 func (d *daemon) updater(fetch fetchFunc, done chan<- struct{}) {
 	var retryAt time.Time
-	waiting := false
+	waiting, ignoring := false, false
 	for {
 		var u joinproto.AgentUpdate
 		select {
@@ -142,7 +143,14 @@ func (d *daemon) updater(fetch fetchFunc, done chan<- struct{}) {
 			return
 		case u = <-d.offers:
 		}
-		if version.Compare(u.Version, d.cfg.Version) <= 0 || d.cfg.Clock().Before(retryAt) {
+		if !version.Valid(d.cfg.Version) {
+			if !ignoring {
+				log.Printf("update: running %s, not a release, so updates are ignored", d.cfg.Version)
+			}
+			ignoring = true
+			continue
+		}
+		if !version.Newer(u.Version, d.cfg.Version) || d.cfg.Clock().Before(retryAt) {
 			continue
 		}
 		err := d.update(u, fetch)
@@ -210,7 +218,7 @@ func (d *daemon) update(u joinproto.AgentUpdate, fetch fetchFunc) error {
 	if built != u.Version {
 		return fmt.Errorf("the scav offered as %s is %s", u.Version, built)
 	}
-	if version.Compare(built, d.cfg.Version) <= 0 {
+	if !version.Newer(built, d.cfg.Version) {
 		return fmt.Errorf("the scav offered is %s, not newer than %s", built, d.cfg.Version)
 	}
 	if cur, err := os.ReadFile(d.cfg.Exe); err == nil && sum(cur) == sum(data) {
