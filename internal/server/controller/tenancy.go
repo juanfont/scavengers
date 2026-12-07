@@ -173,7 +173,8 @@ func TenancyObjects(teams []types.Team, runtimeHandler string, egress []netip.Pr
 var ServerPodCIDR = netip.MustParsePrefix("10.39.255.0/24")
 
 // egressRules lets a tenant pod ask DNS of the pod ranges only, which hold
-// CoreDNS and a node's own resolver, so port 53 is no tunnel out.
+// CoreDNS and a node's own resolver, so port 53 is no tunnel out. Each egress
+// CIDR is opened less the tailnet ranges.
 func egressRules(egress []netip.Prefix) []any {
 	rules := []any{map[string]any{
 		"to": []any{
@@ -186,11 +187,33 @@ func egressRules(egress []netip.Prefix) []any {
 		},
 	}}
 	for _, p := range egress {
+		block, inside := map[string]any{"cidr": p.String()}, false
+		for _, tn := range tailnets {
+			switch {
+			case !tn.Overlaps(p):
+			case p.Bits() >= tn.Bits():
+				// Inside a tailnet range. An except must lie inside its cidr,
+				// so the whole CIDR goes.
+				inside = true
+			default:
+				block["except"] = strs(tn.String())
+			}
+		}
+		if inside {
+			continue
+		}
 		rules = append(rules, map[string]any{
-			"to": []any{map[string]any{"ipBlock": map[string]any{"cidr": p.String()}}},
+			"to": []any{map[string]any{"ipBlock": block}},
 		})
 	}
 	return rules
+}
+
+// tailnets are the Tailscale address ranges, which an egress CIDR never
+// opens to tenant pods. The agent's pod firewall drops them too.
+var tailnets = []netip.Prefix{
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("fd7a:115c:a1e0::/48"),
 }
 
 // gvrOf returns the resource of an object TenancyObjects made.

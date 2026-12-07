@@ -106,7 +106,8 @@ k3s:
   # containerd handler behind the scav RuntimeClass.
   runtime_handler: nvidia
 
-# Ranges tenant pods may reach besides the internet.
+# Ranges tenant pods may reach besides DNS. The tailnet ranges
+# 100.64.0.0/10 and fd7a:115c:a1e0::/48 are always left out.
 tenant:
   egress_cidrs: []
 

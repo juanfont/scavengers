@@ -130,6 +130,41 @@ func TestEgressWithoutCIDRs(t *testing.T) {
 	}
 }
 
+func TestEgressExceptsTailnets(t *testing.T) {
+	egress := []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/0"),
+		netip.MustParsePrefix("100.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("100.100.0.0/16"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("::/0"),
+		netip.MustParsePrefix("fd7a:115c:a1e0::/48"),
+		netip.MustParsePrefix("2001:db8::/32"),
+	}
+	_, namespaced := TenancyObjects(teams[:1], "runc", egress)
+	eg := find(t, namespaced, "NetworkPolicy", "team-a", "scav-egress")
+	rules := field(t, eg, "spec", "egress").([]any)[1:]
+	block := func(cidr string, except ...string) any {
+		b := map[string]any{"cidr": cidr}
+		if len(except) > 0 {
+			b["except"] = strs(except...)
+		}
+		return map[string]any{"to": []any{map[string]any{"ipBlock": b}}}
+	}
+	// A CIDR inside the tailnet range cannot except it, and is dropped: an
+	// except must lie inside its cidr, and the tailnet is never allowed.
+	want := []any{
+		block("0.0.0.0/0", "100.64.0.0/10"),
+		block("100.0.0.0/8", "100.64.0.0/10"),
+		block("192.168.0.0/16"),
+		block("::/0", "fd7a:115c:a1e0::/48"),
+		block("2001:db8::/32"),
+	}
+	if !reflect.DeepEqual(rules, want) {
+		t.Fatalf("egress CIDR rules\n%v\nwant\n%v", rules, want)
+	}
+}
+
 func TestImpersonateGroupsSorted(t *testing.T) {
 	cluster, _ := TenancyObjects([]types.Team{{Name: "b"}, {Name: "a"}}, "nvidia", nil)
 	imp := find(t, cluster, "ClusterRole", "", "scav-impersonate")
