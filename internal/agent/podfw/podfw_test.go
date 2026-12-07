@@ -20,17 +20,20 @@ func TestInstallArguments(t *testing.T) {
 	if err := Install(context.Background(), f, cidr, gw); err != nil {
 		t.Fatal(err)
 	}
-	wantCalls := []string{
-		"v4 restore",
-		"v4 -t mangle -C INPUT -j SCAV-PODS",
-		"v4 -t mangle -I INPUT 1 -j SCAV-PODS",
-		"v4 -t mangle -C FORWARD -j SCAV-PODS",
-		"v4 -t mangle -I FORWARD 1 -j SCAV-PODS",
-		"v6 restore",
-		"v6 -t mangle -C INPUT -j SCAV-PODS",
-		"v6 -t mangle -I INPUT 1 -j SCAV-PODS",
-		"v6 -t mangle -C FORWARD -j SCAV-PODS",
-		"v6 -t mangle -I FORWARD 1 -j SCAV-PODS",
+	var wantCalls []string
+	for _, f := range []string{"v4", "v6"} {
+		wantCalls = append(wantCalls,
+			f+" restore",
+			f+" -t mangle -C INPUT -j SCAV-PODS",
+			f+" -t mangle -I INPUT 1 -j SCAV-PODS",
+			f+" -t mangle -C FORWARD -j SCAV-PODS",
+			f+" -t mangle -I FORWARD 1 -j SCAV-PODS",
+			// The filter table copy of an earlier version goes.
+			f+" -t filter -D INPUT -j SCAV-PODS",
+			f+" -t filter -D FORWARD -j SCAV-PODS",
+			f+" -t filter -F SCAV-PODS",
+			f+" -t filter -X SCAV-PODS",
+		)
 	}
 	if got := f.Calls(); !slices.Equal(got, wantCalls) {
 		t.Errorf("calls:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(wantCalls, "\n"))
@@ -46,11 +49,17 @@ func TestInstallArguments(t *testing.T) {
 			"-A SCAV-PODS -d 100.64.0.0/10 -j DROP\n" +
 			"-A SCAV-PODS -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN\n" +
 			"-A SCAV-PODS -m addrtype --dst-type LOCAL -j DROP\n" +
+			"-A SCAV-PODS -m addrtype --dst-type BROADCAST -j DROP\n" +
+			"-A SCAV-PODS -m addrtype --dst-type MULTICAST -j DROP\n" +
 			"COMMIT\n",
 		"*mangle\n" +
 			":SCAV-PODS - [0:0]\n" +
 			"-A SCAV-PODS ! -i cni0 -j RETURN\n" +
 			"-A SCAV-PODS -d fd7a:115c:a1e0::/48 -j DROP\n" +
+			"-A SCAV-PODS -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN\n" +
+			"-A SCAV-PODS -p tcp -m addrtype --dst-type LOCAL -j DROP\n" +
+			"-A SCAV-PODS -p udp -m addrtype --dst-type LOCAL -j DROP\n" +
+			"-A SCAV-PODS -p udp -d ff00::/8 -j DROP\n" +
 			"COMMIT\n",
 	}
 	if got := f.Restores(); !slices.Equal(got, wantRestore) {
@@ -72,11 +81,11 @@ func TestInstallIdempotent(t *testing.T) {
 			}
 		}
 	}
-	if n := len(f.Rules(false)); n != 8 {
-		t.Errorf("v4 chain has %d rules after three installs, want 8", n)
+	if n := len(f.Rules(false)); n != 10 {
+		t.Errorf("v4 chain has %d rules after three installs, want 10", n)
 	}
-	if n := len(f.Rules(true)); n != 2 {
-		t.Errorf("v6 chain has %d rules, want 2", n)
+	if n := len(f.Rules(true)); n != 6 {
+		t.Errorf("v6 chain has %d rules, want 6", n)
 	}
 }
 
@@ -205,6 +214,32 @@ func TestInstallLeavesFilter(t *testing.T) {
 		}
 		if !f.HasChainIn(v6, "mangle") || f.JumpsIn(v6, "mangle", "INPUT") != 1 || f.JumpsIn(v6, "mangle", "FORWARD") != 1 {
 			t.Errorf("v6=%v: chain or jumps missing from mangle", v6)
+		}
+	}
+}
+
+// TestInstallRemovesFilterCopy checks an upgraded agent drops the chain and
+// jumps an earlier version put in the filter table.
+func TestInstallRemovesFilterCopy(t *testing.T) {
+	f := NewFake()
+	ctx := context.Background()
+	for _, v6 := range []bool{false, true} {
+		for _, a := range [][]string{
+			{"-t", "filter", "-N", Chain},
+			{"-t", "filter", "-I", "INPUT", "1", "-j", Chain},
+			{"-t", "filter", "-I", "FORWARD", "1", "-j", Chain},
+		} {
+			if err := f.Run(ctx, v6, a...); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := Install(ctx, f, cidr, gw); err != nil {
+		t.Fatal(err)
+	}
+	for _, v6 := range []bool{false, true} {
+		if f.HasChainIn(v6, "filter") || f.JumpsIn(v6, "filter", "INPUT") != 0 || f.JumpsIn(v6, "filter", "FORWARD") != 0 {
+			t.Errorf("v6=%v: the filter copy is still there", v6)
 		}
 	}
 }

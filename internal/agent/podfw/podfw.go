@@ -136,6 +136,13 @@ func rules(v6 bool, gateway netip.Addr) []string {
 		return []string{
 			"! -i " + Bridge + " -j RETURN",
 			"-d " + tailnetV6 + " -j DROP",
+			"-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN",
+			// Pods and the bridge have link-local addresses even on a v4
+			// cluster, so a host service on :: would answer a pod. TCP and
+			// UDP only: NDP is ICMPv6 and must work.
+			"-p tcp -m addrtype --dst-type LOCAL -j DROP",
+			"-p udp -m addrtype --dst-type LOCAL -j DROP",
+			"-p udp -d ff00::/8 -j DROP",
 		}
 	}
 	gw := gateway.String() + "/32"
@@ -158,6 +165,9 @@ func rules(v6 bool, gateway netip.Addr) []string {
 		// Anything left for the host itself. A forwarded packet is never
 		// for a local address, so this only meets INPUT.
 		"-m addrtype --dst-type LOCAL -j DROP",
+		// Broadcast and multicast listeners on the host, such as mDNS.
+		"-m addrtype --dst-type BROADCAST -j DROP",
+		"-m addrtype --dst-type MULTICAST -j DROP",
 	}
 }
 
@@ -211,7 +221,8 @@ func install(ctx context.Context, r Runner, v6 bool, gateway netip.Addr) error {
 			return fmt.Errorf("adding the jump from %s: %w", from, err)
 		}
 	}
-	return nil
+	// An agent that ran an earlier version has a copy in the filter table.
+	return removeFrom(ctx, r, v6, oldTable)
 }
 
 // Remove deletes the jumps and the chain, in mangle and in the filter table
@@ -229,23 +240,32 @@ func Remove(ctx context.Context, r Runner) error {
 
 func remove(ctx context.Context, r Runner, v6 bool) error {
 	for _, table := range []string{Table, oldTable} {
-		for _, from := range []string{"INPUT", "FORWARD"} {
-			// A bound, in case a delete reports success and changes nothing.
-			for range 16 {
-				err := r.Run(ctx, v6, "-t", table, "-D", from, "-j", Chain)
-				if err == nil {
-					continue
-				}
-				if !exitCode1(err) {
-					return fmt.Errorf("deleting the jump from %s %s: %w", table, from, err)
-				}
-				break
-			}
+		if err := removeFrom(ctx, r, v6, table); err != nil {
+			return err
 		}
-		for _, op := range []string{"-F", "-X"} {
-			if err := r.Run(ctx, v6, "-t", table, op, Chain); err != nil && !exitCode1(err) {
-				return fmt.Errorf("%s %s in %s: %w", op, Chain, table, err)
+	}
+	return nil
+}
+
+// removeFrom deletes the jumps and the chain in one table. What is already
+// gone is not an error.
+func removeFrom(ctx context.Context, r Runner, v6 bool, table string) error {
+	for _, from := range []string{"INPUT", "FORWARD"} {
+		// A bound, in case a delete reports success and changes nothing.
+		for range 16 {
+			err := r.Run(ctx, v6, "-t", table, "-D", from, "-j", Chain)
+			if err == nil {
+				continue
 			}
+			if !exitCode1(err) {
+				return fmt.Errorf("deleting the jump from %s %s: %w", table, from, err)
+			}
+			break
+		}
+	}
+	for _, op := range []string{"-F", "-X"} {
+		if err := r.Run(ctx, v6, "-t", table, op, Chain); err != nil && !exitCode1(err) {
+			return fmt.Errorf("%s %s in %s: %w", op, Chain, table, err)
 		}
 	}
 	return nil
