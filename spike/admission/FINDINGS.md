@@ -78,3 +78,8 @@ All on the API server, no webhooks to run.
 
 Real OIDC token validation and refresh (library work), Kueue together with
 these policies, many nodes on the webhook, and the proxy under load.
+
+## Carried into the product
+
+- The spike's proxy set the identity headers before `httputil.ReverseProxy` removed hop-by-hop headers. A client's `Connection` header could name them and strip them. The product sets them in `Rewrite` and refuses such requests.
+- The spike assumed a firewall in the filter table could drop pod traffic. kube-router's filter jumps accept pod traffic first, so the pod firewall lives in mangle.

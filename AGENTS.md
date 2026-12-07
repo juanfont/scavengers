@@ -27,7 +27,7 @@ go vet ./... && go vet -tags integration ./test/integration/
 go test -race ./...
 ```
 
-Integration tests run on k3s in Docker. Set `SCAV_IT_IMAGES` for an air-gapped host, otherwise the nodes pull (see `test/integration/README.md`). They take a few minutes and must stay green: 7 agent tests, 6 controller tests and 7 server tests.
+Integration tests run on k3s in Docker. Set `SCAV_IT_IMAGES` for an air-gapped host, otherwise the nodes pull (see `test/integration/README.md`). They take a few minutes and must stay green: 7 agent tests, 6 controller tests, 7 server tests and 7 admission tests.
 
 CI runs unit tests on every push and the integration suites on pull requests and nightly. The GPU acceptance tests are not in CI.
 
@@ -51,8 +51,12 @@ Headscale's main module pins `tailscale.com`, wireguard-go and gvisor to version
 - `internal/agent/daemon` wiring and startup order, and the supervised k3s agent
 - `internal/agent/report` the report to the server and the pods it marks as reclaimed
 - `internal/agent/join` scav join and scav leave
+- `internal/agent/podfw` the pod firewall, a chain in the mangle table
+- `internal/agent/podns` DNS for pods on the bridge gateway and their resolv.conf
 - `internal/agent/statelock` the lock that keeps the agent, join and leave from running together
-- `internal/cli`, `cmd/scav` owner commands and the binary
+- `internal/cli`, `cmd/scav` owner commands, login, token, run and the binary
+- `internal/cli/session` the CLI's token file, refresh and teams
+- `internal/cli/jobspec` the Job that `scav run` builds
 - `internal/joinproto` the join and leave messages and their signatures
 - `cmd/scav-server` the server binary and its commands
 
@@ -62,9 +66,14 @@ The server lives under `internal/server`:
 - `enrol` machines, incarnations, pod ranges and retirement
 - `k3s` join tokens, node labels and node deletion
 - `agentapi` the signed report endpoint agents call over the tailnet
-- `controller` quota, taints and reclaimed marks from lending machines
+- `controller` quota, taints and reclaimed marks from lending machines, and tenancy and admission policies
+- `controller/celtest` runs the admission rules' CEL in tests
+- `authz` the authorization webhook and the k3s authorization config
+- `k8sproxy` the proxy that impersonates a user to the API server
 - `api` the portal and join HTTP handlers
 - `auth`, `admin`, `middleware`, `clientip`, `frontend`, `database`, `types`, `tasks` copied from juango v0.5.0, with the changes listed in `internal/server/README.md`
+
+`test/integration/fakeidp` is the OIDC provider the integration tests sign in against.
 
 `web` is the portal frontend. It is built by `just build` before the server binary.
 

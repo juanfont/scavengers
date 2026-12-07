@@ -4,7 +4,7 @@ Scavengers shares idle GPUs inside an organisation. Machines join one Kubernetes
 
 It runs on workstations and servers people already have. An organisation runs one small server, and joining a machine takes one command.
 
-Scavengers is early. What exists today is the agent that runs on each machine, the server, the join flow and the controller that turns lending machines into Kueue quota. Admission is next. Nothing here is ready for production.
+Scavengers is early. What exists today is the agent that runs on each machine, the server, the join flow, the controller that turns lending machines into Kueue quota, and admission, which lets a team's members submit Jobs with `scav login`, kubectl and `scav run`. Nothing here is ready for production.
 
 ## The promise
 
@@ -52,12 +52,14 @@ One tested combination per release. `scav join` checks for cgroup v2 and this ex
 Copy `config.example.yml` to `config.yml` and fill it in. The keys that matter:
 
 - `listen_addr`, `advertise_url` and `portal.tls_cert`, `portal.tls_key`. With both portal keys set the portal serves HTTPS. `scav join` speaks only HTTPS, so without them put a TLS proxy in front and point `advertise_url` at it.
-- `oidc.*` for sign-in, and `session.authentication_key` and `session.encryption_key`.
+- `oidc.*` for sign-in, and `session.authentication_key` and `session.encryption_key`. See Registering the CLI client.
 - `tailnet.*` for Headscale. It listens on its own port, `tailnet.listen_addr`, and agents reach it at `tailnet.server_url`. It needs a real TLS certificate, `tailnet.tls_cert` and `tailnet.tls_key`, for that address.
 - `k3s.binary`, `k3s.kubeconfig` and `k3s.api_upstream` say how the server talks to k3s.
-- `classes` and `teams`, described under Teams and classes.
+- `classes`, `slots` and `teams`, described under Teams and classes.
+- `tenant.egress_cidrs`, described under Tenant networking.
+- `k3s.runtime_handler` and `k3s.authz_listen`, described under Admission.
 
-Run k3s with the flags listed in `config.example.yml`. The server, not k3s, hands each node its pod range from `10.40.0.0/13`. With `--bind-address=198.18.0.1`, k3s listens on that address and on loopback, and its kubeconfig points at `https://198.18.0.1:6443`.
+Run k3s with the flags listed in `config.example.yml`, and the authorization flag from Admission. The server, not k3s, hands each node its pod range from `10.40.0.0/13`. With `--bind-address=198.18.0.1`, k3s listens on that address and on loopback, and its kubeconfig points at `https://198.18.0.1:6443`.
 
 The server host needs three more things before k3s starts:
 
@@ -117,11 +119,13 @@ scav-server make-admin you@example.com -c config.yml
 
 ## Teams and classes
 
-`classes` lists the GPU classes a machine may have, such as `rtx4090-24g`. `teams` lists the teams that share quota. A team's name is its namespace, so it can't be one that exists already, like `default` or `kube-system`. `group` is the identity provider group of the team's members. Mapping groups to users comes with admission.
+`classes` lists the GPU classes a machine may have, such as `rtx4090-24g`. `slots` gives, for each class, the CPU and memory that go with one GPU. `teams` lists the teams that share quota. A team's name is its namespace, so it can't be one that exists already, like `default` or `kube-system`. `group` is the identity provider group of the team's members.
 
 ```
 classes:
   - rtx4090-24g
+slots:
+  rtx4090-24g: {cpu: "8", memory: 32Gi}
 teams:
   - name: team-a
     group: team-a
@@ -136,6 +140,18 @@ scav-server machine team <machine id> <team> -c config.yml
 An empty team clears it. A machine with no team, or with a team or class that is not in the config, lends nothing.
 
 The server creates, for each class, a Kueue ResourceFlavor named after it that selects the class's nodes. For each team it creates a Namespace labelled `scav.dev/tenant` and `scav.dev/team`, a ClusterQueue in the cohort `org` and a LocalQueue named `default`. It never deletes any of them, so removing a team from the config leaves its objects in place.
+
+## Registering the CLI client
+
+`scav login` is a public OIDC client, with no secret. Register a second client at the identity provider, next to the portal's, that allows the authorization code flow with PKCE and a redirect to `http://127.0.0.1` on any port, and the device flow if users will use `--device`. Then set:
+
+```
+oidc:
+  cli_client_id: "<the public client's id>"
+  groups_claim: groups
+```
+
+`cli_client_id` is required. `groups_claim` names the token claim that lists a user's groups, `groups` by default. A user is in the teams whose `group` appears in it. The proxy accepts only tokens minted for `cli_client_id` by the configured issuer. A token for the portal's client is refused.
 
 ## Installing Kueue
 
@@ -173,6 +189,55 @@ spec:
 ```
 
 `restartPolicy: Never` is required with a `podFailurePolicy`. The Job goes in a team namespace with the label `kueue.x-k8s.io/queue-name: default`. The server marks only pods bound to the node that reported them. Pods killed by the agent's startup reclaim are not reported, so they count against `backoffLimit`.
+
+## Admission
+
+Team members submit Jobs through the server, which proxies the Kubernetes API at `<advertise_url>/k8s/`. The proxy checks the user's ID token and forwards the request to k3s as the user `oidc:<email>` in the groups `scav:<team>`, using its own service account. It never forwards a client's own credentials or `Impersonate-*` headers. A user in no team gets 403 `not in any scav team`.
+
+Before k3s starts, write the API server's authorization config and print the k3s flag that uses it:
+
+```
+scav-server k3s authz-config --dir /etc/scav-server/k3s
+```
+
+Add the flag it prints, `--kube-apiserver-arg=authorization-config=<dir>/authz.yaml`, to the k3s server's flags. `--listen` sets the address the webhook is expected on and must match `k3s.authz_listen`, `127.0.0.1:7445` by default. The command needs no database and no running server. The config puts two webhooks ahead of Node and RBAC authorization, both served by `scav-server` on `k3s.authz_listen`, loopback only, over plain HTTP. One denies a node of a retired or unknown machine. It has no opinion on any other identity and never looks up the server's own node. The other lets the proxy's service account impersonate only `oidc:` users and `scav:` groups. A store error denies for incarnation nodes only. If the webhook is down, the server's node and admins keep working, but a retired machine's node gets in, so the firewall on the API server stays necessary.
+
+`k3s.runtime_handler` is the containerd handler behind the RuntimeClass `scav`. It is `nvidia` by default.
+
+For each team the controller applies:
+
+- A RoleBinding of the group `scav:<team>` to a ClusterRole that manages Jobs, ConfigMaps and Secrets and reads Pods, Pod logs, `exec`, `port-forward`, events, Kueue workloads and LocalQueues.
+- The namespace label `pod-security.kubernetes.io/enforce: restricted`.
+- Two NetworkPolicies, see Tenant networking.
+
+It also applies the `scav-proxy` service account in `kube-system`, the ClusterRole that lets it impersonate users and the groups of the configured teams, the RuntimeClass `scav` and these admission policies, which are not applied to `system:` identities, so Kueue and the Job controller are not held to them.
+
+- `scav-job-rules` checks every Job in a tenant namespace on create and update. A refusal starts `scav rule <id>:`.
+- `scav-no-bare-pods` refuses a Pod from a user with `scav rule no-bare-pods: submit a Job, not a Pod`.
+- `scav-pin-runtime` sets `runtimeClassName: scav` and `dnsPolicy: Default` on every pod in a tenant namespace.
+
+Like Kueue objects, none of this is deleted when a team leaves the config.
+
+## Tenant networking
+
+A tenant pod may reach DNS in the cluster's pod ranges and nothing else, unless `tenant.egress_cidrs` lists it:
+
+```
+tenant:
+  egress_cidrs:
+    - 203.0.113.0/24
+```
+
+With none listed a Job has no internet. The tailnet ranges `100.64.0.0/10` and `fd7a:115c:a1e0::/48` are always left out, so a listed range that touches them loses that part. A range wholly inside them is ignored and logged. Ephemeral storage is not part of Kueue quota, so the Job rules only require a limit.
+
+Pods use the host's own resolvers through the agent, so a name that resolves on the machine, such as a MagicDNS or VPN name, resolves for tenants too. Whether that should stay is an open question.
+
+On each machine:
+
+- The agent's pod firewall is a chain in the mangle table and needs `iptables-restore`, and `ip6tables-restore` where IPv6 is on. It sits there because kube-router accepts pod traffic first in the filter table.
+- A host with IPv6 disabled but `ip6tables` installed stays held, with the reason `podfw`.
+- Replies from pods to the host's probes rely on the host's INPUT chain accepting established traffic.
+- The agent serves DNS to pods on the bridge gateway and writes `/run/scav/resolv.conf` for kubelet. An existing install picks that up on its next `scav join`.
 
 ## Adding a machine
 
@@ -228,6 +293,58 @@ scav-server machine retire <machine id> -c config.yml
 
 Run the agent under systemd with `KillMode=process`. Otherwise restarting `scav` kills k3s's containers.
 
+## Running a Job
+
+Log in once. The portal's address must be HTTPS, except on loopback:
+
+```
+scav login --server https://scav.example.com:8080
+```
+
+Login opens the browser for the authorization code flow. `--device` uses the device flow instead, for a machine with no browser. `--ca ca.pem` adds CAs to trust for the server, and `--kubeconfig` picks the file to write, by default the first of `$KUBECONFIG` or `~/.kube/config`. Login writes the context `scav` there. Its credential is `scav token`, which kubectl runs and which prints the ID token, refreshing it when needed. When the session can't be refreshed it fails with `session expired, run scav login`. Tokens are kept in `$XDG_CONFIG_HOME/scav/token.json`, `~/.config/scav/token.json` by default, with mode 0600.
+
+Then use kubectl as usual, or:
+
+```
+scav run --class rtx4090-24g ghcr.io/example/train:1 -- python train.py
+```
+
+`scav run` submits a Job for one GPU. The flags are:
+
+- `--team` for the namespace. It is taken from the proxy when you are in one team, and needed when you are in several.
+- `--class` for the GPU class. Without it the Job can land on any class.
+- `--cpu` and `--memory`, by default the slot of the class, or the smallest of every class when none is given.
+- `--storage`, 20Gi by default.
+- `--uid`, 1000 by default.
+- `--backoff`, 6 by default, the lowest the rules allow.
+- `--name` and `--env K=V`, repeatable.
+- `--dry-run -o yaml` prints the Job and does not submit it.
+
+A Job you write by hand must pass these rules. Each refusal names its id.
+
+| Rule | Requires |
+| --- | --- |
+| `one-pod` | `parallelism` and `completions` unset or 1, one container, no init containers |
+| `one-gpu` | the `nvidia.com/gpu` limit is exactly 1 and only cpu, memory, ephemeral-storage and GPU are named |
+| `slot` | cpu and memory limits fit one slot of the class, or of the smallest class when none is picked, with no pod level resources or resource claims |
+| `limits-equal-requests` | requests equal limits |
+| `ephemeral-storage` | an `ephemeral-storage` limit |
+| `restart-never` | `restartPolicy: Never` |
+| `backoff` | `backoffLimit` unset or at least 6 |
+| `grace` | `terminationGracePeriodSeconds` at most 30 |
+| `reclaim-policy` | the first `podFailurePolicy` rule is an Ignore on the condition `scav.dev/Reclaimed`, as under Jobs |
+| `no-node-name` | no `nodeName` |
+| `no-scheduler` | no `schedulerName` or `priorityClassName` |
+| `no-scav-tolerations` | no toleration of a `scav.dev/` taint and no toleration of every taint |
+| `no-runtime-class` | no `runtimeClassName` |
+| `no-privilege` | no privileged container |
+| `no-host` | no host network, PID or IPC, and no `hostPath` volume |
+| `restricted` | non-root, `allowPrivilegeEscalation: false`, capabilities drop ALL, seccomp `RuntimeDefault` |
+
+The `restricted` rule leans on Pod Security Admission for the rest of the restricted profile, which covers `capabilities.add`, `hostPort`, `procMount`, sysctls and volume types.
+
+A Job without the `kueue.x-k8s.io/queue-name` label lands in the team's queue `default`.
+
 ## Holding
 
 An admin holds a machine with Hold on the Machines page, or:
@@ -280,13 +397,20 @@ scav pause
 scav resume
 ```
 
+As a team member, from any machine:
+
+```
+scav login --server https://scav.example.com:8080
+scav run IMAGE [-- CMD...]
+```
+
 ## Tests
 
 ```
 go test -race ./...
 ```
 
-The integration suite runs the real binary on k3s in Docker with a fake GPU. It has 7 agent tests, 6 controller tests and 7 server tests. They cover reclaim, quota, taints, reclaimed pods, holds, join, approval, leave, re-joining and retirement. The donor tailnet in the harness can take up to about 2 minutes to warm up, which makes some runs flaky. See [test/integration/README.md](test/integration/README.md) for the images it needs.
+The integration suite runs the real binary on k3s in Docker with a fake GPU. It has 7 agent tests, 6 controller tests, 7 server tests and 7 admission tests. They cover reclaim, quota, taints, reclaimed pods, holds, join, approval, leave, re-joining, retirement, login, the proxy, the admission rules and pod networking. The donor tailnet in the harness can take up to about 2 minutes to warm up, which makes some runs flaky. See [test/integration/README.md](test/integration/README.md) for the images it needs.
 
 ```
 SCAV_IT_IMAGES=/path/to/images go test -tags integration -timeout 60m ./test/integration/
@@ -296,10 +420,10 @@ SCAV_IT_IMAGES=/path/to/images go test -tags integration -timeout 60m ./test/int
 
 | Path | What |
 | --- | --- |
-| `cmd/scav` | the binary: agent, hook, join, leave and owner commands |
+| `cmd/scav` | the binary: agent, hook, join, leave, login, run and owner commands |
 | `cmd/scav-server` | the server binary |
 | `internal/agent` | the agent's packages |
-| `internal/cli` | owner commands, join and leave |
+| `internal/cli` | owner commands, join, leave, login, token and run |
 | `internal/server` | the portal, enrolment, controller, agent API, embedded Headscale and k3s glue |
 | `deploy/kueue` | Kueue manifest with Scavengers' config |
 | `internal/joinproto` | the join and leave protocol |

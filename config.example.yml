@@ -91,6 +91,7 @@ tailnet:
 # Before k3s starts, put 198.18.0.1/32 on a dummy interface on this host, and
 # give this host's own node a bridge CNI config on a range outside
 # 10.40.0.0/13, like 10.39.255.0/24, so it never overlaps the agents' pool.
+# Run scav-server k3s authz-config --dir <dir> and add the flag it prints.
 # Load the nftables table from README.md too. It drops TCP to 6443 and 6444
 # from anywhere but this host and its pods. Without it a retired machine can
 # still reach the API server with its old certificates.
