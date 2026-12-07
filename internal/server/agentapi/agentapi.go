@@ -4,7 +4,6 @@ package agentapi
 
 import (
 	"context"
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"io"
@@ -97,7 +96,8 @@ func (h *handler) report(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	// The path is the constant, not the request's, so the signature covers the
 	// path this handler serves.
-	if joinproto.Verify(ed25519.PublicKey(inc.PublicKey), r.Header, http.MethodPost, joinproto.ReportPath, body, now) != nil {
+	pub, err := joinproto.ParsePublicKey(inc.PublicKey)
+	if err != nil || joinproto.Verify(pub, r.Header, http.MethodPost, joinproto.ReportPath, body, now) != nil {
 		refuse()
 		return
 	}

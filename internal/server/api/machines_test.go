@@ -3,8 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -144,9 +143,9 @@ func (e *testEnv) createMachine(t *testing.T, cookie *http.Cookie, class string)
 	return c
 }
 
-func newPriv(t *testing.T) ed25519.PrivateKey {
+func newPriv(t *testing.T) *mldsa.PrivateKey {
 	t.Helper()
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := joinproto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +153,7 @@ func newPriv(t *testing.T) ed25519.PrivateKey {
 }
 
 // enrol posts req to /api/enrol from remote, signed with signer when it is not nil.
-func (e *testEnv) enrol(t *testing.T, req joinproto.EnrolRequest, signer ed25519.PrivateKey, remote string) *httptest.ResponseRecorder {
+func (e *testEnv) enrol(t *testing.T, req joinproto.EnrolRequest, signer *mldsa.PrivateKey, remote string) *httptest.ResponseRecorder {
 	t.Helper()
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -173,9 +172,9 @@ func (e *testEnv) enrol(t *testing.T, req joinproto.EnrolRequest, signer ed25519
 }
 
 // signedReq is an enrol request for token signed by a fresh incarnation key.
-func signedReq(t *testing.T, token string) (joinproto.EnrolRequest, ed25519.PrivateKey) {
+func signedReq(t *testing.T, token string) (joinproto.EnrolRequest, *mldsa.PrivateKey) {
 	priv := newPriv(t)
-	return joinproto.EnrolRequest{Token: token, PublicKey: priv.Public().(ed25519.PublicKey), Hostname: "gpu-box"}, priv
+	return joinproto.EnrolRequest{Token: token, PublicKey: priv.PublicKey().Bytes(), Hostname: "gpu-box"}, priv
 }
 
 func TestEnrolEndpoint(t *testing.T) {
@@ -241,6 +240,12 @@ func TestEnrolProofOfPossession(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("%s = %d %q, want 400", name, rec.Code, rec.Body.String())
 		}
+	}
+
+	// A 32 byte key, as an install from before ML-DSA-65 sends, is told what to do.
+	old := e.enrol(t, joinproto.EnrolRequest{Token: c.Token, PublicKey: make([]byte, 32)}, priv, "192.0.2.1:1")
+	if old.Code != http.StatusBadRequest || old.Body.String() != "install key is not ML-DSA-65, run scav leave and join again\n" {
+		t.Errorf("32 byte key = %d %q", old.Code, old.Body.String())
 	}
 
 	// A body signed for another path does not pass either.

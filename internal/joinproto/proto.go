@@ -6,7 +6,9 @@
 // scav join posts an EnrolRequest as JSON to POST /api/enrol, signed as below
 // with the private half of the new incarnation key it carries in PublicKey. That
 // proves the caller holds the key. An unsigned or wrongly signed request, a key
-// that is not 32 bytes or one already enrolled gets 400. The server answers with
+// that is not 1952 bytes of ML-DSA-65 or one already enrolled gets 400. A 32 byte
+// key from an older install gets 400 and the body "install key is not ML-DSA-65,
+// run scav leave and join again". The server answers with
 // an EnrolResponse, or with 403 and the body "join token not valid" when the token
 // is unknown, used or expired. The three cases cannot be told apart.
 //
@@ -16,8 +18,11 @@
 // made with the private half of the incarnation key:
 //
 //	X-Scav-Time:      the time of signing, RFC 3339 in UTC, e.g. 2026-12-05T12:00:00Z
-//	X-Scav-Signature: base64 (standard, padded) of the Ed25519 signature over
+//	X-Scav-Signature: base64 (standard, padded) of the ML-DSA-65 signature, with
+//	                  context "scav-request-v1", over
 //	                  X-Scav-Time + "\n" + method + "\n" + path + "\n" + hex(sha256(body))
+//
+// The signature is 3309 bytes, about 4.4 KB in base64.
 //
 // method is the HTTP method in upper case, e.g. POST. path is the URL path
 // without the query, e.g. /api/enrol. The server refuses a signature whose time is
@@ -47,7 +52,7 @@ const PendingTaint = "scav.dev/pending"
 type EnrolRequest struct {
 	// Token is the single use join token from the portal, scav_ and base32.
 	Token string `json:"token"`
-	// PublicKey is the raw 32 byte Ed25519 public key of this incarnation.
+	// PublicKey is the 1952 byte ML-DSA-65 public key of this incarnation.
 	// It travels as standard base64 in JSON.
 	PublicKey []byte `json:"public_key"`
 	// Hostname is the machine's own hostname, shown to admins: letters, digits,

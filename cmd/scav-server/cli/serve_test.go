@@ -3,8 +3,6 @@ package cli
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -191,11 +189,11 @@ func TestServeStartsEverything(t *testing.T) {
 		t.Fatalf("machine add said %q on stderr", stderr)
 	}
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := joinproto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, err := json.Marshal(joinproto.EnrolRequest{Token: token, PublicKey: pub, Hostname: "gpu-box"})
+	body, err := json.Marshal(joinproto.EnrolRequest{Token: token, PublicKey: priv.PublicKey().Bytes(), Hostname: "gpu-box"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -2,7 +2,7 @@ package daemon
 
 import (
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"encoding/json"
 	"errors"
 	"io"
@@ -64,7 +64,7 @@ func usePost(t *testing.T, post func(context.Context, []byte) ([]byte, error)) *
 	var mu sync.Mutex
 	built := 0
 	old := reportPost
-	reportPost = func(node, string, ed25519.PrivateKey) func(context.Context, []byte) ([]byte, error) {
+	reportPost = func(node, string, *mldsa.PrivateKey) func(context.Context, []byte) ([]byte, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		built++
@@ -74,12 +74,21 @@ func usePost(t *testing.T, post func(context.Context, []byte) ([]byte, error)) *
 	return &built
 }
 
-func writeIdentity(t *testing.T, f *fixture) ed25519.PrivateKey {
+func writeIdentity(t *testing.T, f *fixture) *mldsa.PrivateKey {
 	t.Helper()
-	seed := make([]byte, ed25519.SeedSize)
+	seed := make([]byte, mldsa.PrivateKeySize)
 	seed[0] = 7
 	must(t, os.WriteFile(filepath.Join(filepath.Dir(f.cfg.StatePath), "identity"), seed, 0o600))
-	return ed25519.NewKeyFromSeed(seed)
+	return testKey(t, seed)
+}
+
+func testKey(t *testing.T, seed []byte) *mldsa.PrivateKey {
+	t.Helper()
+	k, err := joinproto.NewPrivateKey(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
 }
 
 // reclaimWith runs one owner reclaim of a running tenant and returns its
@@ -164,7 +173,7 @@ func TestReclaimUnaffectedByServer(t *testing.T) {
 }
 
 func TestReportPostSigned(t *testing.T) {
-	priv := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
+	priv := testKey(t, make([]byte, mldsa.PrivateKeySize))
 	var mu sync.Mutex
 	var verr error
 	var path string
@@ -172,7 +181,7 @@ func TestReportPostSigned(t *testing.T) {
 		body, _ := io.ReadAll(r.Body)
 		mu.Lock()
 		path = r.URL.Path
-		verr = joinproto.Verify(priv.Public().(ed25519.PublicKey), r.Header, http.MethodPost, joinproto.ReportPath, body, time.Now())
+		verr = joinproto.Verify(priv.PublicKey(), r.Header, http.MethodPost, joinproto.ReportPath, body, time.Now())
 		mu.Unlock()
 		w.Write([]byte(`{"admin_hold":true}`))
 	}))
@@ -203,7 +212,7 @@ func TestReportPostRefused(t *testing.T) {
 	}))
 	defer srv.Close()
 	n := &fakeNode{up: srv.Listener.Addr().String()}
-	post := reportPost(n, "100.64.0.1", ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)))
+	post := reportPost(n, "100.64.0.1", testKey(t, make([]byte, mldsa.PrivateKeySize)))
 	if _, err := post(context.Background(), []byte(`{}`)); err == nil {
 		t.Fatal("a 401 read as taken")
 	}

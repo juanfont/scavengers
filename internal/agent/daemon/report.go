@@ -3,7 +3,7 @@ package daemon
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"fmt"
 	"io"
 	"log"
@@ -26,7 +26,7 @@ const maxAnswer = 1 << 20
 // reportPost returns the Post a reporter uses: a signed POST to the agent
 // API on the server's tailnet address, through the tailnet node, bounded by
 // report.PostTimeout. Tests replace it.
-var reportPost = func(n node, serverIP string, key ed25519.PrivateKey) func(context.Context, []byte) ([]byte, error) {
+var reportPost = func(n node, serverIP string, key *mldsa.PrivateKey) func(context.Context, []byte) ([]byte, error) {
 	client := &http.Client{
 		Transport: &http.Transport{DialContext: n.Dial},
 		Timeout:   report.PostTimeout,

@@ -3,8 +3,7 @@ package agentapi
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -29,16 +28,16 @@ func (f fakeStore) IncarnationByNode(_ context.Context, name string) (enrol.Inca
 
 type node struct {
 	inc  enrol.Incarnation
-	priv ed25519.PrivateKey
+	priv *mldsa.PrivateKey
 }
 
 func newNode(t *testing.T, name, state string) node {
 	t.Helper()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := joinproto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	inc := enrol.Incarnation{ID: "id-" + name, MachineID: "m-" + name, NodeName: name, State: state, PublicKey: pub}
+	inc := enrol.Incarnation{ID: "id-" + name, MachineID: "m-" + name, NodeName: name, State: state, PublicKey: priv.PublicKey().Bytes()}
 	if state != enrol.StatePending {
 		at := time.Now().Add(-time.Hour)
 		inc.ApprovedAt = &at
@@ -151,15 +150,18 @@ func TestReportRefused(t *testing.T) {
 	unapproved := newNode(t, "scav-u-1", enrol.StateActive)
 	unapproved.inc.ApprovedAt = nil
 	unknown := newNode(t, "scav-x-1", enrol.StateActive)
+	// An install from before ML-DSA-65 stored a 32 byte Ed25519 key.
+	oldKey := newNode(t, "scav-o-1", enrol.StateActive)
+	oldKey.inc.PublicKey = oldKey.inc.PublicKey[:32]
 
-	e := newEnv(active, other, pending, retired, machineGone, unapproved)
+	e := newEnv(active, other, pending, retired, machineGone, unapproved, oldKey)
 	good := body(t, report(active.inc.NodeName, 1))
 
 	cases := map[string]func() *httptest.ResponseRecorder{
 		"unsigned": func() *httptest.ResponseRecorder { return e.post(good, nil) },
 		"bad signature": func() *httptest.ResponseRecorder {
 			h := joinproto.Sign(active.priv, http.MethodPost, joinproto.ReportPath, good, time.Now())
-			h.Set(joinproto.HeaderSignature, strings.Repeat("A", 86)+"==")
+			h.Set(joinproto.HeaderSignature, strings.Repeat("A", 4412))
 			return e.post(good, h)
 		},
 		"body changed": func() *httptest.ResponseRecorder {
@@ -180,6 +182,7 @@ func TestReportRefused(t *testing.T) {
 		"machine retired": func() *httptest.ResponseRecorder { return e.send(t, machineGone, report(machineGone.inc.NodeName, 1)) },
 		"not approved":    func() *httptest.ResponseRecorder { return e.send(t, unapproved, report(unapproved.inc.NodeName, 1)) },
 		"unknown":         func() *httptest.ResponseRecorder { return e.send(t, unknown, report(unknown.inc.NodeName, 1)) },
+		"32 byte key":     func() *httptest.ResponseRecorder { return e.send(t, oldKey, report(oldKey.inc.NodeName, 1)) },
 		"no node name":    func() *httptest.ResponseRecorder { return e.send(t, active, report("", 1)) },
 		"malformed": func() *httptest.ResponseRecorder {
 			b := []byte("{not json")

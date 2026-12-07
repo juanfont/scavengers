@@ -3,7 +3,7 @@ package join
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -34,7 +34,7 @@ type enrolServer struct {
 	*httptest.Server
 	mu sync.Mutex
 	// keys maps node name to the public key it enrolled with.
-	keys   map[string]ed25519.PublicKey
+	keys   map[string]*mldsa.PublicKey
 	tokens []string
 	leaves []joinproto.LeaveRequest
 	// dropAfterEnrol records the enrolment and then drops the connection
@@ -51,7 +51,7 @@ type enrolServer struct {
 
 func newEnrolServer(t *testing.T) *enrolServer {
 	t.Helper()
-	s := &enrolServer{keys: map[string]ed25519.PublicKey{}}
+	s := &enrolServer{keys: map[string]*mldsa.PublicKey{}}
 	s.Server = httptest.NewTLSServer(http.HandlerFunc(s.serve))
 	t.Cleanup(s.Close)
 	return s
@@ -82,7 +82,13 @@ func (s *enrolServer) serve(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		if err := joinproto.Verify(req.PublicKey, r.Header, r.Method, r.URL.EscapedPath(), body, time.Now()); err != nil {
+		pub, err := joinproto.ParsePublicKey(req.PublicKey)
+		if err != nil {
+			s.fail("enrol key: %v", err)
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := joinproto.Verify(pub, r.Header, r.Method, r.URL.EscapedPath(), body, time.Now()); err != nil {
 			s.fail("enrol signature: %v", err)
 			http.Error(w, "request not signed by its public key", http.StatusBadRequest)
 			return
@@ -94,7 +100,7 @@ func (s *enrolServer) serve(w http.ResponseWriter, r *http.Request) {
 		s.tokens = append(s.tokens, req.Token)
 		s.seq++
 		name := fmt.Sprintf("scav-m1-%d", s.seq)
-		s.keys[name] = req.PublicKey
+		s.keys[name] = pub
 		if s.dropAfterEnrol {
 			c, _, err := w.(http.Hijacker).Hijack()
 			if err == nil {
@@ -402,7 +408,7 @@ func TestEnrolRequestSigned(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !priv.Public().(ed25519.PublicKey).Equal(srv.keys["scav-m1-1"]) {
+	if !priv.PublicKey().Equal(srv.keys["scav-m1-1"]) {
 		t.Fatal("identity on disk is not the key that enrolled")
 	}
 	if len(srv.tokens) != 1 || srv.tokens[0] != "scav_TOKEN1" {
@@ -521,7 +527,7 @@ func TestJoinAgainAfterHalfJoin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if priv.Public().(ed25519.PublicKey).Equal(dying.keys["scav-m1-1"]) {
+	if priv.PublicKey().Equal(dying.keys["scav-m1-1"]) {
 		t.Error("second join reused the first attempt's key")
 	}
 
@@ -753,7 +759,7 @@ func TestLeaveRemovesChangedState(t *testing.T) {
 	if err := st.Save(filepath.Join(root, StatePath)); err != nil {
 		t.Fatal(err)
 	}
-	other := bytes.Repeat([]byte{7}, ed25519.SeedSize)
+	other := bytes.Repeat([]byte{7}, mldsa.PrivateKeySize)
 	if err := os.WriteFile(filepath.Join(root, IdentityPath), other, 0o600); err != nil {
 		t.Fatal(err)
 	}

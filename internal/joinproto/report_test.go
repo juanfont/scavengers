@@ -1,8 +1,6 @@
 package joinproto
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/json"
 	"reflect"
 	"strings"
@@ -98,10 +96,8 @@ func TestReportAnswerLivePodsNilAndEmpty(t *testing.T) {
 }
 
 func TestReportSigned(t *testing.T) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := newKey(t)
+	pub := priv.PublicKey()
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	body := []byte(`{"node_name":"scav-m1-2","seq":7}`)
 	h := Sign(priv, "POST", ReportPath, body, now)

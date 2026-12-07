@@ -1,7 +1,6 @@
 package api
 
 import (
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"io"
@@ -321,11 +320,12 @@ func (a *App) EnrolHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Proof of possession, before the token is looked at.
-	if len(req.PublicKey) != ed25519.PublicKeySize {
-		http.Error(w, "public key must be 32 bytes of Ed25519", http.StatusBadRequest)
+	pub, err := joinproto.ParsePublicKey(req.PublicKey)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := joinproto.Verify(ed25519.PublicKey(req.PublicKey), r.Header, r.Method, r.URL.EscapedPath(), body, time.Now()); err != nil {
+	if err := joinproto.Verify(pub, r.Header, r.Method, r.URL.EscapedPath(), body, time.Now()); err != nil {
 		http.Error(w, "request not signed by its public key", http.StatusBadRequest)
 		return
 	}

@@ -2,8 +2,6 @@ package k3s
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -247,11 +245,11 @@ func (h *harness) enrolled(t *testing.T) *joinproto.EnrolResponse {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := joinproto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := h.store.Enrol(ctx, joinproto.EnrolRequest{Token: token, PublicKey: pub, Hostname: "gpu-box"})
+	resp, err := h.store.Enrol(ctx, joinproto.EnrolRequest{Token: token, PublicKey: priv.PublicKey().Bytes(), Hostname: "gpu-box"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,8 +1,8 @@
 package enrol
 
 import (
+	"bytes"
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -105,13 +105,13 @@ func newHarness(t *testing.T) *harness {
 	return h
 }
 
-func newKey(t *testing.T) ed25519.PublicKey {
+func newKey(t *testing.T) []byte {
 	t.Helper()
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	k, err := joinproto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return pub
+	return k.PublicKey().Bytes()
 }
 
 func (h *harness) machine(t *testing.T) (Machine, string) {
@@ -338,7 +338,7 @@ func TestTokenStoredHashed(t *testing.T) {
 func TestEnrolRejectsBadKey(t *testing.T) {
 	h := newHarness(t)
 	_, token := h.machine(t)
-	for _, key := range [][]byte{nil, make([]byte, 31), make([]byte, 33)} {
+	for _, key := range [][]byte{nil, make([]byte, 31), make([]byte, 1951), make([]byte, 1953)} {
 		_, err := h.store.Enrol(context.Background(), joinproto.EnrolRequest{Token: token, PublicKey: key})
 		if !errors.Is(err, ErrBadRequest) {
 			t.Fatalf("key of %d bytes: %v, want ErrBadRequest", len(key), err)
@@ -347,6 +347,25 @@ func TestEnrolRejectsBadKey(t *testing.T) {
 	// The token survives a bad request.
 	if _, err := h.store.Enrol(context.Background(), joinproto.EnrolRequest{Token: token, PublicKey: newKey(t)}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A 32 byte Ed25519 key from an older install is refused, with what to do.
+func TestEnrolRefusesEd25519Key(t *testing.T) {
+	h := newHarness(t)
+	_, token := h.machine(t)
+	// An Ed25519 public key is 32 bytes.
+	pub := make([]byte, 32)
+	rand.Read(pub)
+	_, err := h.store.Enrol(context.Background(), joinproto.EnrolRequest{Token: token, PublicKey: pub})
+	if !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("Ed25519 key: %v, want ErrBadRequest", err)
+	}
+	if !strings.Contains(err.Error(), "install key is not ML-DSA-65, run scav leave and join again") {
+		t.Fatalf("error %q does not say what to do", err)
+	}
+	if n := h.count(t, "incarnations"); n != 0 {
+		t.Fatalf("%d incarnations, want 0", n)
 	}
 }
 
@@ -840,7 +859,7 @@ func TestIncarnationByNodePublicKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !pub.Equal(ed25519.PublicKey(got.PublicKey)) {
+	if !bytes.Equal(pub, got.PublicKey) {
 		t.Fatalf("public key %x, want %x", got.PublicKey, pub)
 	}
 }

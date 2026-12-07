@@ -4,7 +4,6 @@ package enrol
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -382,8 +381,8 @@ func (s *Store) Enrol(ctx context.Context, req joinproto.EnrolRequest) (*joinpro
 	if s.cfg.Keys == nil || s.cfg.Bootstrap == nil {
 		return nil, ErrNotReady
 	}
-	if len(req.PublicKey) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("%w: public key must be 32 bytes of Ed25519", ErrBadRequest)
+	if _, err := joinproto.ParsePublicKey(req.PublicKey); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrBadRequest, err)
 	}
 	if len(req.Hostname) > maxHostname || !hostnameRE.MatchString(req.Hostname) {
 		return nil, fmt.Errorf("%w: hostname may hold only letters, digits, dots and hyphens", ErrBadRequest)

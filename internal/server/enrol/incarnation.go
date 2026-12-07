@@ -24,7 +24,7 @@ type Incarnation struct {
 	NodeName  string `db:"node_name" json:"node_name"`
 	PodCIDR   string `db:"pod_cidr" json:"pod_cidr"`
 	Hostname  string `db:"hostname" json:"hostname"`
-	// PublicKey is the incarnation's Ed25519 key. Its requests are signed with it.
+	// PublicKey is the incarnation's ML-DSA-65 key, 1952 bytes. Its requests are signed with it.
 	PublicKey []byte `db:"public_key" json:"-"`
 	// BootstrapTokenID names the k3s bootstrap token still to delete, if any.
 	BootstrapTokenID string     `db:"bootstrap_token_id" json:"-"`

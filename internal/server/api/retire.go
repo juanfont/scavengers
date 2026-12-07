@@ -1,7 +1,6 @@
 package api
 
 import (
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"io"
@@ -50,7 +49,12 @@ func (a *App) LeaveHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not leave", http.StatusInternalServerError)
 		return
 	}
-	if err != nil || joinproto.Verify(ed25519.PublicKey(target.PublicKey), r.Header, r.Method, r.URL.EscapedPath(), body, time.Now()) != nil {
+	if err != nil {
+		refuse()
+		return
+	}
+	pub, err := joinproto.ParsePublicKey(target.PublicKey)
+	if err != nil || joinproto.Verify(pub, r.Header, r.Method, r.URL.EscapedPath(), body, time.Now()) != nil {
 		refuse()
 		return
 	}

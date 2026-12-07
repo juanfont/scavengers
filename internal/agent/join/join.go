@@ -10,7 +10,7 @@
 //
 // Files join writes:
 //
-//	/var/lib/scav/identity        the incarnation's Ed25519 private key, the raw 32 byte seed, 0600
+//	/var/lib/scav/identity        the incarnation's ML-DSA-65 private key, the raw 32 byte seed, 0600
 //	/var/lib/scav/join.json       State, without the k3s token, 0600
 //	/var/lib/scav/k3s-agent.yaml  k3s agent config: server, token, node name and the pending taint, 0600
 //	/etc/scav/base-spec.json      containerd's default spec with the Scav hook
@@ -29,8 +29,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -269,16 +268,17 @@ func (s State) Save(path string) error {
 	return atomicWrite(path, b, 0o600)
 }
 
-// LoadIdentity reads the incarnation key: a file of exactly the 32 byte seed.
-func LoadIdentity(path string) (ed25519.PrivateKey, error) {
+// LoadIdentity reads the incarnation key: a file of exactly the 32 byte
+// ML-DSA-65 seed.
+func LoadIdentity(path string) (*mldsa.PrivateKey, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	if len(b) != ed25519.SeedSize {
-		return nil, fmt.Errorf("%s is not a %d byte Ed25519 seed", path, ed25519.SeedSize)
+	if len(b) != mldsa.PrivateKeySize {
+		return nil, fmt.Errorf("%s is not a %d byte ML-DSA-65 seed", path, mldsa.PrivateKeySize)
 	}
-	return ed25519.NewKeyFromSeed(b), nil
+	return joinproto.NewPrivateKey(b)
 }
 
 // Join checks the machine, then asks readToken for the join token, enrols and
@@ -302,7 +302,7 @@ func Join(ctx context.Context, o Options, readToken func() (string, error)) (Sta
 	if err := checkToken(tok); err != nil {
 		return State{}, err
 	}
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := joinproto.GenerateKey()
 	if err != nil {
 		return State{}, err
 	}
@@ -331,7 +331,7 @@ func Join(ctx context.Context, o Options, readToken func() (string, error)) (Sta
 			return State{}, w.halfJoined(err)
 		}
 	}
-	st, err := w.join(ctx, tok, pub, priv)
+	st, err := w.join(ctx, tok, priv)
 	if err != nil {
 		return State{}, w.halfJoined(err)
 	}
@@ -446,17 +446,17 @@ type writer struct {
 	m Manifest
 }
 
-func (w *writer) join(ctx context.Context, tok string, pub ed25519.PublicKey, priv ed25519.PrivateKey) (State, error) {
+func (w *writer) join(ctx context.Context, tok string, priv *mldsa.PrivateKey) (State, error) {
 	o := w.o
 	if err := w.stateDir(); err != nil {
 		return State{}, err
 	}
 	// The key is on disk before the server knows it, so leave can always sign.
-	if err := w.file(IdentityPath, priv.Seed(), 0o600); err != nil {
+	if err := w.file(IdentityPath, priv.Bytes(), 0o600); err != nil {
 		return State{}, err
 	}
 	base, _ := serverURL(o.ServerURL)
-	resp, err := enrol(ctx, o, base, joinproto.EnrolRequest{Token: tok, PublicKey: pub, Hostname: hostname(o.Hostname)}, priv)
+	resp, err := enrol(ctx, o, base, joinproto.EnrolRequest{Token: tok, PublicKey: priv.PublicKey().Bytes(), Hostname: hostname(o.Hostname)}, priv)
 	if err != nil {
 		return State{}, err
 	}
@@ -632,7 +632,7 @@ func hostname(h string) string {
 	return h
 }
 
-func enrol(ctx context.Context, o Options, base string, req joinproto.EnrolRequest, priv ed25519.PrivateKey) (joinproto.EnrolResponse, error) {
+func enrol(ctx context.Context, o Options, base string, req joinproto.EnrolRequest, priv *mldsa.PrivateKey) (joinproto.EnrolResponse, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return joinproto.EnrolResponse{}, err
@@ -649,7 +649,7 @@ func enrol(ctx context.Context, o Options, base string, req joinproto.EnrolReque
 }
 
 // post sends a signed POST and returns the body of a 200 answer.
-func post(ctx context.Context, o Options, base, path string, body []byte, priv ed25519.PrivateKey) ([]byte, error) {
+func post(ctx context.Context, o Options, base, path string, body []byte, priv *mldsa.PrivateKey) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err

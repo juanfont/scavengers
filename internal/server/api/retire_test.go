@@ -2,7 +2,7 @@ package api
 
 import (
 	"bytes"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -16,7 +16,7 @@ import (
 
 // leave posts body to /api/leave, signed with signer for method and path at at
 // when signer is not nil.
-func (e *testEnv) leave(t *testing.T, body any, signer ed25519.PrivateKey, path string, at time.Time) *httptest.ResponseRecorder {
+func (e *testEnv) leave(t *testing.T, body any, signer *mldsa.PrivateKey, path string, at time.Time) *httptest.ResponseRecorder {
 	t.Helper()
 	raw, err := json.Marshal(body)
 	if err != nil {
@@ -26,7 +26,7 @@ func (e *testEnv) leave(t *testing.T, body any, signer ed25519.PrivateKey, path 
 }
 
 // leaveRaw posts raw bytes to /api/leave from remote, signed as leave does.
-func (e *testEnv) leaveRaw(t *testing.T, raw []byte, signer ed25519.PrivateKey, path string, at time.Time, remote string) *httptest.ResponseRecorder {
+func (e *testEnv) leaveRaw(t *testing.T, raw []byte, signer *mldsa.PrivateKey, path string, at time.Time, remote string) *httptest.ResponseRecorder {
 	t.Helper()
 	r := httptest.NewRequest(http.MethodPost, "/api/leave", bytes.NewReader(raw))
 	r.RemoteAddr = remote
@@ -41,7 +41,7 @@ func (e *testEnv) leaveRaw(t *testing.T, raw []byte, signer ed25519.PrivateKey, 
 }
 
 // enrolled registers a machine for a new owner and enrols it through the API.
-func (e *testEnv) enrolled(t *testing.T, owner *http.Cookie) (joinproto.EnrolResponse, ed25519.PrivateKey, string) {
+func (e *testEnv) enrolled(t *testing.T, owner *http.Cookie) (joinproto.EnrolResponse, *mldsa.PrivateKey, string) {
 	t.Helper()
 	c := e.createMachine(t, owner, "rtx4090-24g")
 	req, priv := signedReq(t, c.Token)
@@ -245,5 +245,22 @@ func TestRetireMachineEndpoint(t *testing.T) {
 	// Retiring again is fine.
 	if rec := e.do(t, http.MethodPost, path, nil, adminOn, ""); rec.Code != http.StatusOK {
 		t.Fatalf("second retire = %d", rec.Code)
+	}
+}
+
+// An incarnation whose stored key is 32 bytes, from before ML-DSA-65, cannot
+// leave with a signature, and stays as it was.
+func TestLeaveRefusesStoredEd25519Key(t *testing.T) {
+	e := newTestEnv(t)
+	owner := e.signIn(t, "owner@example.com", false, false)
+	resp, priv, _ := e.enrolled(t, owner)
+	if _, err := e.db.DB().Exec("UPDATE incarnations SET public_key = substr(public_key, 1, 32) WHERE node_name = ?", resp.NodeName); err != nil {
+		t.Fatal(err)
+	}
+	if rec := e.leave(t, joinproto.LeaveRequest{NodeName: resp.NodeName}, priv, "/api/leave", time.Now()); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("leave with a 32 byte stored key = %d %q, want 401", rec.Code, rec.Body.String())
+	}
+	if st := e.state(t, resp.NodeName); st == enrol.StateRetired {
+		t.Fatal("incarnation retired")
 	}
 }
