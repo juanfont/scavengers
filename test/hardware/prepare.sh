@@ -9,7 +9,8 @@
 # and installs Kueue and the device plugin itself. Copy <out dir> to the
 # server host and run up.sh there. Its user needs Docker, not root. Donors
 # get the one scav that `just release` built, copied by hand, then scav join.
-# Both files should be signed with the same key, or agents refuse updates.
+# The donor scav and scav-server must come from one `just release` run, so
+# they share a version and a signing key, or agents refuse updates.
 set -euo pipefail
 addr=$1 out=$2 bin=$3
 root=$(cd "$(dirname "$0")/../.." && pwd)
