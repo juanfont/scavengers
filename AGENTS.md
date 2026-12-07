@@ -4,7 +4,7 @@ Guidance for coding agents working in this repository.
 
 ## What this is
 
-Scavengers lends idle GPUs to a k3s cluster and gives a machine back to its owner within seconds. The repo holds the per-machine agent and owner CLI (`scav`, including `scav join` and `scav leave`) and the server (`scav-server`). The controller sets Kueue quota from lending machines. Admission comes in a later plan.
+Scavengers lends idle GPUs to a k3s cluster and gives a machine back to its owner within seconds. The repo holds the per-machine agent and owner CLI (`scav`, including `scav join` and `scav leave`) and the server (`scav-server`). The controller sets Kueue quota from lending machines. Users sign in with `scav login`, reach the API through the server's proxy and submit Jobs with `scav run`, checked by admission policies.
 
 ## Rules that are not negotiable
 
