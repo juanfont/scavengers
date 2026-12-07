@@ -18,6 +18,29 @@ build:
     cd web && npm ci && npm run build
     go build -o scav-server ./cmd/scav-server
 
+# Download the pinned k3s into deploy/bundle
+fetch:
+    deploy/bundle/fetch.sh
+
+# Build release scav and scav-server with their files inside
+release version="dev": fetch
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ldflags="-X github.com/juanfont/scavengers/internal/version.Version={{version}}"
+    b=deploy/bundle
+    rm -f $b/scav $b/scav-hook $b/built.go $b/built_agent.go
+    (cd web && npm ci && npm run build)
+    CGO_ENABLED=0 go build -ldflags "$ldflags" -o $b/scav-hook ./cmd/scav-hook
+    printf '//go:build release\n\npackage bundle\n\nconst HookSHA256 = "%s"\n' \
+        "$(sha256sum $b/scav-hook | cut -d' ' -f1)" > $b/built.go
+    go build -tags release -ldflags "$ldflags" -o scav ./cmd/scav
+    cp scav $b/scav
+    printf '//go:build release && withagent\n\npackage bundle\n\nconst ScavSHA256 = "%s"\n' \
+        "$(sha256sum $b/scav | cut -d' ' -f1)" > $b/built_agent.go
+    go build -tags release,withagent -ldflags "$ldflags" -o scav-server ./cmd/scav-server
+    go test -tags release,withagent ./deploy/bundle/
+    ls -l scav scav-server
+
 # Run the server
 serve:
     go run ./cmd/scav-server serve -c config.yml
