@@ -15500,6 +15500,8 @@ data:
         scav.dev/tenant: "true"
     fairSharing:
       preemptionStrategies: [LessThanOrEqualToFinalShare, LessThanInitialShare]
+    resources:
+      excludeResourcePrefixes: ["ephemeral-storage"]
     integrations:
       frameworks:
       - "batch/job"

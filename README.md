@@ -139,7 +139,7 @@ The server creates, for each class, a Kueue ResourceFlavor named after it that s
 
 ## Installing Kueue
 
-Apply `deploy/kueue/kueue-v0.21.0.yaml` before starting the server. See [deploy/kueue/README.md](deploy/kueue/README.md). Its controller config manages Jobs in labelled team namespaces and waits for pods to be ready for 120 seconds.
+Apply `deploy/kueue/kueue-v0.21.0.yaml` before starting the server. See [deploy/kueue/README.md](deploy/kueue/README.md). Its controller config manages Jobs in labelled team namespaces, waits for pods to be ready for 120 seconds and leaves `ephemeral-storage` out of quota, since every Job must limit it and no ClusterQueue covers it.
 
 ## Quota
 
