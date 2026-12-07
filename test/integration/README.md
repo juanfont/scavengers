@@ -63,10 +63,9 @@ docker exec scav-it-node /opt/scav/bin/scav status
 - `deploy/k3s/scav-gate.toml` goes in containerd's drop-in directory and
   points the runc runtime at `/etc/scav/base-spec.json`.
 - `deploy/k3s/gen-base-spec.sh` writes that spec from the image's own `ctr`,
-  with `scav hook` as the createRuntime hook.
+  with `scav-hook` as the createRuntime hook.
 - The agent runs inside the node with NRI on. Its pid is in
-  `/run/scav/agent.pid`; the harness kills it by pid, never by name, since
-  the hook is the same binary.
+  `/run/scav/agent.pid`; the harness kills it by pid, never by name.
 - Between tests the harness resets the agent to lending by removing its
   state file, so no test waits out a 10 minute cooldown.
 - `/run/scav/fake-extra` adds processes to the fake GPU, and

@@ -35,8 +35,7 @@ import (
 )
 
 const (
-	defaultHookSocket = "/run/scav/hook.sock"
-	envHookSocket     = "SCAV_HOOK_SOCKET"
+	defaultHookSocket = hook.DefaultSocket
 	fakeMirrorUUID    = "GPU-fake-mirror"
 )
 
@@ -60,17 +59,7 @@ func main() {
 }
 
 // runHook decides one container start. Any error refuses it.
-func runHook() int {
-	socket := os.Getenv(envHookSocket)
-	if socket == "" {
-		socket = defaultHookSocket
-	}
-	if err := hook.Decide(os.Stdin, exempt.Default(), hook.AdmitVia(socket)); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	return 0
-}
+func runHook() int { return hook.Run(os.Stdin, os.Stderr) }
 
 // agentFlags are scav agent's flags.
 type agentFlags struct {

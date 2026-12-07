@@ -36,6 +36,7 @@ const (
 	tenantNS     = "team-a"
 
 	scavBin       = "/opt/scav/bin/scav"
+	hookBin       = "/opt/scav/bin/scav-hook"
 	agentPIDFile  = "/run/scav/agent.pid"
 	agentLog      = "/var/log/scav-agent.log"
 	stateFile     = "/var/lib/scav/state.json"
@@ -110,7 +111,7 @@ func setup() (skip string, err error) {
 		return "", err
 	}
 	root := repoRoot()
-	for _, cmd := range []string{"scav", "scav-server"} {
+	for _, cmd := range []string{"scav", "scav-hook", "scav-server"} {
 		logf("building %s without cgo", cmd)
 		build := exec.Command("go", "build", "-o", filepath.Join(suite.dir, "bin", cmd), "./cmd/"+cmd)
 		build.Dir = root
@@ -153,6 +154,7 @@ func startNode() error {
 		logf("generating the base spec from %s", n.Image)
 		gen := exec.Command(filepath.Join(root, "deploy/k3s/gen-base-spec.sh"), filepath.Join(n.dir, "base-spec.json"),
 			"docker", "run", "--rm", "--entrypoint", "ctr", n.Image)
+		gen.Env = append(os.Environ(), "HOOK_BIN="+hookBin)
 		if out, err := gen.CombinedOutput(); err != nil {
 			nodeErr = fmt.Errorf("gen-base-spec: %v\n%s", err, out)
 			return
@@ -1394,7 +1396,7 @@ func ScavServer(args ...string) (stdout, stderr string, err error) {
 
 // ScavJoin runs scav join on the joining machine with token on stdin.
 func ScavJoin(token string) (string, error) {
-	return run(strings.NewReader(token+"\n"), "docker", "exec", "-i", agentName, scavBin, "join",
+	return run(strings.NewReader(token+"\n"), "docker", "exec", "-i", agentName, scavBin, "join", "--hook", hookBin,
 		"--server", fmt.Sprintf("https://%s:%d", srvName, portalPort), "--ca", caPath, "--k3s", "/bin/k3s")
 }
 

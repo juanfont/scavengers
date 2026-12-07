@@ -14,7 +14,30 @@ import (
 	"time"
 
 	"github.com/juanfont/scavengers/internal/agent/api"
+	defaults "github.com/juanfont/scavengers/internal/agent/exempt"
 )
+
+const (
+	// DefaultSocket is the hook socket the agent serves.
+	DefaultSocket = "/run/scav/hook.sock"
+	// EnvSocket overrides DefaultSocket for the hook.
+	EnvSocket = "SCAV_HOOK_SOCKET"
+)
+
+// Run decides one container start from the OCI state on stdin and returns
+// the process exit code. Any error is printed to stderr and refuses the
+// start. It is the whole of scav-hook and scav hook.
+func Run(stdin io.Reader, stderr io.Writer) int {
+	socket := os.Getenv(EnvSocket)
+	if socket == "" {
+		socket = DefaultSocket
+	}
+	if err := Decide(stdin, defaults.Default(), AdmitVia(socket)); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	return 0
+}
 
 type ociState struct {
 	ID          string            `json:"id"`
