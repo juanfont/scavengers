@@ -1089,15 +1089,14 @@ k3s:
 		return fmt.Errorf("docker run %s: %v\n%s", oidcName, err, out)
 	}
 
-	// scav-server starts k3s and waits up to 3 minutes for its node before
-	// the portal listens. Kueue goes in after, as on a real server.
+	// scav-server starts k3s, waits up to 3 minutes for its node, applies
+	// Kueue and the device plugin and waits for Kueue's webhook before the
+	// portal listens.
 	if err := startScavServer(); err != nil {
 		return err
 	}
-	if _, err := SrvKubectl("create", "namespace", tenantNS); err != nil {
-		return err
-	}
-	return installKueue()
+	_, err = SrvKubectl("create", "namespace", tenantNS)
+	return err
 }
 
 // startScavServer starts scav-server serve on the server and waits until its
@@ -1117,7 +1116,7 @@ func startScavServer() error {
 		}
 		return ""
 	}
-	if err := waitFor(4*time.Minute, time.Second, func() bool {
+	if err := waitFor(12*time.Minute, time.Second, func() bool {
 		out := since()
 		return strings.Contains(out, "Portal listening") || strings.Contains(out, "\nError: ")
 	}); err != nil {
@@ -1145,49 +1144,6 @@ done`, serverPIDFile)); err != nil {
 		return fmt.Errorf("stopping scav-server: %w", err)
 	}
 	return startScavServer()
-}
-
-// kueueManifest is the Kueue install manifest, relative to the repo root.
-const kueueManifest = "deploy/kueue/kueue-v0.21.0.yaml"
-
-// installKueue applies the Kueue manifest on the server, keeps its pod on the
-// server node and waits until its webhook admits a LocalQueue. The air-gapped
-// run has the image from kueue.tar; otherwise the node pulls it.
-func installKueue() error {
-	start := time.Now()
-	logf("installing Kueue")
-	f, err := os.Open(filepath.Join(repoRoot(), kueueManifest))
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if _, err := run(f, "docker", "exec", "-i", srvName, "kubectl", "apply", "--server-side", "-f", "-"); err != nil {
-		return err
-	}
-	// Tenant pods run on the machine once it lends. Kueue stays on the server,
-	// where the API server reaches its webhook.
-	if _, err := SrvKubectl("-n", "kueue-system", "patch", "deployment", "kueue-controller-manager", "--type=merge",
-		"-p", `{"spec":{"template":{"spec":{"nodeSelector":{"kubernetes.io/hostname":"`+srvName+`"}}}}}`); err != nil {
-		return err
-	}
-	if _, err := SrvKubectl("-n", "kueue-system", "rollout", "status", "deployment/kueue-controller-manager", "--timeout=5m"); err != nil {
-		return err
-	}
-	probe := fmt.Sprintf(`apiVersion: kueue.x-k8s.io/v1beta2
-kind: LocalQueue
-metadata: {name: webhook-probe, namespace: %s}
-spec: {clusterQueue: webhook-probe}
-`, tenantNS)
-	var last error
-	if err := waitFor(3*time.Minute, 2*time.Second, func() bool {
-		_, last = run(strings.NewReader(probe), "docker", "exec", "-i", srvName,
-			"kubectl", "create", "--dry-run=server", "-f", "-")
-		return last == nil
-	}); err != nil {
-		return fmt.Errorf("the Kueue webhook does not answer: %v", last)
-	}
-	logf("Kueue ready after %v", time.Since(start).Round(time.Millisecond))
-	return nil
 }
 
 // writeTLS writes a CA and a server certificate for name and ip into dir:

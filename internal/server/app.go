@@ -117,6 +117,17 @@ func Serve(ctx context.Context, config *types.Config) error {
 	if err != nil {
 		return err
 	}
+	if config.K3s.Managed {
+		// A failed apply stops the server, so a half set up cluster is
+		// never served.
+		if err := k3s.ApplyManifests(ctx, app.deps.Kube, app.deps.Dynamic); err != nil {
+			app.closeStores()
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("applying Kueue and the device plugin: %w", err)
+		}
+	}
 	return app.Run(ctx)
 }
 

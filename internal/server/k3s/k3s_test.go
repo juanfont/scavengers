@@ -17,11 +17,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/juanfont/scavengers/deploy"
 	"github.com/juanfont/scavengers/internal/joinproto"
 	"github.com/juanfont/scavengers/internal/server/database"
 	"github.com/juanfont/scavengers/internal/server/enrol"
@@ -951,4 +953,25 @@ func TestApproveRemovesPendingTaint(t *testing.T) {
 	}
 	b.Kick()
 	eventually(t, "the pending taint to go again", func() bool { return !hasTaint(h.node(t, resp.NodeName), TaintPending) })
+}
+
+func TestPinKueue(t *testing.T) {
+	objs, err := ParseManifest(deploy.Kueue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned := 0
+	for _, o := range objs {
+		PinKueue(o)
+		sel, found, _ := unstructured.NestedStringMap(o.Object, "spec", "template", "spec", "nodeSelector")
+		if found && sel[ControlPlaneLabel] == "true" {
+			pinned++
+			if o.GetName() != "kueue-controller-manager" {
+				t.Errorf("pinned %s", o.GetName())
+			}
+		}
+	}
+	if pinned != 1 {
+		t.Fatalf("pinned %d objects, want 1", pinned)
+	}
 }

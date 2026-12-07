@@ -203,6 +203,14 @@ func TestJoinApproveRun(t *testing.T) {
 		t.Fatalf("the machine reaches the API server at %s:6443 directly: %q", tp.srvIP, out)
 	}
 
+	// The server applied the device plugin at start. Its pods need a GPU
+	// machine, so only the DaemonSet is checked.
+	if out, err := SrvKubectl("-n", "kube-system", "get", "daemonset", "nvidia-device-plugin-daemonset",
+		"-o", "jsonpath={.spec.template.spec.runtimeClassName} {.metadata.managedFields[*].manager}"); err != nil ||
+		!strings.Contains(out, "nvidia") || !strings.Contains(out, "scav-server") {
+		t.Fatalf("device plugin DaemonSet: %q, %v", out, err)
+	}
+
 	stdout, stderr, err := ScavServer("machine", "add", "--owner", machineOwner, "--class", machineClass, "--team", tenantNS)
 	must(t, err)
 	m := addedRE.FindStringSubmatch(stderr)

@@ -158,9 +158,9 @@ oidc:
 
 `cli_client_id` is required. `groups_claim` names the token claim that lists a user's groups, `groups` by default. A user is in the teams whose `group` appears in it. The proxy accepts only tokens minted for `cli_client_id` by the configured issuer. A token for the portal's client is refused.
 
-## Installing Kueue
+## Kueue and the device plugin
 
-Apply `deploy/kueue/kueue-v0.21.0.yaml` once the server's k3s is up. See [deploy/kueue/README.md](deploy/kueue/README.md). Its controller config manages Jobs in labelled team namespaces, waits for pods to be ready for 120 seconds and leaves `ephemeral-storage` out of quota, since every Job must limit it and no ClusterQueue covers it.
+The server applies Kueue (`deploy/kueue/kueue-v0.21.0.yaml`) and NVIDIA's device plugin (`deploy/nvidia/device-plugin-v0.20.2.yaml`) at start when `k3s.managed` is set. It pins Kueue to the server node by the `node-role.kubernetes.io/control-plane` label, keeps the device plugin off it and waits for the Kueue webhook. A failed apply stops the server. See [deploy/kueue/README.md](deploy/kueue/README.md). Its controller config manages Jobs in labelled team namespaces, waits for pods to be ready for 120 seconds and leaves `ephemeral-storage` out of quota, since every Job must limit it and no ClusterQueue covers it.
 
 ## Node limits
 
@@ -439,6 +439,7 @@ SCAV_IT_IMAGES=/path/to/images go test -tags integration -timeout 60m ./test/int
 | `internal/cli` | owner commands, join, leave, login, token and run |
 | `internal/server` | the portal, enrolment, controller, agent API, embedded Headscale and k3s glue |
 | `deploy/kueue` | Kueue manifest with Scavengers' config |
+| `deploy/nvidia` | NVIDIA device plugin manifest |
 | `internal/joinproto` | the join and leave protocol |
 | `web` | the portal frontend |
 | `deploy/k3s` | containerd drop-in and base runtime spec for the gate hook |
