@@ -105,8 +105,13 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	case "exec":
 		return execCmd(c, rest, stdout, stderr)
 	case "reclaim":
-		rep, ok := do(c, api.OpReclaim, stderr)
-		if !ok {
+		rep, err := c.Do(api.Request{Op: api.OpReclaim})
+		if agentStopped(err) {
+			fmt.Fprintln(stderr, agentStoppedMsg)
+			return 1
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "scav: %s: %v\n", api.OpReclaim, err)
 			return 1
 		}
 		if !rep.OK {
@@ -180,6 +185,18 @@ func do(c *api.Client, op string, stderr io.Writer) (api.Reply, bool) {
 	return rep, true
 }
 
+// agentStoppedMsg is what reclaim and exec say when the agent closed the
+// connection before it answered. The agent saves the owner hold before it
+// starts a reclaim, and a restarted agent keeps it.
+const agentStoppedMsg = "reclaim failed: the agent stopped, the machine stays held"
+
+// agentStopped reports whether err means the agent closed the owner socket
+// connection mid-request.
+func agentStopped(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
+}
+
 func replyOK(rep api.Reply, stderr io.Writer) bool {
 	if !rep.OK {
 		fmt.Fprintf(stderr, "scav: %s\n", rep.Error)
@@ -191,6 +208,10 @@ func replyOK(rep api.Reply, stderr io.Writer) bool {
 // as the connection, so if this process dies the agent ends it anyway.
 func execCmd(c *api.Client, argv []string, stdout, stderr io.Writer) int {
 	sess, rep, err := c.Exec(context.Background())
+	if agentStopped(err) {
+		fmt.Fprintln(stderr, agentStoppedMsg)
+		return 1
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "scav: exec: %v\n", err)
 		return 1

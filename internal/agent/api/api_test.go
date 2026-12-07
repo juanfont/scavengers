@@ -131,14 +131,14 @@ func eventually(t *testing.T, ok func() bool) {
 func TestAdmitShutRefuses(t *testing.T) {
 	var got gate.Admission
 	c := startHook(t, func(a gate.Admission) error { got = a; return gate.ErrShut })
-	rep, err := c.Do(Request{Op: "admit", ID: "c1", Namespace: "ns", Pod: "p"})
+	rep, err := c.Do(Request{Op: "admit", ID: "c1", Namespace: "ns", Pod: "p", PodUID: "u1"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if rep.OK || rep.Error != gate.ErrShut.Error() {
 		t.Fatalf("rep = %+v", rep)
 	}
-	if got.ID != "c1" || got.Namespace != "ns" || got.Pod != "p" {
+	if got.ID != "c1" || got.Namespace != "ns" || got.Pod != "p" || got.PodUID != "u1" {
 		t.Fatalf("admission = %+v", got)
 	}
 	c2 := startHook(t, func(gate.Admission) error { return nil })

@@ -26,7 +26,7 @@ func ServeHook(l net.Listener, admit func(gate.Admission) error) error {
 		}
 		rep := unknownOp()
 		if req.Op == OpAdmit {
-			err := admit(gate.Admission{ID: req.ID, Namespace: req.Namespace, Pod: req.Pod})
+			err := admit(gate.Admission{ID: req.ID, Namespace: req.Namespace, Pod: req.Pod, PodUID: req.PodUID})
 			if err != nil {
 				rep = Reply{Error: err.Error()}
 			} else {

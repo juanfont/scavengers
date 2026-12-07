@@ -26,6 +26,7 @@ type Admission struct {
 	ID        string    `json:"id"`
 	Namespace string    `json:"namespace"`
 	Pod       string    `json:"pod"`
+	PodUID    string    `json:"podUID,omitempty"`
 	At        time.Time `json:"at"`
 }
 

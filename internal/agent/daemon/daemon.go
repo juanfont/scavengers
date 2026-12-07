@@ -228,6 +228,10 @@ type daemon struct {
 	// reporter is set once a joined machine starts reporting. Until then a
 	// reclaim reports nothing.
 	reporter atomic.Pointer[report.Reporter]
+	// refused holds the UIDs of pods whose refused start went to the
+	// reporter, and when, so each pod is reported once.
+	refusedMu sync.Mutex
+	refused   map[string]time.Time
 	// start is when Run began, the reference for unreconciled-work until
 	// the server first answers.
 	start time.Time
@@ -329,7 +333,9 @@ func Run(ctx context.Context, c Config) error {
 	wg.Go(func() { d.every(c.ReapInterval, d.reap) })
 	wg.Go(func() { d.every(c.TickInterval, d.tick) })
 	if c.NRISocket != "" {
-		wg.Go(func() { nriplugin.NewPlugin(g, c.Exempt).Run(ctx, c.NRISocket) })
+		p := nriplugin.NewPlugin(g, c.Exempt)
+		p.OnRefused = d.refusedStart
+		wg.Go(func() { p.Run(ctx, c.NRISocket) })
 	}
 
 	// (7) A joined machine: the pod firewall, the tailnet node and the
@@ -511,6 +517,7 @@ func (d *daemon) admit(a gate.Admission) error {
 	if err := d.g.Admit(a); err != nil {
 		p := d.m.Phase(d.reclaiming.Load())
 		log.Printf("hook: refused %s %s/%s, machine is %s", short(a.ID), a.Namespace, a.Pod, p)
+		d.refusedStart(a.Namespace, a.Pod, a.PodUID)
 		return fmt.Errorf("machine is %s", p)
 	}
 	log.Printf("hook: admitted %s %s/%s", short(a.ID), a.Namespace, a.Pod)

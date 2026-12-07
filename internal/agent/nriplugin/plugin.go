@@ -18,6 +18,9 @@ import (
 type Plugin struct {
 	g      *gate.Gate
 	exempt map[string]bool
+	// OnRefused, if set, is told of each start refused, with the pod's
+	// namespace, name and UID. Set it before Run.
+	OnRefused func(namespace, pod, uid string)
 }
 
 func NewPlugin(g *gate.Gate, exempt map[string]bool) *Plugin {
@@ -30,6 +33,9 @@ func (p *Plugin) StartContainer(_ context.Context, pod *api.PodSandbox, c *api.C
 	}
 	if err := p.g.Check(); err != nil {
 		log.Printf("nri: refused start %s/%s/%s", pod.GetNamespace(), pod.GetName(), c.GetName())
+		if p.OnRefused != nil {
+			p.OnRefused(pod.GetNamespace(), pod.GetName(), pod.GetUid())
+		}
 		return errors.New("scav gate shut")
 	}
 	return nil

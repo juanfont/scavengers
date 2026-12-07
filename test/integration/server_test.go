@@ -503,6 +503,96 @@ func TestReclaimAfterJoin(t *testing.T) {
 	if len(after) != 0 {
 		t.Fatalf("tenant containers after reclaim: %v", after)
 	}
+
+	// A pod bound to the held machine: the hook refuses its start and the
+	// pod fails. It must carry the reclaimed mark, or its Job would lose a
+	// retry for it.
+	const refusedPod = "refused"
+	mark, err := AgentLogMark("refused pod")
+	must(t, err)
+	must(t, SrvKubectlApply(fmt.Sprintf(`apiVersion: v1
+kind: Pod
+metadata: {name: %s, namespace: %s}
+spec:
+  nodeName: %s
+  restartPolicy: Never
+  securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}
+  dnsPolicy: Default
+  terminationGracePeriodSeconds: 1
+  containers:
+  - name: main
+    image: busybox:1.37
+    imagePullPolicy: IfNotPresent
+    securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+    command: ["sh", "-c", "sleep 3600"]
+`, refusedPod, tenantNS, tp.nodeName)))
+	defer func() {
+		_, _ = SrvKubectl("-n", tenantNS, "delete", "pod", refusedPod, "--grace-period=0", "--force", "--wait")
+	}()
+	var pod refusedState
+	if err := waitFor(2*time.Minute, time.Second, func() bool {
+		out, err := SrvKubectl("-n", tenantNS, "get", "pod", refusedPod, "-o", "json")
+		if err != nil || json.Unmarshal([]byte(out), &pod) != nil {
+			return false
+		}
+		st, reason := pod.condition(reclaimedCond)
+		return pod.Status.Phase == "Failed" && st == "True" && reason == "Reclaimed"
+	}); err != nil {
+		desc, _ := SrvKubectl("-n", tenantNS, "describe", "pod", refusedPod)
+		t.Fatalf("the refused pod is %s without the %s condition, or did not fail:\n%s", pod.Status.Phase, reclaimedCond, desc)
+	}
+	if log := AgentLogSinceMark(mark); !strings.Contains(log, "hook: refused") || !strings.Contains(log, "("+pod.Metadata.UID+") reported as reclaimed") {
+		t.Fatalf("the agent log does not show the hook refusing the pod and reporting it:\n%s", log)
+	}
+	t.Logf("refused pod marked at %s, its container ended at %s", pod.markedAt(), pod.finishedAt())
+}
+
+// refusedState is the part of the refused pod TestReclaimAfterJoin reads.
+type refusedState struct {
+	Metadata struct {
+		UID string `json:"uid"`
+	} `json:"metadata"`
+	Status struct {
+		Phase      string `json:"phase"`
+		Conditions []struct {
+			Type, Status, Reason string
+			LastTransitionTime   string `json:"lastTransitionTime"`
+		} `json:"conditions"`
+		ContainerStatuses []struct {
+			State struct {
+				Terminated *struct {
+					FinishedAt string `json:"finishedAt"`
+				} `json:"terminated"`
+			} `json:"state"`
+		} `json:"containerStatuses"`
+	} `json:"status"`
+}
+
+func (p refusedState) condition(typ string) (status, reason string) {
+	for _, c := range p.Status.Conditions {
+		if c.Type == typ {
+			return c.Status, c.Reason
+		}
+	}
+	return "", ""
+}
+
+func (p refusedState) markedAt() string {
+	for _, c := range p.Status.Conditions {
+		if c.Type == reclaimedCond {
+			return c.LastTransitionTime
+		}
+	}
+	return ""
+}
+
+func (p refusedState) finishedAt() string {
+	for _, c := range p.Status.ContainerStatuses {
+		if c.State.Terminated != nil {
+			return c.State.Terminated.FinishedAt
+		}
+	}
+	return ""
 }
 
 // agentTenants lists running tenant containers on the joined machine.

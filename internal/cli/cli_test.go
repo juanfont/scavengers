@@ -317,3 +317,46 @@ func TestNoDashes(t *testing.T) {
 		}
 	}
 }
+
+// serveDying is an agent that reads each request and closes the
+// connection without answering, as an agent that dies mid-request.
+func serveDying(t *testing.T) {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "scavcli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	path := filepath.Join(dir, "agent.sock")
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				_, _ = bufio.NewReader(c).ReadString('\n')
+			}()
+		}
+	}()
+	t.Setenv(EnvOwnerSocket, path)
+}
+
+func TestReclaimSaysAgentStopped(t *testing.T) {
+	serveDying(t)
+	const want = "reclaim failed: the agent stopped, the machine stays held\n"
+	code, out, errOut := run("reclaim", "--wait")
+	if code != 1 || out != "" || errOut != want {
+		t.Fatalf("reclaim: exit %d, out %q, err %q", code, out, errOut)
+	}
+	code, out, errOut = run("exec", "--", "sh", "-c", "echo ran")
+	if code != 1 || out != "" || errOut != want {
+		t.Fatalf("exec: exit %d, out %q, err %q", code, out, errOut)
+	}
+}

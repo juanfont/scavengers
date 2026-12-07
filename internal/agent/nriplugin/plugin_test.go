@@ -51,3 +51,26 @@ func TestPluginSettlesOnPostStart(t *testing.T) {
 		t.Fatalf("inflight %d", n)
 	}
 }
+
+func TestPluginTellsRefusals(t *testing.T) {
+	g := gate.New()
+	g.Open()
+	p := NewPlugin(g, map[string]bool{"kube-system": true})
+	var got []string
+	p.OnRefused = func(ns, pod, uid string) { got = append(got, ns+"/"+pod+"/"+uid) }
+	pod := &api.PodSandbox{Namespace: "t", Name: "p", Uid: "u1"}
+	c := &api.Container{Id: "c1", Name: "c"}
+	if err := p.StartContainer(context.Background(), pod, c); err != nil {
+		t.Fatal(err)
+	}
+	g.Shut()
+	if err := p.StartContainer(context.Background(), pod, c); err == nil {
+		t.Fatal("want refusal")
+	}
+	if err := p.StartContainer(context.Background(), &api.PodSandbox{Namespace: "kube-system", Uid: "u2"}, c); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "t/p/u1" {
+		t.Fatalf("refusals told %v, want the one tenant start", got)
+	}
+}

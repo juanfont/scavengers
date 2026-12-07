@@ -260,6 +260,18 @@ func TestStartHeldAfterHook(t *testing.T) {
 	noneRunning(t, "after the hook delay")
 	noneStartedAfter(t, returned, "after reclaim returned")
 	noneStartedAfter(t, created, "with NRI, since the pod was created")
+
+	// NRI refused the start, so the pod failed. This agent has not joined
+	// and has no report to send, but the refusal reached the report path
+	// with the pod's UID.
+	uid, err := Kubectl("-n", tenantNS, "get", "pod", "t4", "-o", "jsonpath={.metadata.uid}")
+	must(t, err)
+	want := "report: refused start of " + tenantNS + "/t4 (" + strings.TrimSpace(uid) + ") not reported, the machine has not joined"
+	if err := waitFor(10*time.Second, 200*time.Millisecond, func() bool {
+		return strings.Contains(AgentLogSince(mark), want)
+	}); err != nil {
+		t.Fatalf("the agent log does not have %q", want)
+	}
 }
 
 // 5. The agent restarts, then the node reboots, while the owner holds the

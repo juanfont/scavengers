@@ -48,6 +48,7 @@ const (
 	annType      = "io.kubernetes.cri.container-type"
 	annNamespace = "io.kubernetes.cri.sandbox-namespace"
 	annPod       = "io.kubernetes.cri.sandbox-name"
+	annPodUID    = "io.kubernetes.cri.sandbox-uid"
 	annContainer = "io.kubernetes.cri.container-name"
 )
 
@@ -75,6 +76,7 @@ func Decide(state io.Reader, exempt map[string]bool, admit func(api.Request) (ap
 		ID:        st.ID,
 		Namespace: ns,
 		Pod:       pod,
+		PodUID:    st.Annotations[annPodUID],
 		Container: st.Annotations[annContainer],
 	})
 	if err != nil {

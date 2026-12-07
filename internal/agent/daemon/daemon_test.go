@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -26,6 +27,7 @@ import (
 	"github.com/juanfont/scavengers/internal/agent/runtime"
 	"github.com/juanfont/scavengers/internal/agent/state"
 	"github.com/juanfont/scavengers/internal/agent/statelock"
+	"github.com/juanfont/scavengers/internal/joinproto"
 )
 
 const tenantID = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -925,5 +927,89 @@ func TestAgentRunsCarriedK3s(t *testing.T) {
 	})
 	if _, err := os.Stat(filepath.Join(f.cfg.BinDir, "v1.37.3+k3s1", "k3s")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// recordingServer takes every report, answers it at once and keeps it with
+// the time it came.
+type recordingServer struct {
+	mu   sync.Mutex
+	got  []joinproto.Report
+	when []time.Time
+}
+
+func (s *recordingServer) post(ctx context.Context, body []byte) ([]byte, error) {
+	var rep joinproto.Report
+	if err := json.Unmarshal(body, &rep); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	s.got = append(s.got, rep)
+	s.when = append(s.when, time.Now())
+	s.mu.Unlock()
+	return []byte("{}"), ctx.Err()
+}
+
+// carrying returns when each report naming pod came.
+func (s *recordingServer) carrying(pod joinproto.PodRef) []time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []time.Time
+	for i, r := range s.got {
+		if slices.Contains(r.Reclaimed, pod) {
+			out = append(out, s.when[i])
+		}
+	}
+	return out
+}
+
+// TestRefusedStartIsReported checks a start the hook refuses on a held
+// machine puts its pod on a report at once, and only once.
+func TestRefusedStartIsReported(t *testing.T) {
+	f := newFixture(t)
+	nodes(t)
+	f.joined()
+	writeIdentity(t, f)
+	f.cfg.ReportInterval = 100 * time.Millisecond
+	srv := &recordingServer{}
+	usePost(t, srv.post)
+	f.run()
+	f.waitPhase(state.Lending)
+	if rep := f.do(api.OpPause); !rep.OK {
+		t.Fatalf("pause = %+v", rep)
+	}
+
+	hc, err := api.Dial(f.cfg.HookSocket)
+	must(t, err)
+	refuse := func(id, uid string) {
+		t.Helper()
+		rep, err := hc.Do(api.Request{Op: api.OpAdmit, ID: id, Namespace: "team", Pod: "p", PodUID: uid})
+		if err != nil || rep.OK {
+			t.Fatalf("admit while held = %+v, %v", rep, err)
+		}
+	}
+	pod := joinproto.PodRef{Namespace: "team", Name: "p", UID: "uid-1"}
+	refused := time.Now()
+	refuse("c1", "uid-1")
+	eventually(t, "the refused pod on a report", func() bool { return len(srv.carrying(pod)) > 0 })
+	if first := srv.carrying(pod)[0]; first.Sub(refused) > 500*time.Millisecond {
+		t.Fatalf("the refused pod was reported %v after the refusal", first.Sub(refused))
+	}
+
+	// Past the reporter's 2 s window the pod has left every report. A
+	// second refusal of the same pod does not put it back.
+	time.Sleep(2500 * time.Millisecond)
+	again := time.Now()
+	refuse("c2", "uid-1")
+	// A start without a pod UID cannot be marked, so it is not reported.
+	refuse("c3", "")
+	time.Sleep(time.Second)
+	for _, at := range srv.carrying(pod) {
+		if at.After(again) {
+			t.Fatalf("the pod was reported again after its second refusal")
+		}
+	}
+	if got := srv.carrying(joinproto.PodRef{Namespace: "team", Name: "p"}); len(got) != 0 {
+		t.Fatalf("a pod without a UID was reported %d times", len(got))
 	}
 }

@@ -21,6 +21,9 @@ type Request struct {
 	ID        string `json:"id,omitempty"`
 	Namespace string `json:"namespace,omitempty"`
 	Pod       string `json:"pod,omitempty"`
+	// PodUID is the pod's UID on an admit, so a refused start can be
+	// marked on the pod. It may be empty.
+	PodUID    string `json:"podUID,omitempty"`
 	Container string `json:"container,omitempty"`
 }
 

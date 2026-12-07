@@ -134,3 +134,36 @@ func TestDelayFileNotUsedOnRefusalOrExempt(t *testing.T) {
 		t.Fatalf("delayed a start that was not admitted by the agent: %v", el)
 	}
 }
+
+func TestHookSendsPodUID(t *testing.T) {
+	st := `{"id":"abc","annotations":{"io.kubernetes.cri.container-type":"container",` +
+		`"io.kubernetes.cri.sandbox-namespace":"t","io.kubernetes.cri.sandbox-name":"p",` +
+		`"io.kubernetes.cri.sandbox-uid":"uid-1","io.kubernetes.cri.container-name":"c"}}`
+	var got api.Request
+	err := Decide(strings.NewReader(st), exempt,
+		func(r api.Request) (api.Reply, error) { got = r; return api.Reply{Error: "machine is owner-held"}, nil })
+	if err == nil {
+		t.Fatal("want refusal")
+	}
+	if got.PodUID != "uid-1" || got.Namespace != "t" || got.Pod != "p" {
+		t.Fatalf("request %+v", got)
+	}
+
+	// Without the annotation the request goes without a UID, and the
+	// agent's answer still decides.
+	got = api.Request{}
+	if err := Decide(strings.NewReader(state("container", "t")), exempt,
+		func(r api.Request) (api.Reply, error) { got = r; return api.Reply{Error: "shut"}, nil }); err == nil {
+		t.Fatal("want refusal without a pod UID")
+	}
+	if got.Op != api.OpAdmit || got.PodUID != "" {
+		t.Fatalf("request %+v", got)
+	}
+
+	// An annotation that is not a string refuses before asking the agent.
+	bad := `{"id":"abc","annotations":{"io.kubernetes.cri.container-type":"container",` +
+		`"io.kubernetes.cri.sandbox-namespace":"t","io.kubernetes.cri.sandbox-uid":7}}`
+	if err := Decide(strings.NewReader(bad), exempt, never(t)); err == nil {
+		t.Fatal("want refusal for a malformed annotation")
+	}
+}

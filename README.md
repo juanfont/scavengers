@@ -177,7 +177,7 @@ The controller taints a node that doesn't lend with `scav.dev/held=true:NoSchedu
 
 ## Jobs
 
-A pod killed by a reclaim gets the condition `scav.dev/Reclaimed`. A Job that should keep its retry then, instead of counting it against `backoffLimit`, sets:
+A pod killed by a reclaim, or one whose start is refused because the machine is held, gets the condition `scav.dev/Reclaimed`. A Job that should keep its retry then, instead of counting it against `backoffLimit`, sets:
 
 ```
 spec:

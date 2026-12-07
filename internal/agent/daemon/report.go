@@ -115,3 +115,44 @@ func podRefs(cs []runtime.Container) []joinproto.PodRef {
 	}
 	return out
 }
+
+// refusedMemory is how long a pod whose refused start was reported is
+// remembered. Within it the pod is not reported again.
+const refusedMemory = time.Hour
+
+// refusedStart reports a tenant pod whose container start the gate refused,
+// so the server marks it reclaimed and its Job keeps the retry. It goes out
+// at once, as a reclaim's pods do, since the mark has to land within about
+// a second of the pod failing. Each pod is reported once. A pod with no UID
+// cannot be marked and is not reported.
+func (d *daemon) refusedStart(namespace, pod, uid string) {
+	r := d.reporter.Load()
+	switch {
+	case uid == "":
+		log.Printf("report: refused start of %s/%s has no pod UID, not reported", namespace, pod)
+		return
+	case r == nil:
+		log.Printf("report: refused start of %s/%s (%s) not reported, the machine has not joined", namespace, pod, uid)
+		return
+	}
+	now := time.Now()
+	d.refusedMu.Lock()
+	if d.refused == nil {
+		d.refused = map[string]time.Time{}
+	}
+	for k, at := range d.refused {
+		if now.Sub(at) > refusedMemory {
+			delete(d.refused, k)
+		}
+	}
+	_, seen := d.refused[uid]
+	if !seen {
+		d.refused[uid] = now
+	}
+	d.refusedMu.Unlock()
+	if seen {
+		return
+	}
+	log.Printf("report: refused start of %s/%s (%s) reported as reclaimed", namespace, pod, uid)
+	r.Reclaimed([]joinproto.PodRef{{Namespace: namespace, Name: pod, UID: uid}})
+}
