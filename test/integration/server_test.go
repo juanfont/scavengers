@@ -133,7 +133,7 @@ spec:
     image: busybox:1.37
     imagePullPolicy: IfNotPresent
     securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
-    command: ["sh", "-c", "echo hello-from-scav; while true; do sleep 1; done"]
+    command: ["sh", "-c", "echo hello-from-scav; httpd -p 8080 -h /tmp; while true; do sleep 1; done"]
 `, tenantPod, tenantNS, labelMachine, tp.machineID)
 }
 
@@ -342,9 +342,12 @@ spec:
 	tp.snapshotDonor(t, "after join")
 
 	// The server set the pod range after the node registered. Network policy
-	// must still hold on it. A pod in a namespace with no policy reaches the
-	// donor's tailnet, as spike/net found, and the tenant pod does not under
-	// the controller's policies, whose egress CIDR leaves the tailnet out.
+	// must still hold on it: a pod in a namespace with no policy reaches the
+	// tenant pod's port only if the tenant's default deny is not applied.
+	// The tenant pod reaching that pod's port shows the path works. Both
+	// listen with busybox httpd on an empty directory, so any answer is a
+	// 404. The donor's tailnet is out of reach of every pod: the agent's pod
+	// firewall drops it, whatever the namespace.
 	must(t, SrvKubectlApply(fmt.Sprintf(`apiVersion: v1
 kind: Pod
 metadata: {name: openprobe, namespace: default}
@@ -355,21 +358,52 @@ spec:
   - name: main
     image: busybox:1.37
     imagePullPolicy: IfNotPresent
-    command: ["sh", "-c", "while true; do sleep 1; done"]
+    command: ["sh", "-c", "httpd -p 8080 -h /tmp; while true; do sleep 1; done"]
 `, tp.nodeName)))
 	defer func() { _, _ = SrvKubectl("delete", "pod", "openprobe", "--wait=false") }()
-	if err := waitFor(2*time.Minute, time.Second, func() bool {
-		return podFetch("default", "openprobe", "http://"+tp.peerIP+":8000/") == nil
-	}); err != nil {
-		t.Fatalf("positive control: a pod with no policy never reached the donor peer %s", tp.peerIP)
-	}
 	if err := waitFor(time.Minute, time.Second, func() bool {
 		_, err := SrvKubectl("-n", tenantNS, "get", "networkpolicy", "scav-default-deny")
 		return err == nil
 	}); err != nil {
 		t.Fatal("the controller made no default-deny policy in the tenant namespace")
 	}
-	time.Sleep(5 * time.Second)
+	ipOf := func(ns, pod string) string {
+		out, err := SrvKubectl("-n", ns, "get", "pod", pod, "-o", "jsonpath={.status.podIP}")
+		must(t, err)
+		return out
+	}
+	// fetch404 reports whether a fetch from pod got the other httpd's 404.
+	fetch404 := func(ns, pod, url string) (bool, string) {
+		out, err := SrvKubectl("-n", ns, "exec", pod, "--", "wget", "-q", "-T", "3", "-O-", url)
+		if err != nil {
+			out += err.Error()
+		}
+		return strings.Contains(out, "404 Not Found"), out
+	}
+	if err := waitFor(2*time.Minute, time.Second, func() bool {
+		out, err := SrvKubectl("-n", "default", "get", "pod", "openprobe", "-o", "jsonpath={.status.phase}")
+		return err == nil && out == "Running"
+	}); err != nil {
+		t.Fatal("pod openprobe not running")
+	}
+	probeURL := "http://" + ipOf("default", "openprobe") + ":8080/"
+	tenantURL := "http://" + ipOf(tenantNS, tenantPod) + ":8080/"
+	if err := waitFor(time.Minute, time.Second, func() bool {
+		ok, _ := fetch404(tenantNS, tenantPod, probeURL)
+		return ok
+	}); err != nil {
+		_, out := fetch404(tenantNS, tenantPod, probeURL)
+		t.Fatalf("positive control: the tenant pod cannot reach openprobe at %s: %s", probeURL, out)
+	}
+	for i := range 3 {
+		if ok, out := fetch404("default", "openprobe", tenantURL); ok {
+			t.Fatalf("attempt %d: openprobe reached the tenant pod at %s under default deny: %s", i+1, tenantURL, out)
+		}
+		must(t, tp.PeerReachable(time.Minute))
+		if err := podFetch("default", "openprobe", "http://"+tp.peerIP+":8000/"); err == nil {
+			t.Fatalf("attempt %d: a pod outside the tenant namespaces reached the donor peer", i+1)
+		}
+	}
 	for i := range 3 {
 		// The host's own path to the peer is up and exec into the pod works,
 		// so a failure below is the policy, not the donor's tailnet flapping
