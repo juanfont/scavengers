@@ -759,7 +759,7 @@ func TestPodFWInstalledBeforeLending(t *testing.T) {
 	if r := fw.Rules(false); len(r) == 0 || r[0] != want {
 		t.Errorf("rules %q, want %q first", r, want)
 	}
-	if r := fw.Rules(false); !slices.Contains(r, "-d 10.40.1.1/32 -p udp --dport 53 -j ACCEPT") {
+	if r := fw.Rules(false); !slices.Contains(r, "-d 10.40.1.1/32 -p udp --dport 53 -j RETURN") {
 		t.Errorf("no DNS rule to the gateway in %q", r)
 	}
 }

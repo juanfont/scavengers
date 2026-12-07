@@ -1,6 +1,12 @@
 // Package podfw keeps tenant pods off the donor's tailnet and the host. It
-// owns one chain, SCAV-PODS in the filter table, jumped to first from INPUT
+// owns one chain, SCAV-PODS in the mangle table, jumped to first from INPUT
 // and FORWARD. NetworkPolicy is the first line, this is the second.
+//
+// The chain is in mangle, not filter, because kube-router puts its own jump
+// first in filter INPUT and FORWARD and accepts the pod traffic policy
+// allows there, so a later chain never sees it. Mangle INPUT and FORWARD run
+// after nat's DNAT and routing and before filter, and kube-router leaves them
+// alone.
 //
 // The chain only acts on pod traffic. Its first rule returns anything that
 // does not come from the pod range (v4) or the cni0 bridge (v6), so the
@@ -22,6 +28,12 @@ import (
 // Chain is the chain the agent owns.
 const Chain = "SCAV-PODS"
 
+// Table is the table the chain lives in.
+const Table = "mangle"
+
+// oldTable is where an earlier version put the chain. Remove clears it too.
+const oldTable = "filter"
+
 // Bridge is the CNI bridge the v6 rules match on.
 const Bridge = "cni0"
 
@@ -34,7 +46,7 @@ const (
 // ExitCode() 1 from a check means the rule is not there.
 type Runner interface {
 	Run(ctx context.Context, v6 bool, args ...string) error
-	// Restore applies input, a filter table in iptables-restore format,
+	// Restore applies input, a table in iptables-restore format,
 	// without flushing the rest. It is one transaction: a failure changes
 	// nothing.
 	Restore(ctx context.Context, v6 bool, input string) error
@@ -134,8 +146,11 @@ func rules(v6 bool, gateway netip.Addr) []string {
 		"! -i " + Bridge + " -d " + gw + " -p udp --dport 53 -j DROP",
 		"! -i " + Bridge + " -d " + gw + " -p tcp --dport 53 -j DROP",
 		"! -i " + Bridge + " -j RETURN",
-		"-d " + gw + " -p udp --dport 53 -j ACCEPT",
-		"-d " + gw + " -p tcp --dport 53 -j ACCEPT",
+		// DNS to the forwarder is the one thing for the host a pod may
+		// send. RETURN, not ACCEPT: in mangle ACCEPT would only skip the
+		// rest of mangle, and filter still runs either way.
+		"-d " + gw + " -p udp --dport 53 -j RETURN",
+		"-d " + gw + " -p tcp --dport 53 -j RETURN",
 		"-d " + tailnetV4 + " -j DROP",
 		// Replies to the host's own connections to pods, such as probes.
 		// RETURN, so later chains still see them.
@@ -146,11 +161,11 @@ func rules(v6 bool, gateway netip.Addr) []string {
 	}
 }
 
-// restoreInput is the filter table input that declares the chain, which
-// resets it, and fills it, in one transaction.
+// restoreInput is the table input that declares the chain, which resets it,
+// and fills it, in one transaction.
 func restoreInput(v6 bool, gateway netip.Addr) string {
 	var b strings.Builder
-	b.WriteString("*filter\n:" + Chain + " - [0:0]\n")
+	b.WriteString("*" + Table + "\n:" + Chain + " - [0:0]\n")
 	for _, r := range rules(v6, gateway) {
 		b.WriteString("-A " + Chain + " " + r + "\n")
 	}
@@ -185,22 +200,23 @@ func install(ctx context.Context, r Runner, v6 bool, gateway netip.Addr) error {
 		return fmt.Errorf("filling chain %s: %w", Chain, err)
 	}
 	for _, from := range []string{"INPUT", "FORWARD"} {
-		err := r.Run(ctx, v6, "-t", "filter", "-C", from, "-j", Chain)
+		err := r.Run(ctx, v6, "-t", Table, "-C", from, "-j", Chain)
 		if err == nil {
 			continue
 		}
 		if !exitCode1(err) {
 			return fmt.Errorf("checking the jump from %s: %w", from, err)
 		}
-		if err := r.Run(ctx, v6, "-t", "filter", "-I", from, "1", "-j", Chain); err != nil {
+		if err := r.Run(ctx, v6, "-t", Table, "-I", from, "1", "-j", Chain); err != nil {
 			return fmt.Errorf("adding the jump from %s: %w", from, err)
 		}
 	}
 	return nil
 }
 
-// Remove deletes the jumps and the chain. What is already gone is not an
-// error, so it is safe to call twice, or on a machine that never had them.
+// Remove deletes the jumps and the chain, in mangle and in the filter table
+// an earlier version used. What is already gone is not an error, so it is
+// safe to call twice, or on a machine that never had them.
 func Remove(ctx context.Context, r Runner) error {
 	if err := remove(ctx, r, false); err != nil {
 		return fmt.Errorf("iptables: %w", err)
@@ -212,22 +228,24 @@ func Remove(ctx context.Context, r Runner) error {
 }
 
 func remove(ctx context.Context, r Runner, v6 bool) error {
-	for _, from := range []string{"INPUT", "FORWARD"} {
-		// A bound, in case a delete reports success and changes nothing.
-		for range 16 {
-			err := r.Run(ctx, v6, "-t", "filter", "-D", from, "-j", Chain)
-			if err == nil {
-				continue
+	for _, table := range []string{Table, oldTable} {
+		for _, from := range []string{"INPUT", "FORWARD"} {
+			// A bound, in case a delete reports success and changes nothing.
+			for range 16 {
+				err := r.Run(ctx, v6, "-t", table, "-D", from, "-j", Chain)
+				if err == nil {
+					continue
+				}
+				if !exitCode1(err) {
+					return fmt.Errorf("deleting the jump from %s %s: %w", table, from, err)
+				}
+				break
 			}
-			if !exitCode1(err) {
-				return fmt.Errorf("deleting the jump from %s: %w", from, err)
-			}
-			break
 		}
-	}
-	for _, op := range []string{"-F", "-X"} {
-		if err := r.Run(ctx, v6, "-t", "filter", op, Chain); err != nil && !exitCode1(err) {
-			return fmt.Errorf("%s %s: %w", op, Chain, err)
+		for _, op := range []string{"-F", "-X"} {
+			if err := r.Run(ctx, v6, "-t", table, op, Chain); err != nil && !exitCode1(err) {
+				return fmt.Errorf("%s %s in %s: %w", op, Chain, table, err)
+			}
 		}
 	}
 	return nil

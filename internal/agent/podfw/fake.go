@@ -8,7 +8,7 @@ import (
 
 // Fake is a Runner for tests. It records every call, as "v4 " or "v6 "
 // followed by the arguments, and keeps a model of the chain and the jumps
-// so checks, inserts and deletes answer as iptables does.
+// in each table so checks, inserts and deletes answer as iptables does.
 type Fake struct {
 	mu  sync.Mutex
 	err error
@@ -16,7 +16,8 @@ type Fake struct {
 	restoreErr error
 	calls      []string
 	restores   []string
-	// chains and jumps are keyed by family and name.
+	// chains are keyed by family and table, jumps by family, table and the
+	// chain they are in.
 	chains map[string][]string
 	jumps  map[string]int
 }
@@ -48,8 +49,9 @@ func (f *Fake) Restores() []string {
 	return append([]string(nil), f.restores...)
 }
 
-// Restore implements Runner. It reads the filter table input the package
-// writes: a chain line resets the chain and each -A line adds a rule to it.
+// Restore implements Runner. It reads the table input the package writes:
+// the table line names the table, a chain line resets the chain and each -A
+// line adds a rule to it.
 func (f *Fake) Restore(_ context.Context, v6 bool, in string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -63,12 +65,16 @@ func (f *Fake) Restore(_ context.Context, v6 bool, in string) error {
 		return f.restoreErr
 	}
 	var rules []string
+	table := ""
 	for _, l := range strings.Split(in, "\n") {
+		if t, ok := strings.CutPrefix(l, "*"); ok {
+			table = t
+		}
 		if r, ok := strings.CutPrefix(l, "-A "+Chain+" "); ok {
 			rules = append(rules, r)
 		}
 	}
-	f.chains[k] = rules
+	f.chains[k+" "+table] = rules
 	return nil
 }
 
@@ -79,25 +85,33 @@ func (f *Fake) Calls() []string {
 	return append([]string(nil), f.calls...)
 }
 
-// Jumps returns how many jumps to the chain INPUT or FORWARD has, per family.
-func (f *Fake) Jumps(v6 bool, from string) int {
+// Jumps returns how many jumps to the chain INPUT or FORWARD has in the
+// table the package uses, per family.
+func (f *Fake) Jumps(v6 bool, from string) int { return f.JumpsIn(v6, Table, from) }
+
+// JumpsIn is Jumps in a given table.
+func (f *Fake) JumpsIn(v6 bool, table, from string) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.jumps[fam(v6)+" "+from]
+	return f.jumps[fam(v6)+" "+table+" "+from]
 }
 
-// Rules returns the chain's rules, as the arguments after -A and the chain.
+// Rules returns the chain's rules in the table the package uses, as the
+// arguments after -A and the chain.
 func (f *Fake) Rules(v6 bool) []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]string(nil), f.chains[fam(v6)]...)
+	return append([]string(nil), f.chains[fam(v6)+" "+Table]...)
 }
 
-// HasChain reports whether the chain exists.
-func (f *Fake) HasChain(v6 bool) bool {
+// HasChain reports whether the chain exists in the table the package uses.
+func (f *Fake) HasChain(v6 bool) bool { return f.HasChainIn(v6, Table) }
+
+// HasChainIn is HasChain in a given table.
+func (f *Fake) HasChainIn(v6 bool, table string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	_, ok := f.chains[fam(v6)]
+	_, ok := f.chains[fam(v6)+" "+table]
 	return ok
 }
 
@@ -117,8 +131,8 @@ func (f *Fake) Run(_ context.Context, v6 bool, a ...string) error {
 		return f.err
 	}
 	no := &exitError{bin: "iptables", code: 1, msg: "no such rule or chain"}
-	k := fam(v6)
-	// Every call is -t filter <op> <chain> ...
+	// Every call is -t <table> <op> <chain> ...
+	k := fam(v6) + " " + a[1]
 	op, chain, rest := a[2], a[3], a[4:]
 	if chain == Chain {
 		switch op {
