@@ -55,6 +55,7 @@ tailnet:
   data_dir: /var/lib/scav-server/tailnet
   tls_cert: /etc/scav-server/tls/server.pem
   tls_key: /etc/scav-server/tls/server.key
+  ca_file: /etc/scav-server/tls/ca.pem
   stun_addr: "0.0.0.0:3478"
   node_port: 41642
 tenant:

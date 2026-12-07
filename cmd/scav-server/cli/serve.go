@@ -42,6 +42,11 @@ func runServe(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	// Before anything verifies TLS, as Go reads the system roots only once.
+	if err := trustTailnetCA(config.Tailnet.CAFile, config.DataDir); err != nil {
+		return err
+	}
+
 	// SIGINT and SIGTERM stop every component. A component that stops on its
 	// own makes Serve return an error, and the process exits non-zero.
 	ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)

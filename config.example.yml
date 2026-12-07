@@ -82,6 +82,9 @@ tailnet:
   data_dir: "/var/lib/scav-server/tailnet"
   tls_cert: "/etc/scav-server/tls/cert.pem"
   tls_key: "/etc/scav-server/tls/key.pem"
+  # PEM bundle of the private CA that signed tls_cert. The server's own node
+  # trusts it on top of the system roots. Leave it out for a public CA.
+  # ca_file: "/etc/scav-server/tls/ca.pem"
   # UDP port of the embedded STUN server.
   stun_addr: "0.0.0.0:3478"
   # UDP port of the server's own tailnet node.

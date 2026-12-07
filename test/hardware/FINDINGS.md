@@ -44,7 +44,7 @@ Test 17, owner probes, p50 and max:
 3. No pod PID limit and no owner reservation. `scav join` writes no `pod-max-pids`, `kube-reserved` or `system-reserved`, so the node offers all 12 CPUs and 82 GB, and a fork bomb could take the host's PIDs. README.md says allocatable has the owner's reservation taken out. It doesn't yet.
 4. A start the gate refuses fails its pod without `scav.dev/Reclaimed`, so it costs a Job retry.
 5. Each reclaim pushes a Job's next start further out. Kubernetes doubles the wait between replacement pods even for failures the Job ignores, and Kueue evicts the workload when no pod appears within its 120 s `waitForPodsReady` and requeues it. After six reclaims the Job's next pod came 10.5 minutes after the last reclaim.
-6. The server's own tailnet node checks Headscale's certificate. With a private CA, scav-server needs the CA, here through `SSL_CERT_FILE`.
+6. The server's own tailnet node checks Headscale's certificate. With a private CA, scav-server needs the CA, here through `tailnet.ca_file`.
 7. `scav reclaim --wait` prints `scav: reclaim: EOF` when the agent dies mid-reclaim. It could say that the agent went away and the machine is still held.
 
 ## Other notes

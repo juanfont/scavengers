@@ -59,6 +59,10 @@ type TailnetConfig struct {
 	TLSCert    string `mapstructure:"tls_cert"`
 	TLSKey     string `mapstructure:"tls_key"`
 	STUNAddr   string `mapstructure:"stun_addr"`
+	// CAFile is a PEM bundle of CAs that the server's own tailnet node
+	// trusts for Headscale's certificate, on top of the system's. Set it
+	// when tls_cert comes from a private CA.
+	CAFile string `mapstructure:"ca_file"`
 	// NodePort is the UDP port of the server's own tailnet node, 41642 when 0.
 	NodePort uint16 `mapstructure:"node_port"`
 }
@@ -320,6 +324,7 @@ func GetConfig() (*Config, error) {
 			TLSCert:    viper.GetString("tailnet.tls_cert"),
 			TLSKey:     viper.GetString("tailnet.tls_key"),
 			STUNAddr:   viper.GetString("tailnet.stun_addr"),
+			CAFile:     viper.GetString("tailnet.ca_file"),
 			NodePort:   viper.GetUint16("tailnet.node_port"),
 		},
 		K3s: K3sConfig{

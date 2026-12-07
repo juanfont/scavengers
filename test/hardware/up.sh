@@ -2,8 +2,7 @@
 # Starts the hardware run's server in Docker: scav-hw-srv runs k3s and
 # scav-server, scav-hw-idp the fake identity provider. Run from the directory
 # prepare.sh wrote. down: up.sh down
-# The certificate comes from a private CA, so scav-server trusts it through
-# SSL_CERT_FILE. Its own tailnet node checks Headscale's certificate.
+# The certificate comes from a private CA, so the config sets tailnet.ca_file.
 set -euo pipefail
 cd "$(dirname "$0")"
 here=$PWD addr=$(cat addr)
@@ -29,7 +28,7 @@ k -n kueue-system patch deployment kueue-controller-manager --type=merge \
   -p '{"spec":{"template":{"spec":{"nodeSelector":{"kubernetes.io/hostname":"scav-hw-srv"}}}}}' >/dev/null
 k -n kueue-system rollout status deployment/kueue-controller-manager --timeout=5m >/dev/null
 echo "kueue ready"
-docker exec -d -e SSL_CERT_FILE=/etc/scav-server/tls/ca.pem scav-hw-srv sh -c 'mkdir -p /var/lib/scav-server; exec /opt/scav/bin/scav-server serve -c /etc/scav-server/config.yml >> /var/log/scav-server.log 2>&1'
+docker exec -d scav-hw-srv sh -c 'mkdir -p /var/lib/scav-server; exec /opt/scav/bin/scav-server serve -c /etc/scav-server/config.yml >> /var/log/scav-server.log 2>&1'
 for _ in $(seq 60); do
   docker exec scav-hw-srv grep -q 'Portal listening' /var/log/scav-server.log 2>/dev/null && { echo "scav-server ready"; exit 0; }
   sleep 2
