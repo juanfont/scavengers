@@ -4,9 +4,9 @@
 
 **Goal:** One file to install on each side, k3s inside it, signed releases, agents and CLIs that update themselves, and the fixes the first hardware run asked for.
 
-**Architecture:** Release builds embed the pinned k3s binary in `scav` and `scav-server`, and a small `scav-hook` binary in `scav`. Both extract what they carry to versioned directories and check its hash. `scav-server` runs k3s itself, with the host setup README.md describes today, and applies Kueue and NVIDIA's device plugin. `scav-server` also carries the `scav` of its own version, so a server upgrade brings the agents' next version with it. An admin starts the rollout. Agents download over the tailnet, check an ed25519 signature, replace themselves and let systemd restart them. Users run `scav update`.
+**Architecture:** Release builds embed the pinned k3s binary in `scav` and `scav-server`, and a small `scav-hook` binary in `scav`. Both extract what they carry to versioned directories and check its hash. `scav-server` runs k3s itself, with the host setup README.md describes today, and applies Kueue and NVIDIA's device plugin. `scav-server` also carries the `scav` of its own version, so a server upgrade brings the agents' next version with it. An admin starts the rollout. Agents download over the tailnet, check an ML-DSA-87 signature, replace themselves and let systemd restart them. Users run `scav update`.
 
-**Tech Stack:** Go 1.27.4, k3s v1.37.3+k3s1, Kueue v0.21.0, NVIDIA k8s-device-plugin v0.20.2, `crypto/ed25519`, `github.com/creativeprojects/go-selfupdate/update` for the binary swap (see Task 11), GitHub Actions.
+**Tech Stack:** Go 1.27.4, k3s v1.37.3+k3s1, Kueue v0.21.0, NVIDIA k8s-device-plugin v0.20.2, `crypto/mldsa` (ML-DSA-87), `github.com/creativeprojects/go-selfupdate/update` for the binary swap (see Task 11), GitHub Actions.
 
 **Spec:** The design doc, Project Scavengers (Claude Doc), sections Trust model, Network, Reclaim and Later releases. The hardware findings in `test/hardware/FINDINGS.md`. User decisions on 7 December 2026: k3s embedded as a binary in both `scav` and `scav-server`; clients update themselves; use a library for self-update where a sound one exists; ship NVIDIA's device plugin, applied by the server.
 
@@ -18,7 +18,7 @@
 - Extracted files: agent side under `/var/lib/scav/bin/<version>/`, server side under `<data_dir>/bin/<version>/`, mode 0755, owned by root, written to a temp name, fsynced, renamed. The hash is checked after every extract and at every start. A mismatch is an error, never a re-download.
 - The hook binary is `scav-hook`. The base spec runs it at `/var/lib/scav/bin/<version>/scav-hook`, written by join and rewritten by an update before the old version's directory is removed.
 - Version: `internal/version.Version`, set with `-ldflags "-X github.com/juanfont/scavengers/internal/version.Version=v0.1.0"`. Unset, it is `dev` plus the VCS revision as today's `buildVersion` does. The agent report, `scav version`, `scav-server version`, `/api/cli/config` and every update decision use it.
-- Signing: ed25519. The public key is `deploy/release/release.pub`, 32 bytes base64, embedded in every build. A signature is the raw 64-byte ed25519 signature over the file's bytes, base64, in `<file>.sig`. The private key is never in the repo; CI reads it from the secret `SCAV_RELEASE_KEY`.
+- Signing: ML-DSA-87 from `crypto/mldsa`, with context `scav-release-v1`. No ed25519 or other 256-bit curve anywhere in release signing. The public key is `deploy/release/release.pub`, the 2592-byte encoding, base64, embedded in every build. A signature is the raw 4627-byte ML-DSA-87 signature over the file's bytes, base64, in `<file>.sig`. The private key is the 32-byte seed, base64, never in the repo; CI reads it from the secret `SCAV_RELEASE_KEY` and rebuilds the key with `mldsa.NewPrivateKey(mldsa.MLDSA87(), seed)`.
 - Agent exit code 75 means "updated, start me again". The unit join installs restarts on it.
 - Unit file join installs at `/etc/systemd/system/scav-agent.service`: `KillMode=process`, `Restart=on-failure`, `RestartForceExitStatus=75`, `RestartSec=1`, `ExecStart=/opt/scav/bin/scav agent`, `WantedBy=multi-user.target`. Leave removes it.
 - Writing rules from AGENTS.md apply to all prose, comments, commit messages and CLI output.
@@ -192,7 +192,7 @@
 
 **Interfaces:**
 - Produces:
-  - `func Verify(pub ed25519.PublicKey, data, sig []byte) error`.
+  - `func Verify(pub *mldsa.PublicKey, data, sig []byte) error`, using `mldsa.Verify` with `&mldsa.Options{Context: "scav-release-v1"}`. Tests: a signature made with another context fails, a signature from another key fails, one flipped byte in data fails, a truncated signature fails.
   - `func Apply(exe string, data []byte) error`: replaces `exe` atomically and keeps the previous file as `exe.old` until the next start succeeds.
   - Dependency check first: `go get github.com/creativeprojects/go-selfupdate/update@latest`, then `git diff go.mod`. If any of the four pinned modules moved, drop it and implement `Apply` with a temp file, fsync, rename and `.old` in this package. Record which in the commit message.
   - The agent, when the answer carries an `Update` newer than `version.String()` and no reclaim is in flight: downloads, checks SHA-256 and signature, `Apply`s `/opt/scav/bin/scav`, extracts the new version's k3s and hook, rewrites the base spec to the new hook path, then exits 75. The next start prunes the old version directory once k3s is running. Any failure logs `update failed: <reason>`, keeps the running version and retries after 10 minutes.
@@ -223,9 +223,9 @@
 **Interfaces:**
 - Produces: on a `v*` tag, CI runs `just fetch`, `just release` with the tag as version, signs `scav` and `scav-server`, uploads both with their `.sig` and a `SHA256SUMS` to the GitHub release. A run without the secret fails before building.
 
-- [ ] **Step 1: Write the failing test** `TestSignVerifyRoundTrip` for `sign.go` with a generated key.
+- [ ] **Step 1: Write the failing test** `TestSignVerifyRoundTrip` for `sign.go` with a key from `mldsa.GenerateKey(mldsa.MLDSA87())`, checked with `update.Verify`.
 - [ ] **Step 2: Run** and see it fail.
-- [ ] **Step 3: Implement.** Generate the real key pair once, by hand, outside this plan; commit only `release.pub`.
+- [ ] **Step 3: Implement.** Generate the real key pair once, by hand, outside this plan, with a `go run ./deploy/release/sign.go -genkey` that prints the seed and writes `release.pub`; commit only `release.pub`.
 - [ ] **Step 4: Run** the test, and the workflow with `act` or on a test tag in a fork, and see it pass.
 - [ ] **Step 5: Commit** `ci: signed release builds`.
 
