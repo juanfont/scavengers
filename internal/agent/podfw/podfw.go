@@ -34,6 +34,10 @@ const (
 // ExitCode() 1 from a check means the rule is not there.
 type Runner interface {
 	Run(ctx context.Context, v6 bool, args ...string) error
+	// Restore applies input, a filter table in iptables-restore format,
+	// without flushing the rest. It is one transaction: a failure changes
+	// nothing.
+	Restore(ctx context.Context, v6 bool, input string) error
 }
 
 // Exec runs iptables and ip6tables on PATH.
@@ -48,6 +52,29 @@ func (Exec) Run(ctx context.Context, v6 bool, args ...string) error {
 		bin = "ip6tables"
 	}
 	out, err := exec.CommandContext(ctx, bin, append([]string{"-w", "5"}, args...)...).CombinedOutput()
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return &exitError{bin: bin, code: ee.ExitCode(), msg: strings.TrimSpace(string(out))}
+		}
+		return err
+	}
+	return nil
+}
+
+// Restore implements Runner with iptables-restore or ip6tables-restore,
+// --noflush so only the declared chain is replaced. It waits up to 5 s for
+// the xtables lock.
+func (Exec) Restore(ctx context.Context, v6 bool, input string) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	bin := "iptables-restore"
+	if v6 {
+		bin = "ip6tables-restore"
+	}
+	cmd := exec.CommandContext(ctx, bin, "--noflush", "-w", "5")
+	cmd.Stdin = strings.NewReader(input)
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
@@ -90,40 +117,56 @@ func v6Missing(err error) bool {
 	return true
 }
 
-func rule(chain string, args ...string) []string {
-	return append([]string{"-t", "filter", "-A", chain}, args...)
-}
-
-// rules is the chain's content, in order.
-func rules(v6 bool, podCIDR netip.Prefix, gateway netip.Addr) [][]string {
+// rules is the chain's content, in order. Everything that arrives from the
+// bridge is filtered, whatever source address it claims.
+func rules(v6 bool, gateway netip.Addr) []string {
 	if v6 {
-		return [][]string{
-			rule(Chain, "!", "-i", Bridge, "-j", "RETURN"),
-			rule(Chain, "-d", tailnetV6, "-j", "DROP"),
+		return []string{
+			"! -i " + Bridge + " -j RETURN",
+			"-d " + tailnetV6 + " -j DROP",
 		}
 	}
 	gw := gateway.String() + "/32"
-	return [][]string{
-		rule(Chain, "!", "-s", podCIDR.String(), "-j", "RETURN"),
-		rule(Chain, "-d", gw, "-p", "udp", "--dport", "53", "-j", "ACCEPT"),
-		rule(Chain, "-d", gw, "-p", "tcp", "--dport", "53", "-j", "ACCEPT"),
-		rule(Chain, "-d", tailnetV4, "-j", "DROP"),
+	return []string{
+		"! -i " + Bridge + " -j RETURN",
+		"-d " + gw + " -p udp --dport 53 -j ACCEPT",
+		"-d " + gw + " -p tcp --dport 53 -j ACCEPT",
+		"-d " + tailnetV4 + " -j DROP",
 		// Replies to the host's own connections to pods, such as probes.
-		rule(Chain, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"),
+		// RETURN, so later chains still see them.
+		"-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN",
 		// Anything left for the host itself. A forwarded packet is never
 		// for a local address, so this only meets INPUT.
-		rule(Chain, "-m", "addrtype", "--dst-type", "LOCAL", "-j", "DROP"),
+		"-m addrtype --dst-type LOCAL -j DROP",
 	}
 }
 
-// Install flushes and refills the chain and makes sure INPUT and FORWARD
-// each jump to it once. It is idempotent. podCIDR is the pod range and
-// gateway the bridge address, the range's first.
+// restoreInput is the filter table input that declares the chain, which
+// resets it, and fills it, in one transaction.
+func restoreInput(v6 bool, gateway netip.Addr) string {
+	var b strings.Builder
+	b.WriteString("*filter\n:" + Chain + " - [0:0]\n")
+	for _, r := range rules(v6, gateway) {
+		b.WriteString("-A " + Chain + " " + r + "\n")
+	}
+	b.WriteString("COMMIT\n")
+	return b.String()
+}
+
+// Install replaces the chain's content in one transaction, so pods are never
+// unfiltered while it changes and a failure leaves the old chain whole, then
+// makes sure INPUT and FORWARD each jump to it once. It is idempotent.
+// gateway is the bridge address, the pod range's first, and must be in
+// podCIDR. The rules match the bridge, not the range, so a pod cannot slip
+// past them with a forged source address.
 func Install(ctx context.Context, r Runner, podCIDR netip.Prefix, gateway netip.Addr) error {
-	if err := install(ctx, r, false, podCIDR, gateway); err != nil {
+	if !podCIDR.Contains(gateway) {
+		return fmt.Errorf("gateway %s is not in pod range %s", gateway, podCIDR)
+	}
+	if err := install(ctx, r, false, gateway); err != nil {
 		return fmt.Errorf("iptables: %w", err)
 	}
-	if err := install(ctx, r, true, podCIDR, gateway); err != nil {
+	if err := install(ctx, r, true, gateway); err != nil {
 		if v6Missing(err) {
 			return nil
 		}
@@ -132,17 +175,9 @@ func Install(ctx context.Context, r Runner, podCIDR netip.Prefix, gateway netip.
 	return nil
 }
 
-func install(ctx context.Context, r Runner, v6 bool, podCIDR netip.Prefix, gateway netip.Addr) error {
-	if err := r.Run(ctx, v6, "-t", "filter", "-N", Chain); err != nil && !exitCode1(err) {
-		return fmt.Errorf("creating chain %s: %w", Chain, err)
-	}
-	if err := r.Run(ctx, v6, "-t", "filter", "-F", Chain); err != nil {
-		return fmt.Errorf("flushing chain %s: %w", Chain, err)
-	}
-	for _, a := range rules(v6, podCIDR, gateway) {
-		if err := r.Run(ctx, v6, a...); err != nil {
-			return fmt.Errorf("adding a rule to %s: %w", Chain, err)
-		}
+func install(ctx context.Context, r Runner, v6 bool, gateway netip.Addr) error {
+	if err := r.Restore(ctx, v6, restoreInput(v6, gateway)); err != nil {
+		return fmt.Errorf("filling chain %s: %w", Chain, err)
 	}
 	for _, from := range []string{"INPUT", "FORWARD"} {
 		err := r.Run(ctx, v6, "-t", "filter", "-C", from, "-j", Chain)

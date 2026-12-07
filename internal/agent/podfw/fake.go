@@ -10,9 +10,12 @@ import (
 // followed by the arguments, and keeps a model of the chain and the jumps
 // so checks, inserts and deletes answer as iptables does.
 type Fake struct {
-	mu    sync.Mutex
-	err   error
-	calls []string
+	mu  sync.Mutex
+	err error
+	// restoreErr fails Restore only. A failed restore changes nothing.
+	restoreErr error
+	calls      []string
+	restores   []string
 	// chains and jumps are keyed by family and name.
 	chains map[string][]string
 	jumps  map[string]int
@@ -28,6 +31,45 @@ func (f *Fake) SetErr(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.err = err
+}
+
+// SetRestoreErr makes every later Restore fail with err, or work again if it
+// is nil. The chain stays as it was, as with iptables-restore.
+func (f *Fake) SetRestoreErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.restoreErr = err
+}
+
+// Restores returns the input of every Restore that was tried, in order.
+func (f *Fake) Restores() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.restores...)
+}
+
+// Restore implements Runner. It reads the filter table input the package
+// writes: a chain line resets the chain and each -A line adds a rule to it.
+func (f *Fake) Restore(_ context.Context, v6 bool, in string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	k := fam(v6)
+	f.calls = append(f.calls, k+" restore")
+	f.restores = append(f.restores, in)
+	if f.err != nil {
+		return f.err
+	}
+	if f.restoreErr != nil {
+		return f.restoreErr
+	}
+	var rules []string
+	for _, l := range strings.Split(in, "\n") {
+		if r, ok := strings.CutPrefix(l, "-A "+Chain+" "); ok {
+			rules = append(rules, r)
+		}
+	}
+	f.chains[k] = rules
+	return nil
 }
 
 // Calls returns every call made.

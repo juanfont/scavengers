@@ -745,7 +745,7 @@ func TestPodFWInstalledBeforeLending(t *testing.T) {
 	if len(rep.Holds) != 0 {
 		t.Errorf("holds %v", rep.Holds)
 	}
-	want := "! -s 10.40.1.0/24 -j RETURN"
+	want := "! -i cni0 -j RETURN"
 	if r := fw.Rules(false); len(r) == 0 || r[0] != want {
 		t.Errorf("rules %q, want %q first", r, want)
 	}
@@ -798,7 +798,12 @@ func TestPodFWHoldFromEarlierRunClears(t *testing.T) {
 	nodes(t)
 	f := newFixture(t)
 	f.joined()
+	fw := podfw.NewFake()
+	f.cfg.PodFW = fw
 	f.persist(state.PodFW)
 	f.run()
 	f.waitPhase(state.Lending)
+	if !fw.HasChain(false) {
+		t.Error("the pod firewall was never installed")
+	}
 }

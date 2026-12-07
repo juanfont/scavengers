@@ -304,9 +304,11 @@ func Run(ctx context.Context, c Config) error {
 		wg.Go(func() { nriplugin.NewPlugin(g, c.Exempt).Run(ctx, c.NRISocket) })
 	}
 
-	// (7) A joined machine: the tailnet node and the forwarder, the DNAT
-	// rule, then the k3s agent. The gate waits for the first DNAT check,
-	// up to about 20 s if iptables hangs, which only keeps it shut longer.
+	// (7) A joined machine: the pod firewall, the tailnet node and the
+	// forwarder, the DNAT rule, then the k3s agent. The gate waits for the
+	// first pod firewall install and DNAT check, up to about 50 s if
+	// iptables hangs, which only keeps it shut longer. A failed pod firewall
+	// install saves the podfw hold before the gate can open, and retries.
 	// Nothing else here holds it up, and k3s may start before the gate
 	// opens: the hook refuses tenants until then. The reporter starts with
 	// them; a reclaim before this point reports nothing. Run stops it all

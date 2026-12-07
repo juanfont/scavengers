@@ -20,30 +20,39 @@ func TestInstallArguments(t *testing.T) {
 	if err := Install(context.Background(), f, cidr, gw); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{
-		"v4 -t filter -N SCAV-PODS",
-		"v4 -t filter -F SCAV-PODS",
-		"v4 -t filter -A SCAV-PODS ! -s 10.40.3.0/24 -j RETURN",
-		"v4 -t filter -A SCAV-PODS -d 10.40.3.1/32 -p udp --dport 53 -j ACCEPT",
-		"v4 -t filter -A SCAV-PODS -d 10.40.3.1/32 -p tcp --dport 53 -j ACCEPT",
-		"v4 -t filter -A SCAV-PODS -d 100.64.0.0/10 -j DROP",
-		"v4 -t filter -A SCAV-PODS -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
-		"v4 -t filter -A SCAV-PODS -m addrtype --dst-type LOCAL -j DROP",
+	wantCalls := []string{
+		"v4 restore",
 		"v4 -t filter -C INPUT -j SCAV-PODS",
 		"v4 -t filter -I INPUT 1 -j SCAV-PODS",
 		"v4 -t filter -C FORWARD -j SCAV-PODS",
 		"v4 -t filter -I FORWARD 1 -j SCAV-PODS",
-		"v6 -t filter -N SCAV-PODS",
-		"v6 -t filter -F SCAV-PODS",
-		"v6 -t filter -A SCAV-PODS ! -i cni0 -j RETURN",
-		"v6 -t filter -A SCAV-PODS -d fd7a:115c:a1e0::/48 -j DROP",
+		"v6 restore",
 		"v6 -t filter -C INPUT -j SCAV-PODS",
 		"v6 -t filter -I INPUT 1 -j SCAV-PODS",
 		"v6 -t filter -C FORWARD -j SCAV-PODS",
 		"v6 -t filter -I FORWARD 1 -j SCAV-PODS",
 	}
-	if got := f.Calls(); !slices.Equal(got, want) {
-		t.Errorf("calls:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	if got := f.Calls(); !slices.Equal(got, wantCalls) {
+		t.Errorf("calls:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(wantCalls, "\n"))
+	}
+	wantRestore := []string{
+		"*filter\n" +
+			":SCAV-PODS - [0:0]\n" +
+			"-A SCAV-PODS ! -i cni0 -j RETURN\n" +
+			"-A SCAV-PODS -d 10.40.3.1/32 -p udp --dport 53 -j ACCEPT\n" +
+			"-A SCAV-PODS -d 10.40.3.1/32 -p tcp --dport 53 -j ACCEPT\n" +
+			"-A SCAV-PODS -d 100.64.0.0/10 -j DROP\n" +
+			"-A SCAV-PODS -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN\n" +
+			"-A SCAV-PODS -m addrtype --dst-type LOCAL -j DROP\n" +
+			"COMMIT\n",
+		"*filter\n" +
+			":SCAV-PODS - [0:0]\n" +
+			"-A SCAV-PODS ! -i cni0 -j RETURN\n" +
+			"-A SCAV-PODS -d fd7a:115c:a1e0::/48 -j DROP\n" +
+			"COMMIT\n",
+	}
+	if got := f.Restores(); !slices.Equal(got, wantRestore) {
+		t.Errorf("restore input:\n%q\nwant:\n%q", got, wantRestore)
 	}
 }
 
@@ -69,6 +78,28 @@ func TestInstallIdempotent(t *testing.T) {
 	}
 }
 
+// TestRestoreFailureKeepsChain checks a failed restore leaves the earlier
+// chain as it was, adds no jump, and is an error.
+func TestRestoreFailureKeepsChain(t *testing.T) {
+	f := NewFake()
+	ctx := context.Background()
+	if err := Install(ctx, f, cidr, gw); err != nil {
+		t.Fatal(err)
+	}
+	before := f.Rules(false)
+	f.SetRestoreErr(errors.New("restore broke"))
+	other := netip.MustParsePrefix("10.41.0.0/24")
+	if err := Install(ctx, f, other, netip.MustParseAddr("10.41.0.1")); err == nil {
+		t.Fatal("install succeeded with a failing restore")
+	}
+	if got := f.Rules(false); !slices.Equal(got, before) {
+		t.Errorf("chain changed by a failed restore: %q, was %q", got, before)
+	}
+	if f.Jumps(false, "INPUT") != 1 {
+		t.Errorf("jumps changed: %d", f.Jumps(false, "INPUT"))
+	}
+}
+
 func TestInstallFailure(t *testing.T) {
 	f := NewFake()
 	f.SetErr(errors.New("boom"))
@@ -88,6 +119,13 @@ func (r failV6) Run(ctx context.Context, v6 bool, a ...string) error {
 		return r.err
 	}
 	return r.Fake.Run(ctx, v6, a...)
+}
+
+func (r failV6) Restore(ctx context.Context, v6 bool, in string) error {
+	if v6 {
+		return r.err
+	}
+	return r.Fake.Restore(ctx, v6, in)
 }
 
 func TestInstallNoIP6tablesIsDone(t *testing.T) {
@@ -134,5 +172,15 @@ func TestRemove(t *testing.T) {
 	}
 	if err := Remove(ctx, f); err != nil {
 		t.Fatalf("second remove: %v", err)
+	}
+}
+
+func TestInstallGatewayOutsideRange(t *testing.T) {
+	f := NewFake()
+	if err := Install(context.Background(), f, cidr, netip.MustParseAddr("10.40.4.1")); err == nil {
+		t.Fatal("install accepted a gateway outside the pod range")
+	}
+	if len(f.Calls()) != 0 {
+		t.Errorf("calls %q", f.Calls())
 	}
 }
