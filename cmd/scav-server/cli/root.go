@@ -31,4 +31,5 @@ func init() {
 	rootCmd.AddCommand(holdCmd)
 	rootCmd.AddCommand(releaseCmd)
 	rootCmd.AddCommand(k3sCmd)
+	rootCmd.AddCommand(versionCmd)
 }

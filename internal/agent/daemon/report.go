@@ -9,16 +9,15 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"runtime/debug"
 	"slices"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/juanfont/scavengers/internal/agent/report"
 	"github.com/juanfont/scavengers/internal/agent/runtime"
 	"github.com/juanfont/scavengers/internal/agent/state"
 	"github.com/juanfont/scavengers/internal/joinproto"
+	"github.com/juanfont/scavengers/internal/version"
 )
 
 // maxAnswer bounds the server's answer to a report.
@@ -77,7 +76,7 @@ func (d *daemon) snapshot(nodeName string) joinproto.Report {
 		Phase:    string(d.m.Phase(d.reclaiming.Load())),
 		Holds:    holds,
 		GPUs:     gpus,
-		Version:  buildVersion(),
+		Version:  version.String(),
 	}
 }
 
@@ -116,22 +115,3 @@ func podRefs(cs []runtime.Container) []joinproto.PodRef {
 	}
 	return out
 }
-
-// buildVersion is the agent's module version, or its VCS revision for a
-// development build.
-var buildVersion = sync.OnceValue(func() string {
-	bi, ok := debug.ReadBuildInfo()
-	if !ok {
-		return "unknown"
-	}
-	v := bi.Main.Version
-	if v != "" && v != "(devel)" {
-		return v
-	}
-	for _, s := range bi.Settings {
-		if s.Key == "vcs.revision" {
-			return "devel-" + s.Value
-		}
-	}
-	return "devel"
-})

@@ -4,6 +4,7 @@
 //	scav hook                   the OCI createRuntime hook, state on stdin
 //	scav join --server URL      join a cluster, as root
 //	scav leave                  leave it and remove what join wrote, as root
+//	scav version                print the version
 //	scav status|pause|resume|reclaim --wait|exec -- CMD|release
 //	                            owner commands
 package main
@@ -30,6 +31,7 @@ import (
 	"github.com/juanfont/scavengers/internal/agent/proc"
 	"github.com/juanfont/scavengers/internal/agent/runtime"
 	"github.com/juanfont/scavengers/internal/cli"
+	"github.com/juanfont/scavengers/internal/version"
 )
 
 const (
@@ -45,6 +47,9 @@ func main() {
 			os.Exit(runAgent(os.Args[2:]))
 		case "hook":
 			os.Exit(runHook())
+		case "version":
+			fmt.Println(version.String())
+			return
 		}
 	}
 	cli.OpenGPU = func() (gpu.GPU, func(), error) {
