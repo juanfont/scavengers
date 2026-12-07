@@ -4,14 +4,17 @@ These run the real `scav` binary on one k3s node in Docker, with the fake
 GPU (`--gpu=fake-mirror`), and check acceptance tests 1 to 7 of the agent.
 The server tests (`server_test.go`) run `scav-server` and `scav join` on
 their own k3s nodes. The controller tests (`controller_test.go`) use the same
-nodes, with Kueue, to check quota, taints, holds and reconcile. The images come from a local directory when
+nodes, with Kueue, to check quota, taints, holds and reconcile. The admission
+tests (`admission_test.go`) log a user in through a fake identity provider and
+check the API proxy, scav run, the admission rules and the authorization
+webhook on the same nodes. The images come from a local directory when
 `SCAV_IT_IMAGES` is set, and from the registries when it is not.
 
 ## In CI
 
 `.github/workflows/ci.yml` runs build, vet, unit tests and the frontend on
-every push. `.github/workflows/integration.yml` runs the agent, server and
-controller suites on pull requests, nightly at 03:17 UTC and on demand. It sets no
+every push. `.github/workflows/integration.yml` runs the agent, server,
+controller and admission suites on pull requests, nightly at 03:17 UTC and on demand. It sets no
 `SCAV_IT_IMAGES`, so the nodes pull their images, and it downloads the
 stock tailnet binaries with pinned checksums into `SCAV_IT_NETBIN`. On
 failure it uploads the container logs. The GPU acceptance tests are not in
@@ -44,8 +47,8 @@ SCAV_IT_IMAGES=/path/to/images SCAV_IT_NETBIN=/path/to/netbin \
   go test -tags integration -v -timeout 60m ./test/integration/
 ```
 
-Without Docker the tests skip. The suite takes about 15
-to 20 minutes. It builds scav and scav-server with `CGO_ENABLED=0`, since
+Without Docker the tests skip. The suite takes about 20
+to 30 minutes. It builds scav, scav-server and fakeidp with `CGO_ENABLED=0`, since
 the k3s image has no libc, starts a node called `scav-it-node` and the
 `scav-it-*` containers of the server tests, and removes them at the end. Set
 `SCAV_IT_KEEP=1` to keep them for a look around:
@@ -75,12 +78,19 @@ docker exec scav-it-node /opt/scav/bin/scav status
 They run in order on one topology and each needs the ones before it:
 
 - `scav-it-srv` runs k3s server with the plan's flags and `scav-server
-  serve`. The portal serves HTTPS with a CA the harness makes. Headscale
+  serve`. Before k3s starts, `scav-server k3s authz-config` writes the API
+  server's authorization config, so the webhook is in front of Node and RBAC
+  in every suite. The portal serves HTTPS with a CA the harness makes. Headscale
   serves plain HTTP on 8080 and DERP on 8444 through
   `HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR`. The server node's own pods use
   a bridge on 10.39.255.0/24, outside the pool the server hands out.
-- `scav-it-oidc` serves the OIDC discovery document the portal needs to
-  start, inside the server's network namespace.
+- `scav-it-oidc` runs `fakeidp` (`test/integration/fakeidp`), the identity
+  provider of the portal, the proxy and the CLI, at
+  `http://scav-it-oidc:9999` on `scav-it-wan`. It approves every device code
+  at once for the user set with `/admin/next?email=..&groups=..`, signs ID
+  tokens that live two minutes, rotates refresh tokens and counts them at
+  `/admin/stats`. It also answers any DNS A query with 192.0.2.53. It is
+  test-only.
 - `scav-it-agent` is the machine. It runs its own kernel `tailscaled` on the
   donor's tailnet, then `scav join --ca /ca.pem` and `scav agent`, which
   starts the k3s agent. It drops every TCP connection to the server except
@@ -89,7 +99,8 @@ They run in order on one topology and each needs the ones before it:
 - `scav-it-donorhs` and `scav-it-donorpeer` are the donor's own tailnet.
 - Kueue runs on `scav-it-srv`, from `deploy/kueue/kueue-v0.21.0.yaml`. The
   harness waits until its webhook admits a LocalQueue before scav-server
-  starts. The server's config has teams `team-a` and `team-b` and classes
+  starts. The server's config has teams `team-a` and `team-b`, for the
+  identity provider groups `eng-team-a` and `eng-team-b`, and classes
   `rtx4090-24g` and `fake-1g`.
 
 ## The controller tests
@@ -106,6 +117,20 @@ the `cni0` bridge and the island's address leases. The harness removes
 nothing itself. Leave keeps `state.json`, and the server tests join the
 machine again as a new node.
 The donor's Tailscale is recorded before the controller tests join.
+
+## The admission tests
+
+They use the controller tests' machine and run in order. `scav-it-client`
+is a user's machine on `scav-it-wan`, from the k3s image, with `kubectl`
+and `scav` and the portal's CA. The first test logs `alice@example.org` in
+with `scav login --device`. Everything the user does then goes through the
+portal's API proxy, since `scav-it-srv` keeps 6443 off the network.
+
+`TestWebhookDownFailsSafe` takes the webhook down with an nftables rule on
+`scav-it-srv` that refuses connections to its port. Stopping scav-server
+would take its tailnet node too, and with it the machine's only path to the
+API server. `TestRetiredNodeRefused` retires the machine and then makes it
+leave, so a controller test after it joins the machine afresh.
 
 Logs are in `/var/log/scav-server.log` on the server and
 `/var/log/scav-agent.log` on the machine.

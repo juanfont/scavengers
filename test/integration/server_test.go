@@ -725,8 +725,8 @@ func TestRetiredReconnect(t *testing.T) {
 	tp.waitTailnetExpired(t)
 
 	// Should the old kubelet reach the API server some other way, its
-	// credentials still work, and it registers its Node again. The server
-	// deletes it and never labels it.
+	// certificate is still valid, but the authorization webhook refuses a
+	// retired node, so it cannot register its Node again.
 	for _, f := range []string{"client-kubelet.crt", "client-kubelet.key"} {
 		b, err := AgentExec("cat", "/var/lib/rancher/k3s/agent/"+f)
 		must(t, err)
@@ -734,24 +734,19 @@ func TestRetiredReconnect(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	nodeYAML := fmt.Sprintf("apiVersion: v1\nkind: Node\nmetadata: {name: %s}\n", tp.nodeName)
-	if _, err := run(strings.NewReader(nodeYAML), "docker", "exec", "-i", srvName, "sh", "-c",
+	// create --raw skips discovery and validation, which the webhook refuses
+	// too, so the refusal of the create itself shows.
+	nodeBody := fmt.Sprintf(`{"apiVersion":"v1","kind":"Node","metadata":{"name":%q}}`, tp.nodeName)
+	out, err := run(strings.NewReader(nodeBody), "docker", "exec", "-i", srvName, "sh", "-c",
 		`printf 'apiVersion: v1\nkind: Config\n' > /tmp/empty.kubeconfig
 kubectl --kubeconfig /tmp/empty.kubeconfig --server https://127.0.0.1:6443 --insecure-skip-tls-verify \
-  --client-certificate /tmp/client-kubelet.crt --client-key /tmp/client-kubelet.key create -f -`); err != nil {
-		t.Fatalf("registering the node with the old kubelet's credentials: %v", err)
+  --client-certificate /tmp/client-kubelet.crt --client-key /tmp/client-kubelet.key create --raw /api/v1/nodes -f -`)
+	if err == nil || !strings.Contains(err.Error(), "scav: node "+tp.nodeName+" is retired") {
+		t.Fatalf("registering the node with the old kubelet's credentials: %v %s, want the webhook's refusal", err, out)
 	}
-	start = time.Now()
-	if err := waitFor(30*time.Second, 500*time.Millisecond, func() bool {
-		n, ok := getNode(t, tp.nodeName)
-		if ok && len(scavLabels(n)) != 0 {
-			t.Fatalf("the retired install's node got labels %v", scavLabels(n))
-		}
-		return !ok
-	}); err != nil {
-		t.Fatalf("node %s registered again by the old kubelet was not deleted", tp.nodeName)
+	if _, ok := getNode(t, tp.nodeName); ok {
+		t.Fatalf("node %s is back after the old kubelet's refused registration", tp.nodeName)
 	}
-	t.Logf("node registered again by the old kubelet deleted after %v", time.Since(start).Round(time.Millisecond))
 }
 
 func TestOwnTailscaleUntouched(t *testing.T) {

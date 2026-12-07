@@ -135,6 +135,13 @@ func setup() (skip string, err error) {
 	if out, err := build.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("build unixget: %v\n%s", err, out)
 	}
+	logf("building fakeidp without cgo")
+	build = exec.Command("go", "build", "-o", filepath.Join(suite.dir, "bin", "fakeidp"), "./test/integration/fakeidp")
+	build.Dir = root
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("build fakeidp: %v\n%s", err, out)
+	}
 	return "", nil
 }
 
@@ -741,8 +748,10 @@ func percentile(d []time.Duration, p float64) time.Duration {
 // it with scav join while running its own Tailscale on another tailnet.
 //
 //	scav-it-srv        k3s server with the server flags, scav-server serve
-//	scav-it-oidc       busybox httpd in scav-it-srv's network namespace,
-//	                   serving the OIDC discovery document the portal reads
+//	scav-it-oidc       the fake identity provider, test/integration/fakeidp,
+//	                   on scav-it-wan
+//	scav-it-client     a user's machine with kubectl and scav, on scav-it-wan,
+//	                   started by the admission tests
 //	scav-it-agent      k3s image, the donor's kernel tailscaled, scav join
 //	                   and scav agent, which runs the k3s agent
 //	scav-it-donorhs    the donor's own Headscale, stock binary
@@ -763,6 +772,7 @@ const (
 	donorHSName   = "scav-it-donorhs"
 	donorPeerName = "scav-it-donorpeer"
 	probeName     = "scav-it-probe"
+	clientName    = "scav-it-client"
 	wanNet        = "scav-it-wan"
 	donorNet      = "scav-it-donor"
 
@@ -772,7 +782,7 @@ const (
 	// opens for DERP. Production serves both on one TLS port.
 	controlPort = 8080
 	derpPort    = 8444
-	oidcAddr    = "127.0.0.1:9999"
+	oidcPort    = 9999
 
 	// serverPodCIDR is the server node's own pod range. The server hands
 	// agents /24s from 10.40.0.0/13 and kube-controller-manager allocates
@@ -810,7 +820,8 @@ sed -e 's/ / +/g' -e 's/^/+/' /sys/fs/cgroup/cgroup.controllers > /sys/fs/cgroup
 // srvInit is PID 1 of the server. The API server's virtual address lives on a
 // dummy interface, as in spike/net, the firewall from README.md keeps the
 // API server's ports to loopback and cni0, and the server node gets a bridge
-// on serverPodCIDR, since no CNI comes with flannel off.
+// on serverPodCIDR, since no CNI comes with flannel off. The API server reads
+// its authorization config at start, so scav-server writes it first.
 const srvInit = cgroupInit + `ip link add scav-vip type dummy
 ip addr add 198.18.0.1/32 dev scav-vip
 ip link set scav-vip up
@@ -830,7 +841,8 @@ cat > /etc/cni/net.d/10-island.conflist <<JSON
   "ipam":{"type":"host-local","ranges":[[{"subnet":"` + serverPodCIDR + `"}]],"routes":[{"dst":"0.0.0.0/0"}]}},
  {"type":"portmap","capabilities":{"portMappings":true}}]}
 JSON
-/bin/k3s server "$@" > /var/log/k3s.log 2>&1 &
+authz=$(` + serverBin + ` k3s authz-config --dir /var/lib/scav-server/authz) || exit 1
+/bin/k3s server "$@" "$authz" > /var/log/k3s.log 2>&1 &
 echo $! > ` + k3sPIDFile + `
 while :; do sleep 1; done`
 
@@ -976,7 +988,7 @@ func teardownServer() {
 	if os.Getenv("SCAV_IT_KEEP") != "" {
 		return
 	}
-	for _, c := range []string{probeName, agentName, donorPeerName, donorHSName, oidcName, srvName} {
+	for _, c := range []string{clientName, probeName, agentName, donorPeerName, donorHSName, oidcName, srvName} {
 		_ = exec.Command("docker", "rm", "-f", c).Run()
 	}
 	for _, n := range []string{wanNet, donorNet} {
@@ -993,7 +1005,7 @@ func (t *Topology) write(rel, content string, mode os.FileMode) error {
 }
 
 func (t *Topology) start(netbin string) error {
-	for _, c := range []string{probeName, agentName, donorPeerName, donorHSName, oidcName, srvName} {
+	for _, c := range []string{clientName, probeName, agentName, donorPeerName, donorHSName, oidcName, srvName} {
 		_ = exec.Command("docker", "rm", "-f", c).Run()
 	}
 	for _, n := range []string{wanNet, donorNet} {
@@ -1011,11 +1023,19 @@ func (t *Topology) start(netbin string) error {
 	return t.startAgentMachine(netbin)
 }
 
+// issuer is the fake identity provider's issuer. The portal, the proxy and
+// the CLI all reach it by this one name.
+var issuer = fmt.Sprintf("http://%s:%d", oidcName, oidcPort)
+
+// idpGroupA and idpGroupB are the identity provider groups of team-a and
+// team-b.
+const (
+	idpGroupA = "eng-team-a"
+	idpGroupB = "eng-team-b"
+)
+
 func (t *Topology) startServer() error {
-	issuer := "http://" + oidcAddr
 	files := map[string]string{
-		"oidc/.well-known/openid-configuration": fmt.Sprintf(`{"issuer":%q,"authorization_endpoint":%q,"token_endpoint":%q,"jwks_uri":%q}`,
-			issuer, issuer+"/auth", issuer+"/token", issuer+"/keys"),
 		"etc/config.yml": fmt.Sprintf(`listen_addr: "0.0.0.0:%[1]d"
 advertise_url: "https://%[2]s:%[1]d"
 classes: [rtx4090-24g, fake-1g]
@@ -1024,7 +1044,9 @@ slots:
   fake-1g: {cpu: "1", memory: 1Gi}
 teams:
   - name: team-a
+    group: %[5]s
   - name: team-b
+    group: %[6]s
 database:
   path: /var/lib/scav-server/scav.db
 session:
@@ -1050,7 +1072,7 @@ k3s:
   kubeconfig: /etc/rancher/k3s/k3s.yaml
   api_upstream: "127.0.0.1:6443"
   runtime_handler: runc
-`, portalPort, srvName, issuer, controlPort),
+`, portalPort, srvName, issuer, controlPort, idpGroupA, idpGroupB),
 	}
 	for rel, c := range files {
 		if err := t.write(rel, c, 0o644); err != nil {
@@ -1081,9 +1103,9 @@ k3s:
 	if err := writeTLS(filepath.Join(t.dir, "tls"), srvName, t.srvIP); err != nil {
 		return err
 	}
-	if out, err := exec.Command("docker", "run", "-d", "--name", oidcName, "--network", "container:"+srvName,
-		"-v", filepath.Join(t.dir, "oidc")+":/www:ro", "busybox:1.37",
-		"httpd", "-f", "-p", oidcAddr, "-h", "/www").CombinedOutput(); err != nil {
+	if out, err := exec.Command("docker", "run", "-d", "--name", oidcName, "--hostname", oidcName, "--network", wanNet,
+		"-v", filepath.Join(suite.dir, "bin")+":/opt/scav/bin:ro", "busybox:1.37",
+		"/opt/scav/bin/fakeidp", "-issuer", issuer, "-listen", ":"+strconv.Itoa(oidcPort)).CombinedOutput(); err != nil {
 		return fmt.Errorf("docker run %s: %v\n%s", oidcName, err, out)
 	}
 
