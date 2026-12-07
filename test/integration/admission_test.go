@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -454,6 +455,24 @@ func TestProxyCannotImpersonateSystem(t *testing.T) {
 	}
 }
 
+// tailnetDrops is the packet count of the agent's pod firewall rule that
+// drops tenant traffic to the IPv4 tailnet range.
+func tailnetDrops(t *testing.T) int64 {
+	t.Helper()
+	out, err := AgentExec("iptables", "-t", "filter", "-L", "SCAV-PODS", "-v", "-x", "-n")
+	must(t, err)
+	for _, l := range strings.Split(out, "\n") {
+		f := strings.Fields(l)
+		if len(f) > 2 && f[2] == "DROP" && slices.Contains(f, "100.64.0.0/10") {
+			n, err := strconv.ParseInt(f[0], 10, 64)
+			must(t, err)
+			return n
+		}
+	}
+	t.Fatalf("no tailnet DROP rule in SCAV-PODS:\n%s", out)
+	return 0
+}
+
 func TestPodsOffTailnet(t *testing.T) {
 	tp := beginAdmission(t)
 	ensureLogin(t)
@@ -464,6 +483,17 @@ func TestPodsOffTailnet(t *testing.T) {
 		return ClientKubectl(append([]string{"-n", "team-a", "exec", "job/" + job, "--"}, args...)...)
 	}
 
+	// The harness opens egress to 0.0.0.0/0, so the pod reaches the fake IdP
+	// on scav-it-wan. The tailnet is all that is left out.
+	idpURL := fmt.Sprintf("http://%s:%d/.well-known/openid-configuration", oidcName, oidcPort)
+	if err := waitFor(30*time.Second, time.Second, func() bool {
+		out, err := podExec("wget", "-q", "-T", "3", "-O-", idpURL)
+		return err == nil && strings.Contains(out, issuer)
+	}); err != nil {
+		out, err := podExec("wget", "-q", "-T", "3", "-O-", idpURL)
+		t.Fatalf("positive control: the pod cannot reach the fake IdP through its egress CIDR: %v %s", err, out)
+	}
+
 	for i := range 3 {
 		// The machine reaches the peer and exec works, so a failed fetch is
 		// the pod's containment.
@@ -471,8 +501,14 @@ func TestPodsOffTailnet(t *testing.T) {
 		if _, err := podExec("true"); err != nil {
 			t.Fatalf("attempt %d: exec into the pod fails: %v", i+1, err)
 		}
+		before := tailnetDrops(t)
 		if out, err := podExec("wget", "-q", "-T", "3", "-O-", "http://"+tp.peerIP+":8000/"); err == nil {
 			t.Fatalf("attempt %d: the pod reached the donor peer %s: %q", i+1, tp.peerIP, out)
+		}
+		// The NetworkPolicy leaves the tailnet out of the egress CIDR too.
+		// The agent's own firewall dropping it shows that layer holds alone.
+		if after := tailnetDrops(t); after <= before {
+			t.Fatalf("attempt %d: the pod firewall dropped nothing to the tailnet (%d then %d)", i+1, before, after)
 		}
 	}
 
@@ -493,21 +529,8 @@ func TestPodsOffTailnet(t *testing.T) {
 		out, _ := podExec("nslookup", srvName)
 		t.Fatalf("the pod cannot resolve %s through the gateway, want %s:\n%s", srvName, tp.srvIP, out)
 	}
-
-	// The fake IdP answers DNS. The machine gets an answer from it, the pod
-	// does not.
-	ip, err := run(nil, "docker", "inspect", "-f", "{{(index .NetworkSettings.Networks \""+wanNet+"\").IPAddress}}", oidcName)
-	must(t, err)
-	ip = strings.TrimSpace(ip)
-	if out, err := AgentExec("nslookup", srvName, ip); err != nil || !strings.Contains(out, "192.0.2.53") {
-		t.Fatalf("positive control: the machine gets no answer from the DNS server at %s: %v %s", ip, err, out)
-	}
-	start := time.Now()
-	out, err := podExec("nslookup", srvName, ip)
-	if err == nil || strings.Contains(out, "192.0.2.53") || !strings.Contains(out+err.Error(), "no servers could be reached") {
-		t.Fatalf("DNS straight to %s from the pod: %v %q, want no answer", ip, err, out)
-	}
-	t.Logf("DNS straight to %s from the pod got no answer after %v: %v", ip, time.Since(start).Round(time.Millisecond), err)
+	// Port 53 to an egress CIDR is the operator's choice, so a query sent
+	// straight to an outside address is not checked here.
 }
 
 // webhookDown makes the authorization webhook refuse connections, as when
@@ -594,18 +617,23 @@ func TestWebhookDownFailsSafe(t *testing.T) {
 	}
 
 	// The proxy's identity can do nothing, under names not in the decision
-	// cache. An impersonation is Forbidden, and any other request fails on
-	// the webhook it cannot reach.
-	for _, args := range [][]string{
-		{"--as=oidc:down@example.org", "--as-group=scav:team-a", "get", "pods", "-n", "team-a"},
-		{"get", "pods", "-n", "team-a"},
-		{"auth", "whoami"},
+	// cache. An impersonation is Forbidden. Any other request fails on the
+	// webhook it cannot reach, as the Deny failure policy has it.
+	refused := fmt.Sprintf("127.0.0.1:%d: connect: connection refused", webhookPort)
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--as=oidc:down@example.org", "--as-group=scav:team-a", "get", "--raw", "/api/v1/namespaces/team-a/pods"},
+			`User "system:serviceaccount:kube-system:scav-proxy" cannot impersonate resource "users"`},
+		{[]string{"get", "pods", "-n", "team-a"}, refused},
+		{[]string{"auth", "whoami"}, refused},
 	} {
-		out, err := proxyKubectl(t, args...)
-		if err == nil || !strings.Contains(err.Error(), "orbidden") && !strings.Contains(err.Error(), fmt.Sprintf("127.0.0.1:%d: connect: connection refused", webhookPort)) {
-			t.Fatalf("the proxy's identity with the webhook down, %v: %v %s, want a refusal", args, err, out)
+		out, err := proxyKubectl(t, c.args...)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Fatalf("the proxy's identity with the webhook down, %v: %v %s, want %q", c.args, err, out, c.want)
 		}
-		t.Logf("the proxy's identity with the webhook down, %v: refused", args)
+		t.Logf("the proxy's identity with the webhook down, %v: %s", c.args, c.want)
 	}
 	out, err := ClientKubectl("get", "pods", "-n", "team-a")
 	if err == nil {

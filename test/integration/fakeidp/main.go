@@ -1,20 +1,16 @@
 // Command fakeidp is the identity provider of the integration tests. It
 // approves every device code at once for the user the test chose with
 // /admin/next, signs RS256 ID tokens that live two minutes, rotates refresh
-// tokens and serves discovery and JWKS. It also answers every DNS A query
-// with 192.0.2.53, so a test can tell a DNS server it reaches from one it
-// does not. It is test-only.
+// tokens and serves discovery and JWKS. It is test-only.
 package main
 
 import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"flag"
 	"log"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -53,7 +49,6 @@ type idp struct {
 func main() {
 	listen := flag.String("listen", ":9999", "HTTP address")
 	issuer := flag.String("issuer", "", "issuer URL")
-	dnsAddr := flag.String("dns", ":53", "UDP address of the DNS responder, empty for none")
 	lifetime := flag.Duration("lifetime", 2*time.Minute, "ID token lifetime")
 	flag.Parse()
 	if *issuer == "" {
@@ -71,9 +66,6 @@ func main() {
 	p := &idp{issuer: strings.TrimRight(*issuer, "/"), lifetime: *lifetime, key: key, signer: signer,
 		devices: map[string]user{}, refresh: map[string]grant{}}
 
-	if *dnsAddr != "" {
-		go serveDNS(*dnsAddr)
-	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/openid-configuration", p.discovery)
 	mux.HandleFunc("GET /keys", p.keys)
@@ -253,47 +245,4 @@ func (p *idp) idToken(u user, client string) (string, error) {
 	}
 	extra := map[string]any{"email": u.Email, "email_verified": true, "groups": u.Groups}
 	return jwt.Signed(p.signer).Claims(std).Claims(extra).Serialize()
-}
-
-// serveDNS answers every A query with 192.0.2.53 and other queries with no
-// answer.
-func serveDNS(addr string) {
-	pc, err := net.ListenPacket("udp", addr)
-	if err != nil {
-		log.Fatalf("dns: %v", err)
-	}
-	buf := make([]byte, 512)
-	for {
-		n, from, err := pc.ReadFrom(buf)
-		if err != nil {
-			log.Fatalf("dns: %v", err)
-		}
-		if resp := dnsAnswer(buf[:n]); resp != nil {
-			log.Printf("dns: query from %s", from)
-			_, _ = pc.WriteTo(resp, from)
-		}
-	}
-}
-
-func dnsAnswer(q []byte) []byte {
-	if len(q) < 12 || binary.BigEndian.Uint16(q[4:6]) != 1 {
-		return nil
-	}
-	i := 12
-	for i < len(q) && q[i] != 0 {
-		i += int(q[i]) + 1
-	}
-	if i+5 > len(q) {
-		return nil
-	}
-	end := i + 5
-	qtype := binary.BigEndian.Uint16(q[i+1 : i+3])
-	resp := make([]byte, 0, end+16)
-	resp = append(resp, q[0], q[1], 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0)
-	resp = append(resp, q[12:end]...)
-	if qtype == 1 {
-		binary.BigEndian.PutUint16(resp[6:8], 1)
-		resp = append(resp, 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 53)
-	}
-	return resp
 }

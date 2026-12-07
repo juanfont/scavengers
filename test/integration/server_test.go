@@ -344,7 +344,7 @@ spec:
 	// The server set the pod range after the node registered. Network policy
 	// must still hold on it. A pod in a namespace with no policy reaches the
 	// donor's tailnet, as spike/net found, and the tenant pod does not under
-	// the controller's default deny.
+	// the controller's policies, whose egress CIDR leaves the tailnet out.
 	must(t, SrvKubectlApply(fmt.Sprintf(`apiVersion: v1
 kind: Pod
 metadata: {name: openprobe, namespace: default}
@@ -379,7 +379,7 @@ spec:
 			t.Fatalf("attempt %d: exec into the pod fails, so a refused fetch proves nothing: %v", i+1, err)
 		}
 		if err := podFetch(tenantNS, tenantPod, "http://"+tp.peerIP+":8000/"); err == nil {
-			t.Fatalf("attempt %d: the pod reached the donor peer under default deny", i+1)
+			t.Fatalf("attempt %d: the pod reached the donor peer under the tenant policies", i+1)
 		}
 	}
 
@@ -684,6 +684,7 @@ func TestRetiredReconnect(t *testing.T) {
 	}
 	mark, err := AgentLogMark(t.Name())
 	must(t, err)
+	srvLines := serverLogLines(t)
 	start := time.Now()
 	must(t, StartJoinedAgent())
 	defer func() {
@@ -707,7 +708,8 @@ func TestRetiredReconnect(t *testing.T) {
 
 	// The old install has its node key, its k3s config and k3s's client
 	// certificates. Its tailnet node is expired, so it never reaches the API
-	// server, and the Node stays gone.
+	// server, and the Node stays gone. The webhook would keep the Node out
+	// too, so the API server must not have seen the old kubelet at all.
 	seen := false
 	for time.Since(start) < 90*time.Second {
 		if n, ok := getNode(t, tp.nodeName); ok {
@@ -722,6 +724,27 @@ func TestRetiredReconnect(t *testing.T) {
 		t.Fatalf("node %s is back 90 s after the retired install started again", tp.nodeName)
 	}
 	t.Logf("retired install running 90 s, node seen: %v", seen)
+	user := "system:node:" + tp.nodeName
+	for _, l := range strings.Split(serverLogAfter(srvLines), "\n") {
+		if strings.Contains(l, "Request denied") && strings.Contains(l, user) {
+			t.Fatalf("the old kubelet reached the API server, the webhook refused it: %s", l)
+		}
+	}
+	var k3sLines []string
+	for _, l := range strings.Split(AgentLogSinceMark(mark), "\n") {
+		if strings.Contains(l, "k3s: ") {
+			k3sLines = append(k3sLines, l)
+		}
+	}
+	k3sLog := strings.Join(k3sLines, "\n")
+	if strings.Contains(k3sLog, "is retired") || strings.Contains(k3sLog, "forbidden") || strings.Contains(k3sLog, "Forbidden") {
+		t.Fatalf("the old kubelet got answers from the API server:\n%s", k3sLog)
+	}
+	failed := regexp.MustCompile(`(?i)timeout|timed out|refused|EOF|unreachable|reset by peer|no route`)
+	if !failed.MatchString(k3sLog) {
+		t.Fatalf("the old k3s agent logged no failure to reach the API server:\n%s", k3sLog)
+	}
+	t.Logf("the old k3s agent's first failure to reach the API server: %s", firstLine(k3sLog, failed))
 	tp.waitTailnetExpired(t)
 
 	// Should the old kubelet reach the API server some other way, its
@@ -747,6 +770,16 @@ kubectl --kubeconfig /tmp/empty.kubeconfig --server https://127.0.0.1:6443 --ins
 	if _, ok := getNode(t, tp.nodeName); ok {
 		t.Fatalf("node %s is back after the old kubelet's refused registration", tp.nodeName)
 	}
+}
+
+// firstLine is the first line of s that re matches.
+func firstLine(s string, re *regexp.Regexp) string {
+	for _, l := range strings.Split(s, "\n") {
+		if re.MatchString(l) {
+			return l
+		}
+	}
+	return ""
 }
 
 func TestOwnTailscaleUntouched(t *testing.T) {

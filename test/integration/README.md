@@ -89,8 +89,7 @@ They run in order on one topology and each needs the ones before it:
   `http://scav-it-oidc:9999` on `scav-it-wan`. It approves every device code
   at once for the user set with `/admin/next?email=..&groups=..`, signs ID
   tokens that live two minutes, rotates refresh tokens and counts them at
-  `/admin/stats`. It also answers any DNS A query with 192.0.2.53. It is
-  test-only.
+  `/admin/stats`. It is test-only.
 - `scav-it-agent` is the machine. It runs its own kernel `tailscaled` on the
   donor's tailnet, then `scav join --ca /ca.pem` and `scav agent`, which
   starts the k3s agent. It drops every TCP connection to the server except
@@ -100,8 +99,9 @@ They run in order on one topology and each needs the ones before it:
 - Kueue runs on `scav-it-srv`, from `deploy/kueue/kueue-v0.21.0.yaml`. The
   harness waits until its webhook admits a LocalQueue before scav-server
   starts. The server's config has teams `team-a` and `team-b`, for the
-  identity provider groups `eng-team-a` and `eng-team-b`, and classes
-  `rtx4090-24g` and `fake-1g`.
+  identity provider groups `eng-team-a` and `eng-team-b`, classes
+  `rtx4090-24g` and `fake-1g`, and tenant egress to `0.0.0.0/0`, so the
+  tailnet is the only range a tenant pod is kept from besides the host.
 
 ## The controller tests
 

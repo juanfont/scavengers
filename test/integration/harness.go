@@ -1067,6 +1067,8 @@ tailnet:
   listen_addr: "0.0.0.0:%[4]d"
   data_dir: /var/lib/scav-server/tailnet
   stun_addr: "0.0.0.0:3478"
+tenant:
+  egress_cidrs: ["0.0.0.0/0"]
 k3s:
   binary: /bin/k3s
   kubeconfig: /etc/rancher/k3s/k3s.yaml
