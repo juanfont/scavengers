@@ -230,6 +230,8 @@ tenant:
 
 With none listed a Job has no internet. The tailnet ranges `100.64.0.0/10` and `fd7a:115c:a1e0::/48` are always left out, so a listed range that touches them loses that part. A range wholly inside them is ignored and logged. Ephemeral storage is not part of Kueue quota, so the Job rules only require a limit.
 
+A wide range such as `0.0.0.0/0` also opens the donor's LAN to tenant pods, as only the tailnet ranges and the host itself stay blocked.
+
 Pods use the host's own resolvers through the agent, so a name that resolves on the machine, such as a MagicDNS or VPN name, resolves for tenants too. Whether that should stay is an open question.
 
 On each machine:
