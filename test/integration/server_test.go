@@ -784,7 +784,7 @@ spec:
 		t.Fatalf("the borrower never started before the update:\n%s", desc)
 	}
 
-	out, _, err := ScavServer("machine", "update", tp.machineID)
+	out, _, err := ScavServer("machine", "update", tp.machineID, "--agent-release", serverRelease)
 	must(t, err)
 	if want := "machine " + tp.machineID + " will update to " + newVersion + "\n"; out != want {
 		t.Fatalf("machine update said %q, want %q", out, want)

@@ -5,15 +5,16 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/juanfont/scavengers/internal/server/agentapi"
 	"github.com/juanfont/scavengers/internal/server/database"
 	"github.com/juanfont/scavengers/internal/server/enrol"
 	"github.com/juanfont/scavengers/internal/server/types"
-	"github.com/juanfont/scavengers/internal/version"
 	"github.com/spf13/cobra"
 )
 
 var updateFlags struct {
-	all bool
+	all          bool
+	agentRelease string
 }
 
 var machineUpdateCmd = &cobra.Command{
@@ -22,32 +23,42 @@ var machineUpdateCmd = &cobra.Command{
 	Long: "Ask a machine, or with --all every machine, to run the scav this server\n" +
 		"carries, which is this build's version. Each agent fetches it on its next\n" +
 		"report, checks its signature and starts again on it. An agent that runs\n" +
-		"that version or a newer one already is left alone.",
+		"that version or a newer one already is left alone. A build that carries\n" +
+		"no signed scav of its own version refuses.",
 	Args: cobra.MaximumNArgs(1),
 	RunE: runMachineUpdate,
 }
 
 func init() {
 	machineUpdateCmd.Flags().BoolVar(&updateFlags.all, "all", false, "Every machine that is not retired")
+	machineUpdateCmd.Flags().StringVar(&updateFlags.agentRelease, "agent-release", "", "The scav serve was given with --agent-release. For tests only")
+	machineUpdateCmd.Flags().MarkHidden("agent-release")
 	machineCmd.AddCommand(machineUpdateCmd)
 }
 
 func runMachineUpdate(cmd *cobra.Command, args []string) error {
-	all := updateFlags.all
+	all, file := updateFlags.all, updateFlags.agentRelease
 	// Flags keep their value between runs in one process, as in tests.
-	updateFlags.all = false
+	updateFlags.all, updateFlags.agentRelease = false, ""
 	switch {
 	case all && len(args) == 1:
 		return errors.New("give a machine id or --all, not both")
 	case !all && len(args) == 0:
 		return errors.New("update needs a machine id or --all")
 	}
+	rel, err := agentapi.CarriedRelease(file)
+	if err != nil {
+		return err
+	}
+	if rel == nil {
+		return errors.New("this server carries no signed scav to update to")
+	}
 	db, _, err := openMachineDB()
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	v := version.String()
+	v := rel.Version
 	if all {
 		n, err := updateMachines(cmd.Context(), db, "", v)
 		if err != nil {

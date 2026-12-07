@@ -36,9 +36,10 @@ func NewRelease(ver string, data, sig []byte) (*Release, error) {
 }
 
 // CarriedRelease is the scav this build carries, or file and file.sig in
-// its place when file is set, which is for tests. Either is served as this
-// server's own version. It is nil when there is none, and agents are then
-// never asked to update.
+// its place when file is set, which is for tests. Its version is read from
+// the carried bytes, and it is offered only when that is this server's own
+// version. It is nil when there is none, and agents are then never asked to
+// update.
 func CarriedRelease(file string) (*Release, error) {
 	if file != "" {
 		log.Warn().Str("file", file).Msg("Serving agents the scav in this file and its .sig instead of the one this build carries. --agent-release is for tests only")
@@ -50,7 +51,7 @@ func CarriedRelease(file string) (*Release, error) {
 		if err != nil {
 			return nil, err
 		}
-		return NewRelease(version.String(), data, sig)
+		return carried(data, sig)
 	}
 	f, ok := bundle.Scav()
 	if !ok {
@@ -60,5 +61,21 @@ func CarriedRelease(file string) (*Release, error) {
 		log.Warn().Msg("This build carries scav without a signature, agents are not updated")
 		return nil, nil
 	}
-	return NewRelease(f.Version, f.Data, []byte(bundle.ScavSig))
+	return carried(f.Data, []byte(bundle.ScavSig))
+}
+
+// carried is the release of data and sig, or nil, logged, when the version
+// built into data is not this server's.
+func carried(data, sig []byte) (*Release, error) {
+	own := version.String()
+	built, err := update.EmbeddedVersion(data)
+	if err != nil {
+		log.Warn().Err(err).Str("server", own).Msg("The carried scav has no version it was built with, so it is not offered")
+		return nil, nil
+	}
+	if built != own {
+		log.Warn().Str("scav", built).Str("server", own).Msg("The carried scav is not this server's version, so it is not offered")
+		return nil, nil
+	}
+	return NewRelease(built, data, sig)
 }

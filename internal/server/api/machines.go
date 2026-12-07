@@ -15,7 +15,6 @@ import (
 	"github.com/juanfont/scavengers/internal/server/controller"
 	"github.com/juanfont/scavengers/internal/server/enrol"
 	"github.com/juanfont/scavengers/internal/server/types"
-	"github.com/juanfont/scavengers/internal/version"
 )
 
 const (
@@ -207,16 +206,25 @@ func (a *App) setAdminHold(w http.ResponseWriter, r *http.Request, note string, 
 	writeJSON(w, http.StatusOK, m)
 }
 
+// noRelease is the refusal of an update when the server carries no signed
+// scav.
+const noRelease = "this server carries no signed scav to update to"
+
 // UpdateMachineHandler serves POST /api/machines/{id}/update for an admin in
 // admin mode. The machine's agent updates to the scav this server carries,
-// this build's version, on its next report.
+// this build's version, on its next report. With no signed scav carried it
+// is refused.
 func (a *App) UpdateMachineHandler(w http.ResponseWriter, r *http.Request) {
 	if !a.inAdminMode(r) {
 		http.Error(w, "admin mode required", http.StatusForbidden)
 		return
 	}
+	if a.release == nil {
+		http.Error(w, noRelease, http.StatusConflict)
+		return
+	}
 	machineID := mux.Vars(r)["id"]
-	v := version.String()
+	v := a.release.Version
 	err := a.enrol.SetDesiredVersion(r.Context(), machineID, v)
 	if errors.Is(err, enrol.ErrNotFound) {
 		http.Error(w, "no such machine", http.StatusNotFound)
@@ -245,7 +253,11 @@ func (a *App) UpdateAllMachinesHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "admin mode required", http.StatusForbidden)
 		return
 	}
-	v := version.String()
+	if a.release == nil {
+		http.Error(w, noRelease, http.StatusConflict)
+		return
+	}
+	v := a.release.Version
 	n, err := a.enrol.SetDesiredVersionAll(r.Context(), v)
 	if err != nil {
 		a.logger.Error().Err(err).Msg("Setting the version every machine runs")

@@ -20,7 +20,10 @@ import (
 	"github.com/juanfont/scavengers/internal/joinproto"
 	"github.com/juanfont/scavengers/internal/server/enrol"
 	"github.com/juanfont/scavengers/internal/update"
+	"github.com/juanfont/scavengers/internal/update/updatetest"
 	"github.com/juanfont/scavengers/internal/version"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 )
 
 type fakeStore map[string]enrol.Incarnation
@@ -792,27 +795,74 @@ func TestNewReleaseChecksSignature(t *testing.T) {
 }
 
 func TestCarriedReleaseFromFile(t *testing.T) {
-	rel := testRelease(t)
-	p := filepath.Join(t.TempDir(), "scav")
+	old := version.Version
+	t.Cleanup(func() { version.Version = old })
+	version.Version = "v0.2.0"
+	k, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatal(err)
+	}
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	must(os.WriteFile(p, rel.Data, 0o755))
-	must(os.WriteFile(p+".sig", rel.Sig, 0o644))
+	write := func(data []byte) (string, []byte) {
+		t.Helper()
+		sig, err := k.Sign(nil, data, &mldsa.Options{Context: update.Context})
+		must(err)
+		sigFile := []byte(base64.StdEncoding.EncodeToString(sig) + "\n")
+		p := filepath.Join(t.TempDir(), "scav")
+		must(os.WriteFile(p, data, 0o755))
+		must(os.WriteFile(p+".sig", sigFile, 0o644))
+		return p, sigFile
+	}
+
+	data := updatetest.Scav(t, "v0.2.0")
+	p, sigFile := write(data)
 	got, err := CarriedRelease(p)
 	must(err)
-	if got.Version != version.String() || got.SHA256 != rel.SHA256 || string(got.Sig) != string(rel.Sig) {
-		t.Fatalf("release %s %s", got.Version, got.SHA256)
+	sum := sha256.Sum256(data)
+	if got == nil || got.Version != "v0.2.0" || got.SHA256 != hex.EncodeToString(sum[:]) || string(got.Sig) != string(sigFile) {
+		t.Fatalf("release %v", got != nil)
 	}
 	must(os.Remove(p + ".sig"))
 	if _, err := CarriedRelease(p); err == nil {
 		t.Fatal("a release without its .sig was served")
 	}
+
+	// The version is read from the carried bytes. One that is not the
+	// server's own, or that has none, is not offered.
+	for name, data := range map[string][]byte{
+		"older":        updatetest.Scav(t, "v0.1.0"),
+		"no version":   updatetest.Scav(t, ""),
+		"not a binary": []byte("scav v0.2.0"),
+	} {
+		logs := captureLog(t)
+		p, _ := write(data)
+		if got, err := CarriedRelease(p); got != nil || err != nil {
+			t.Errorf("%s: CarriedRelease offers %v, %v, want none", name, got != nil, err)
+		}
+		if !strings.Contains(logs.String(), "not offered") {
+			t.Errorf("%s: log lacks why:\n%s", name, logs.String())
+		}
+	}
+
 	// A build without the release tags carries none.
 	if got, err := CarriedRelease(""); got != nil || err != nil {
 		t.Fatalf("CarriedRelease() = %v, %v", got, err)
 	}
+}
+
+// captureLog sends the global logger to a buffer for the test, at every
+// level. An imported package raises the global level to error.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	old, level := log.Logger, zerolog.GlobalLevel()
+	log.Logger = zerolog.New(&buf)
+	zerolog.SetGlobalLevel(zerolog.DebugLevel)
+	t.Cleanup(func() { log.Logger = old; zerolog.SetGlobalLevel(level) })
+	return &buf
 }

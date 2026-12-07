@@ -1,13 +1,16 @@
 package api
 
 import (
+	"crypto/mldsa"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/juanfont/scavengers/internal/server/agentapi"
 	"github.com/juanfont/scavengers/internal/server/controller"
-	"github.com/juanfont/scavengers/internal/version"
 )
 
 type listedJSON struct {
@@ -137,7 +140,7 @@ func TestUpdateEndpoints(t *testing.T) {
 	b := e.createMachine(t, owner, "rtx4090-24g").Machine.ID
 	one := "/api/machines/" + a + "/update"
 	all := "/api/machines/update"
-	v := version.String()
+	const v = "v0.2.0"
 
 	for _, path := range []string{one, all} {
 		if rec := e.do(t, http.MethodPost, path, nil, nil, ""); rec.Code != http.StatusUnauthorized {
@@ -149,9 +152,6 @@ func TestUpdateEndpoints(t *testing.T) {
 			}
 		}
 	}
-	if rec := e.do(t, http.MethodPost, "/api/machines/nosuchid/update", nil, adminOn, ""); rec.Code != http.StatusNotFound {
-		t.Fatalf("unknown machine update = %d", rec.Code)
-	}
 	desired := func(id string) string {
 		m, err := e.app.enrol.Machine(t.Context(), id)
 		if err != nil {
@@ -161,6 +161,25 @@ func TestUpdateEndpoints(t *testing.T) {
 	}
 	if desired(a) != "" {
 		t.Fatal("refused update asked for a version")
+	}
+
+	// With no signed scav carried there is nothing to update to.
+	for _, path := range []string{one, all} {
+		rec := e.do(t, http.MethodPost, path, nil, adminOn, "")
+		if rec.Code != http.StatusConflict || strings.TrimSpace(rec.Body.String()) != "this server carries no signed scav to update to" {
+			t.Fatalf("%s with nothing carried = %d %q", path, rec.Code, rec.Body.String())
+		}
+	}
+	if desired(a) != "" || desired(b) != "" {
+		t.Fatal("an update with nothing carried asked for a version")
+	}
+	rel, err := agentapi.NewRelease(v, []byte("scav "+v), testSig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.app.SetRelease(rel)
+	if rec := e.do(t, http.MethodPost, "/api/machines/nosuchid/update", nil, adminOn, ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown machine update = %d", rec.Code)
 	}
 
 	rec := e.do(t, http.MethodPost, one, nil, adminOn, "")
@@ -181,4 +200,11 @@ func TestUpdateEndpoints(t *testing.T) {
 	if desired(b) != v {
 		t.Fatalf("after update all %q", desired(b))
 	}
+}
+
+// testSig is a .sig file of the right size. The server serves it without
+// checking it, agents check it.
+func testSig(t *testing.T) []byte {
+	t.Helper()
+	return []byte(base64.StdEncoding.EncodeToString(make([]byte, mldsa.MLDSA87().SignatureSize())) + "\n")
 }
