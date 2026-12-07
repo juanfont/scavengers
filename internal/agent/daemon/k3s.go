@@ -14,12 +14,14 @@ import (
 	"time"
 
 	"github.com/juanfont/scavengers/internal/agent/join"
+	"github.com/juanfont/scavengers/internal/agent/state"
 	"github.com/juanfont/scavengers/internal/extract"
 )
 
 // carried extracts the scav-hook this build carries, and its k3s unless K3s
 // is set, then checks the hook the base spec runs is there. Extracting checks
 // the hash of a file already there. Any error means k3s must not start.
+// Once K3s is set it is not changed again.
 func (c *Config) carried() error {
 	if c.HookFile != nil {
 		if _, err := extract.Install(c.BinDir, *c.HookFile); err != nil {
@@ -40,7 +42,36 @@ func (c *Config) carried() error {
 	if info, err := os.Stat(hook); err != nil || !info.Mode().IsRegular() {
 		return fmt.Errorf("hook %s missing, refusing to start k3s", hook)
 	}
-	log.Printf("k3s %s, hook %s", c.K3s, hook)
+	return nil
+}
+
+// checkCarried runs carried on c and holds the machine while it fails, so
+// the machine never lends while k3s cannot start. Success clears the hook
+// hold and no other. failing says whether the last check failed, so each
+// failure is logged once.
+func (d *daemon) checkCarried(c *Config, failing bool) error {
+	err := c.carried()
+	if err != nil {
+		if !failing {
+			log.Printf("%v, holding the machine, checking again every %s", err, c.DNATInterval)
+		}
+		if !d.held(state.Hook) {
+			if herr := d.m.SetHold(state.Hook, err.Error()); herr != nil {
+				log.Printf("hook: hold: %v", herr)
+			}
+		}
+		return err
+	}
+	if failing {
+		log.Printf("hook in place, k3s %s", c.K3s)
+	}
+	if d.held(state.Hook) {
+		if err := d.m.ClearHold(state.Hook); err != nil {
+			log.Printf("hook: clear hold: %v", err)
+			return err
+		}
+		log.Printf("hook: hold cleared")
+	}
 	return nil
 }
 

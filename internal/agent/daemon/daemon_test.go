@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -818,49 +819,88 @@ func carried(name, version, data string) *bundle.File {
 }
 
 // TestAgentRefusesMissingHook checks a joined agent never starts k3s while
-// the hook the base spec runs is missing, or the spec cannot be read.
+// the hook the base spec runs is missing, or the spec or a carried file is
+// bad. The agent stays up and holds the machine, reclaim still works, and
+// k3s starts once the hook is there.
 func TestAgentRefusesMissingHook(t *testing.T) {
 	for _, c := range []struct {
 		name string
-		set  func(f *fixture) string
+		// set breaks the setup and returns what the hold note says and a
+		// function that mends it.
+		set func(t *testing.T, f *fixture) (string, func())
 	}{
-		{"hook missing", func(f *fixture) string {
-			missing := filepath.Join(t.TempDir(), "scav-hook")
-			f.cfg.BaseSpec = writeSpec(t, missing)
-			return "hook " + missing + " missing, refusing to start k3s"
+		{"hook missing", func(t *testing.T, f *fixture) (string, func()) {
+			hook := filepath.Join(t.TempDir(), "scav-hook")
+			f.cfg.BaseSpec = writeSpec(t, hook)
+			return "hook " + hook + " missing, refusing to start k3s", func() {
+				must(t, os.WriteFile(hook, []byte("#!/bin/sh\n"), 0o755))
+			}
 		}},
-		{"spec missing", func(f *fixture) string {
+		{"spec missing", func(t *testing.T, f *fixture) (string, func()) {
+			hook := filepath.Join(t.TempDir(), "scav-hook")
+			must(t, os.WriteFile(hook, []byte("#!/bin/sh\n"), 0o755))
+			spec := writeSpec(t, hook)
 			f.cfg.BaseSpec = filepath.Join(t.TempDir(), "base-spec.json")
-			return "refusing to start k3s"
+			return "refusing to start k3s", func() { must(t, os.Rename(spec, f.cfg.BaseSpec)) }
 		}},
-		{"spec without hook", func(f *fixture) string {
+		{"spec without hook", func(t *testing.T, f *fixture) (string, func()) {
+			hook := filepath.Join(t.TempDir(), "scav-hook")
+			must(t, os.WriteFile(hook, []byte("#!/bin/sh\n"), 0o755))
+			spec := writeSpec(t, hook)
 			f.cfg.BaseSpec = filepath.Join(t.TempDir(), "base-spec.json")
 			must(t, os.WriteFile(f.cfg.BaseSpec, []byte(`{"hooks":{}}`), 0o644))
-			return "refusing to start k3s"
+			return "refusing to start k3s", func() { must(t, os.Rename(spec, f.cfg.BaseSpec)) }
 		}},
-		{"carried hook tampered", func(f *fixture) string {
+		{"carried hook tampered", func(t *testing.T, f *fixture) (string, func()) {
 			f.cfg.BinDir = t.TempDir()
 			f.cfg.HookFile = carried("scav-hook", "v0.1.0", "hook")
 			hook := filepath.Join(f.cfg.BinDir, "v0.1.0", "scav-hook")
 			must(t, os.MkdirAll(filepath.Dir(hook), 0o755))
 			must(t, os.WriteFile(hook, []byte("evil"), 0o755))
 			f.cfg.BaseSpec = writeSpec(t, hook)
-			return "refusing to start k3s"
+			return "refusing to start k3s", func() { must(t, os.WriteFile(hook, []byte("hook"), 0o755)) }
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			nodes(t)
 			f := newFixture(t)
 			_, record := f.joined()
-			want := c.set(f)
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			err := Run(ctx, f.cfg)
-			if err == nil || !strings.Contains(err.Error(), want) {
-				t.Fatalf("Run = %v, want %q", err, want)
+			note, mend := c.set(t, f)
+			f.cfg.Cooldown = 50 * time.Millisecond
+			f.rt.add(tenantID)
+			stop := f.run()
+
+			rep := f.waitPhase(state.Quarantined)
+			if !strings.Contains(fmt.Sprint(rep.Holds), string(state.Hook)) {
+				t.Fatalf("holds %v, want %s", rep.Holds, state.Hook)
 			}
+			st, err := state.Load(f.cfg.StatePath)
+			must(t, err)
+			if h, ok := st.Holds[state.Hook]; !ok || !strings.Contains(h.Note, note) {
+				t.Fatalf("hook hold %+v, want a note with %q", st.Holds, note)
+			}
+			// Several checks pass and k3s stays down.
+			time.Sleep(10 * f.cfg.DNATInterval)
 			if _, err := os.Stat(record); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("k3s ran: %v", err)
+			}
+			// The owner's commands still work.
+			if rep := f.do(api.OpReclaim); !rep.OK {
+				t.Fatalf("reclaim = %+v", rep)
+			}
+			if !slices.Contains(f.rt.stopped(), tenantID) {
+				t.Fatal("tenant not stopped by reclaim")
+			}
+			f.do(api.OpRelease)
+
+			mend()
+			eventually(t, "k3s once the hook is there", func() bool {
+				b, _ := os.ReadFile(record)
+				return strings.Contains(string(b), "agent --config")
+			})
+			f.waitPhase(state.Lending)
+			if err := stop(); err != nil {
+				t.Fatalf("Run = %v", err)
 			}
 		})
 	}

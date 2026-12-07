@@ -1418,6 +1418,7 @@ func TestLeaveClearsServerState(t *testing.T) {
 			state.Admin: {Since: since, Note: "maintenance"},
 			state.PodFW: {Since: since, Note: "iptables broke"},
 			state.PodNS: {Since: since, Note: "bind failed"},
+			state.Hook:  {Since: since, Note: "hook missing"},
 			state.Owner: {Since: since, Note: "reclaim"},
 			state.Pause: {Since: since},
 		},
@@ -1441,6 +1442,9 @@ func TestLeaveClearsServerState(t *testing.T) {
 	}
 	if _, ok := st.Holds[state.PodNS]; ok {
 		t.Fatalf("podns hold kept: %+v", st.Holds)
+	}
+	if _, ok := st.Holds[state.Hook]; ok {
+		t.Fatalf("hook hold kept: %+v", st.Holds)
 	}
 	for _, r := range []state.Reason{state.Owner, state.Pause} {
 		if _, ok := st.Holds[r]; !ok {

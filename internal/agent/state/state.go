@@ -26,6 +26,7 @@ const (
 	UnknownState     Reason = "unknown-state"
 	PodFW            Reason = "podfw"
 	PodNS            Reason = "podns"
+	Hook             Reason = "hook"
 )
 
 // Hold records one reason the machine is not lent.

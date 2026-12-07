@@ -56,8 +56,8 @@ func loadJoin(path string) (join.State, bool) {
 // joined is what a machine that has joined runs beside the gate: the
 // tailnet node, the forwarder to the API server, the DNAT rule that sends
 // the API server's virtual address to the forwarder, and the k3s agent.
-// None of it touches holds or reclaim; a failure here is logged and
-// retried, never fatal. The gate opens only after the first check, so a
+// None of it touches reclaim, and only ready touches a hold; a failure here
+// is logged and retried, never fatal. The gate opens only after the first check, so a
 // slow iptables delays it, by up to about 20 s, and never opens it early.
 type joined struct {
 	cfg  Config
@@ -84,13 +84,21 @@ type joined struct {
 	repDone chan struct{}
 	// listenFailing and ruleFailing log a failure once until it clears.
 	listenFailing, ruleFailing bool
+	// ready checks the hook and the carried files at every check, setting
+	// cfg.K3s, and holds the machine while they fail. k3s starts only once
+	// it passes. readyFailing is whether the last check failed.
+	ready        func(c *Config, failing bool) error
+	readyFailing bool
+	// k3s is the binary the supervisor runs, cfg.K3s when it started.
+	k3s string
 }
 
 // startJoined starts the node and makes a first try at the forwarder, the
 // rule and k3s, in that order. Run calls it before Machine.Start, so the
 // gate waits for this first try. run retries what failed and keeps the rule
 // in place.
-func startJoined(ctx context.Context, c Config, st join.State, snapshot func(nodeName string) joinproto.Report) *joined {
+func startJoined(ctx context.Context, c Config, st join.State, snapshot func(nodeName string) joinproto.Report,
+	ready func(c *Config, failing bool) error) *joined {
 	log.Printf("joined: as %s, control %s, API server at %s over the tailnet", st.NodeName, st.ControlURL, st.ServerTailnetIP)
 	n := startNode(context.Background(), tailnet.Config{
 		Dir:        c.TailnetDir,
@@ -98,16 +106,19 @@ func startJoined(ctx context.Context, c Config, st join.State, snapshot func(nod
 		ControlURL: st.ControlURL,
 		AuthKey:    st.TailnetKey,
 	})
-	j := &joined{
-		cfg:  c,
-		node: n,
+	var j *joined
+	j = &joined{
+		cfg:   c,
+		ready: ready,
+		node:  n,
 		fwd: &tailnet.Forwarder{
 			Dial:   n.Dial,
 			Target: net.JoinHostPort(st.ServerTailnetIP, "6443"),
 		},
 		sup: &supervisor{
+			// k3s is set before the supervisor starts.
 			cmd: func(context.Context) *exec.Cmd {
-				return exec.Command(c.K3s, "agent", "--config", c.K3sConfig)
+				return exec.Command(j.k3s, "agent", "--config", c.K3sConfig)
 			},
 			min:        k3sBackoffMin,
 			max:        k3sBackoffMax,
@@ -199,8 +210,14 @@ func (j *joined) check(ctx context.Context) {
 		j.ruleOK, j.ruleFailing = true, false
 	}
 
-	if j.listening.Load() && j.ruleOK && !j.k3sStarted {
+	// Checked every time, so a hook that goes missing holds the machine
+	// even with k3s running.
+	hookOK := j.ready(&j.cfg, j.readyFailing) == nil
+	j.readyFailing = !hookOK
+
+	if j.listening.Load() && j.ruleOK && hookOK && !j.k3sStarted {
 		j.k3sStarted = true
+		j.k3s = j.cfg.K3s
 		log.Printf("joined: starting %s agent --config %s", j.cfg.K3s, j.cfg.K3sConfig)
 		go func() {
 			defer close(j.k3sDone)

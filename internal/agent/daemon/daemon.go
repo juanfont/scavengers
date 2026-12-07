@@ -131,7 +131,8 @@ type Config struct {
 	// nil in a build without the release tag. A joined machine extracts
 	// them into BinDir, default bin next to StatePath, at every start.
 	// BaseSpec is the base spec join wrote, default join.BaseSpecPath. k3s
-	// never starts while the hook it runs is missing.
+	// never starts while the hook it runs is missing; the machine is held
+	// meanwhile.
 	K3sFile, HookFile *bundle.File
 	BinDir, BaseSpec  string
 
@@ -298,14 +299,6 @@ func Run(ctx context.Context, c Config) error {
 		log.Printf("startup: machine is %s, killing leftover tenants", p)
 		d.reclaimLocking()
 	}
-	// A joined machine runs k3s, so the binaries it carries and the hook
-	// the base spec runs must be in place first.
-	if isJoined {
-		if err := c.carried(); err != nil {
-			return err
-		}
-		d.cfg = c
-	}
 
 	// (4) and (5) The sockets, hook first.
 	hookL, err := listen(c.HookSocket, 0o600, "")
@@ -353,7 +346,7 @@ func Run(ctx context.Context, c Config) error {
 	if isJoined {
 		wg.Go(d.startPodFW(jst))
 		wg.Go(d.startPodNS(jst))
-		j := startJoined(ctx, c, jst, d.snapshot)
+		j := startJoined(ctx, c, jst, d.snapshot, d.checkCarried)
 		var answers <-chan joinproto.ReportAnswer
 		if j.rep != nil {
 			d.reporter.Store(j.rep)

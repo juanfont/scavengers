@@ -269,7 +269,7 @@ Add `--ca ca.pem` when the portal's certificate comes from a private CA. It cove
 
 A release `scav` carries k3s and the gate hook, `scav-hook`. Join extracts both into `/var/lib/scav/bin/<version>/`, points the base runtime spec at that hook, copies `scav` to `/opt/scav/bin/scav` and installs `/etc/systemd/system/scav-agent.service`. A build without the `release` tag carries neither, so give join `--hook` and `--k3s`, and the agent `--k3s`. `scav version --bundle` lists what a build carries. Build it with cgo so it has NVML.
 
-Join also writes the machine's identity, the containerd drop-in, the island CNI config and the k3s agent config. Then start the agent with `systemctl enable --now scav-agent`. It supervises k3s, and refuses to start while the hook the base runtime spec runs is missing. Start it within 10 minutes of `scav join`: that is how long k3s's bootstrap token lasts. If it lapses, run `scav leave`, get a new join token and join again.
+Join also writes the machine's identity, the containerd drop-in, the island CNI config and the k3s agent config. Then start the agent with `systemctl enable --now scav-agent`. It supervises k3s. While the hook the base runtime spec runs is missing it does not start k3s and holds the machine with the `hook` hold, and it starts k3s once the hook is there. Start it within 10 minutes of `scav join`: that is how long k3s's bootstrap token lasts. If it lapses, run `scav leave`, get a new join token and join again.
 
 The node registers with the `scav.dev/pending` NoSchedule taint and without tenant labels, so no pod runs on it. An admin approves it in the portal, or on the server:
 
