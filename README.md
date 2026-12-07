@@ -66,7 +66,7 @@ go test -race ./...
 cd web && npm test
 ```
 
-The integration suite runs the real binaries on k3s in Docker with a fake GPU, covering 7 agent, 7 controller, 9 server, and 7 admission tests in about 20 to 30 minutes. See [test/integration/README.md](test/integration/README.md) for prerequisites and air-gapped image setup:
+The integration suites run the real binaries on k3s in Docker with a fake GPU. See [test/integration/README.md](test/integration/README.md) for prerequisites and air-gapped image setup:
 
 ```sh
 SCAV_IT_IMAGES=/path/to/images go test -tags integration -timeout 60m ./test/integration/

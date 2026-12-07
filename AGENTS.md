@@ -32,7 +32,7 @@ cd web && npm ci && npm run build && npm test
 
 `web/dist/.gitkeep` must survive `npm run build`.
 
-Integration tests run the real binaries on k3s in Docker and take 20 to 30 minutes. Set `SCAV_IT_IMAGES` for an air-gapped host, otherwise nodes pull images from registries, see `test/integration/README.md`. All four suites must stay green, 7 agent tests, 7 controller tests, 9 server tests, and 7 admission tests. CI runs unit and frontend tests on every push, and the integration suites on pull requests and nightly. Real-GPU tests live under `test/hardware/` and don't run in CI.
+Integration tests run the real binaries on k3s in Docker. Set `SCAV_IT_IMAGES` for an air-gapped host, otherwise nodes pull images from registries, see `test/integration/README.md`. All four suites must stay green, 7 agent tests, 7 controller tests, 9 server tests, and 7 admission tests. CI runs unit and frontend tests on every push, and the integration suites on pull requests and nightly. Real-GPU tests live under `test/hardware/` and don't run in CI.
 
 Build tags `release` and `withagent` control embedded binaries. `release` embeds the pinned k3s binary and `scav-hook`, and `withagent` also embeds `scav` and its signature into `scav-server`. `just release <version>` sets both. Without them nothing is embedded and `go test ./...` needs no bundled files. Never pass `-trimpath` to release builds, because Go drops `-ldflags` from build info and agents read binary versions from there.
 
