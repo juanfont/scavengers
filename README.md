@@ -47,21 +47,30 @@ One tested combination per release. `scav join` checks for cgroup v2 and this ex
 
 ## Running the server
 
-`scav-server` is the portal, the machine registry and an embedded Headscale. It needs a k3s server on the same host.
+`scav-server` is the portal, the machine registry and an embedded Headscale. It runs the k3s server on the same host.
 
 Copy `config.example.yml` to `config.yml` and fill it in. The keys that matter:
 
 - `listen_addr`, `advertise_url` and `portal.tls_cert`, `portal.tls_key`. With both portal keys set the portal serves HTTPS. `scav join` speaks only HTTPS, so without them put a TLS proxy in front and point `advertise_url` at it.
 - `oidc.*` for sign-in, and `session.authentication_key` and `session.encryption_key`. See Registering the CLI client.
 - `tailnet.*` for Headscale. It listens on its own port, `tailnet.listen_addr`, and agents reach it at `tailnet.server_url`. It needs a real TLS certificate, `tailnet.tls_cert` and `tailnet.tls_key`, for that address.
-- `k3s.binary`, `k3s.kubeconfig` and `k3s.api_upstream` say how the server talks to k3s.
+- `data_dir`, `/var/lib/scav-server` by default, holds the k3s the server carries, the authorization files and `k3s.log`.
+- `k3s.managed`, `k3s.server_pod_cidr`, `k3s.binary`, `k3s.kubeconfig` and `k3s.api_upstream` say how the server runs and talks to k3s.
 - `classes`, `slots` and `teams`, described under Teams and classes.
 - `tenant.egress_cidrs`, described under Tenant networking.
 - `k3s.runtime_handler` and `k3s.authz_listen`, described under Admission.
 
-Run k3s with the flags listed in `config.example.yml`, and the authorization flag from Admission. The server, not k3s, hands each node its pod range from `10.40.0.0/13`. With `--bind-address=198.18.0.1`, k3s listens on that address and on loopback, and its kubeconfig points at `https://198.18.0.1:6443`.
+Run the server as root:
 
-The server host needs three more things before k3s starts:
+```
+scav-server serve -c config.yml
+```
+
+With `k3s.managed`, the default in a release build, it sets up the host as below, writes the authorization files from Admission, starts the k3s it carries with the flags listed in `config.example.yml` and waits up to 3 minutes for the server node to be Ready. Each step can run again at the next start. A host without root, `ip`, `nft` or the dummy link type stops serve before anything changes, with `k3s host: <what> missing`. If k3s exits, the server logs it and starts it again after 5 seconds. On shutdown it sends k3s SIGTERM and kills it after 30 seconds. k3s's output goes to `k3s.log` in `data_dir`. A build without k3s inside runs `k3s.binary`, which managed mode then needs.
+
+The server, not k3s, hands each node its pod range from `10.40.0.0/13`. With `--bind-address=198.18.0.1`, k3s listens on that address and on loopback, and its kubeconfig points at `https://198.18.0.1:6443`.
+
+With `k3s.managed: false`, run k3s yourself with those flags and set up these three things before it starts:
 
 - The API server's virtual address, `198.18.0.1`, on a dummy interface. Every agent reaches the API server at that address through Scav's tailnet.
 
@@ -84,9 +93,9 @@ The server host needs three more things before k3s starts:
   NFT
   ```
 
-  Load it at boot, before k3s starts, for example from `/etc/nftables.conf`. It is a table of its own, so k3s and kube-proxy don't touch it, and a drop there holds whatever their chains accept. Port 6444 is kube-apiserver itself on `127.0.0.1`, and kube-proxy turns on `route_localnet`, so it is dropped too. It needs `nft`, which hosts on iptables-nft have too. Use the bridge name from the CNI config below if yours differs. From another machine, `nc -z -w 3 <server> 6443` must fail.
+  Managed mode loads it at every start. By hand, load it at boot, before k3s starts, for example from `/etc/nftables.conf`. It is a table of its own, so k3s and kube-proxy don't touch it, and a drop there holds whatever their chains accept. Port 6444 is kube-apiserver itself on `127.0.0.1`, and kube-proxy turns on `route_localnet`, so it is dropped too. It needs `nft`, which hosts on iptables-nft have too. Use the bridge name from the CNI config below if yours differs. From another machine, `nc -z -w 3 <server> 6443` must fail.
 
-- A CNI config for the server's own node, since flannel is off. Use a bridge with host-local on a range outside `10.40.0.0/13`, so it never overlaps the agents' pool. The tests use `10.39.255.0/24`:
+- A CNI config for the server's own node, since flannel is off. Use a bridge with host-local on a range outside `10.40.0.0/13`, so it never overlaps the agents' pool. Managed mode uses `k3s.server_pod_cidr`, `10.39.255.0/24` by default. Managed mode refuses a real `/opt/cni/bin` directory, since another CNI owns it:
 
   ```
   mkdir -p /etc/cni/net.d /opt/cni
@@ -100,10 +109,6 @@ The server host needs three more things before k3s starts:
   ```
 
 Back up the database and `tailnet.data_dir`, including its `server-tsnet` directory. Both are server state. Agents dial the server at the tailnet address recorded when they joined. If `server-tsnet` is lost, the server's node registers again with a new address and every joined machine has to leave and join again.
-
-```
-scav-server serve -c config.yml
-```
 
 `just dev` runs the server and the Vite dev server together. `just build` builds the frontend and the binary.
 
@@ -155,7 +160,7 @@ oidc:
 
 ## Installing Kueue
 
-Apply `deploy/kueue/kueue-v0.21.0.yaml` before starting the server. See [deploy/kueue/README.md](deploy/kueue/README.md). Its controller config manages Jobs in labelled team namespaces, waits for pods to be ready for 120 seconds and leaves `ephemeral-storage` out of quota, since every Job must limit it and no ClusterQueue covers it.
+Apply `deploy/kueue/kueue-v0.21.0.yaml` once the server's k3s is up. See [deploy/kueue/README.md](deploy/kueue/README.md). Its controller config manages Jobs in labelled team namespaces, waits for pods to be ready for 120 seconds and leaves `ephemeral-storage` out of quota, since every Job must limit it and no ClusterQueue covers it.
 
 ## Node limits
 
@@ -198,7 +203,7 @@ spec:
 
 Team members submit Jobs through the server, which proxies the Kubernetes API at `<advertise_url>/k8s/`. The proxy checks the user's ID token and forwards the request to k3s as the user `oidc:<email>` in the groups `scav:<team>`, using its own service account. It never forwards a client's own credentials or `Impersonate-*` headers. A user in no team gets 403 `not in any scav team`.
 
-Before k3s starts, write the API server's authorization config and print the k3s flag that uses it:
+Managed mode writes the API server's authorization config under `<data_dir>/authz` and passes k3s its flag. With `k3s.managed: false`, before k3s starts, write the config and print the k3s flag that uses it:
 
 ```
 scav-server k3s authz-config --dir /etc/scav-server/k3s

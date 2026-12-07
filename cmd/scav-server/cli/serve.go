@@ -42,16 +42,11 @@ func runServe(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	app, err := server.New(config)
-	if err != nil {
-		return err
-	}
-
 	// SIGINT and SIGTERM stop every component. A component that stops on its
-	// own makes Run return an error, and the process exits non-zero.
+	// own makes Serve return an error, and the process exits non-zero.
 	ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	if err := app.Run(ctx); err != nil {
+	if err := server.Serve(ctx, config); err != nil {
 		return err
 	}
 	log.Info().Msg("Shutdown complete")

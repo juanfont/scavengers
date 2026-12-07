@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/juanfont/scavengers/deploy/bundle"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/viper"
@@ -69,9 +70,19 @@ func TestTailnetAndK3sConfig(t *testing.T) {
 	if cfg.Tailnet != want {
 		t.Errorf("tailnet = %+v, want %+v", cfg.Tailnet, want)
 	}
-	k := K3sConfig{Binary: "k3s", Kubeconfig: "/etc/rancher/k3s/k3s.yaml", APIUpstream: "127.0.0.1:6443", AuthzListen: "127.0.0.1:7445", RuntimeHandler: "nvidia"}
+	// A release build runs the k3s it carries, so it has no binary to fall
+	// back to.
+	binary := "k3s"
+	if bundle.Release {
+		binary = ""
+	}
+	k := K3sConfig{Managed: bundle.Release, Binary: binary, Kubeconfig: "/etc/rancher/k3s/k3s.yaml", APIUpstream: "127.0.0.1:6443", AuthzListen: "127.0.0.1:7445", RuntimeHandler: "nvidia",
+		ServerPodCIDR: netip.MustParsePrefix("10.39.255.0/24")}
 	if cfg.K3s != k {
 		t.Errorf("k3s defaults = %+v, want %+v", cfg.K3s, k)
+	}
+	if cfg.DataDir != "/var/lib/scav-server" {
+		t.Errorf("data_dir = %q", cfg.DataDir)
 	}
 }
 
@@ -414,6 +425,55 @@ func TestConfigNodeInvalid(t *testing.T) {
 		_, err := loadConfig(t, baseConfig+extra)
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("err = %v, want %q", err, want)
+		}
+	}
+}
+
+func TestK3sUnmanaged(t *testing.T) {
+	t.Setenv("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR", "127.0.0.1:0")
+	cfg, err := loadConfig(t, baseConfig+"k3s:\n  managed: false\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.K3s.Managed || cfg.K3s.Binary != "k3s" {
+		t.Fatalf("k3s = %+v", cfg.K3s)
+	}
+}
+
+func TestK3sManaged(t *testing.T) {
+	t.Setenv("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR", "127.0.0.1:0")
+	cfg, err := loadConfig(t, baseConfig+"data_dir: /srv/scav\nk3s:\n  managed: true\n  binary: /bin/k3s\n  server_pod_cidr: 10.38.0.0/24\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.K3s.Managed || cfg.K3s.Binary != "/bin/k3s" || cfg.K3s.ServerPodCIDR != netip.MustParsePrefix("10.38.0.0/24") || cfg.DataDir != "/srv/scav" {
+		t.Fatalf("k3s = %+v, data_dir = %q", cfg.K3s, cfg.DataDir)
+	}
+}
+
+// A build without k3s inside has nothing to run in managed mode unless the
+// config names a binary.
+func TestK3sManagedNeedsBinaryInDevBuilds(t *testing.T) {
+	if bundle.Release {
+		t.Skip("release build")
+	}
+	t.Setenv("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR", "127.0.0.1:0")
+	_, err := loadConfig(t, baseConfig+"k3s:\n  managed: true\n")
+	if err == nil || !strings.Contains(err.Error(), "k3s.managed needs k3s.binary in a build without k3s inside") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestK3sServerPodCIDRInvalid(t *testing.T) {
+	t.Setenv("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR", "127.0.0.1:0")
+	for want, cidr := range map[string]string{
+		`k3s.server_pod_cidr: "nope" is not a CIDR`:                  "nope",
+		"k3s.server_pod_cidr must be IPv4":                           "fd00::/64",
+		"k3s.server_pod_cidr overlaps the agents' pool 10.40.0.0/13": "10.41.0.0/24",
+	} {
+		_, err := loadConfig(t, baseConfig+"k3s:\n  server_pod_cidr: \""+cidr+"\"\n")
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %q", cidr, err, want)
 		}
 	}
 }

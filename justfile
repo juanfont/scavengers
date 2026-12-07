@@ -39,6 +39,7 @@ release version="dev": fetch
     printf '//go:build release && withagent\n\npackage bundle\n\nconst ScavSHA256 = "%s"\n' \
         "$(sha256sum $b/scav | cut -d' ' -f1)" > $b/built_agent.go
     go build -tags release,withagent -ldflags "$ldflags" -o scav-server ./cmd/scav-server
+    ./scav-server version --bundle
     go test -tags release,withagent ./deploy/bundle/
     ls -l scav scav-server
 

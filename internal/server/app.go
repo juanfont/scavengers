@@ -22,6 +22,7 @@ import (
 	"github.com/juanfont/scavengers/internal/server/enrol"
 	"github.com/juanfont/scavengers/internal/server/frontend"
 	"github.com/juanfont/scavengers/internal/server/k3s"
+	"github.com/juanfont/scavengers/internal/server/k3shost"
 	"github.com/juanfont/scavengers/internal/server/k8sproxy"
 	"github.com/juanfont/scavengers/internal/server/middleware"
 	"github.com/juanfont/scavengers/internal/server/tailnet"
@@ -90,6 +91,33 @@ func New(config *types.Config) (*App, error) {
 		return nil, err
 	}
 	return NewWithDeps(config, Deps{K3s: k3s.ExecRunner{Binary: config.K3s.Binary}, Kube: kube, Dynamic: dyn, ProxyTransport: rt})
+}
+
+// Serve runs the server until ctx ends. With k3s.managed it first sets up the
+// host and starts k3s, and stops k3s after everything else has stopped.
+func Serve(ctx context.Context, config *types.Config) error {
+	if config.K3s.Managed {
+		k, err := k3shost.Start(ctx, k3shost.Config{
+			DataDir:     config.DataDir,
+			Binary:      config.K3s.Binary,
+			PodCIDR:     config.K3s.ServerPodCIDR,
+			AuthzListen: config.K3s.AuthzListen,
+			Kubeconfig:  config.K3s.Kubeconfig,
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		defer k.Stop()
+		config.K3s.Binary = k.Binary
+	}
+	app, err := New(config)
+	if err != nil {
+		return err
+	}
+	return app.Run(ctx)
 }
 
 // NewWithDeps opens the database. Run starts everything else.

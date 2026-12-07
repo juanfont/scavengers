@@ -87,26 +87,35 @@ tailnet:
   # UDP port of the server's own tailnet node.
   node_port: 41642
 
-# The k3s server on this host. Run it with these flags:
+# Where serve keeps the k3s it carries, the API server's authorization files
+# and k3s.log.
+data_dir: "/var/lib/scav-server"
+
+# The k3s server on this host. With managed on, the default in a release
+# build, scav-server serve runs as root and sets up the host itself: it puts
+# 198.18.0.1/32 on the dummy interface scav-vip, loads the nftables table from
+# README.md, writes the server node's bridge CNI config on server_pod_cidr,
+# writes the authorization files and starts k3s server with these flags:
 #   --flannel-backend=none
 #   --advertise-address=198.18.0.1
 #   --tls-san=198.18.0.1
 #   --bind-address=198.18.0.1
 #   --kube-controller-manager-arg=allocate-node-cidrs=false
 #   --cluster-cidr=10.40.0.0/13
+#   --disable traefik --disable metrics-server --disable servicelb
+#   --kube-apiserver-arg=authorization-config=<data_dir>/authz/authz.yaml
 # The server, not k3s, hands each node its pod range from 10.40.0.0/13.
-# Before k3s starts, put 198.18.0.1/32 on a dummy interface on this host, and
-# give this host's own node a bridge CNI config on a range outside
-# 10.40.0.0/13, like 10.39.255.0/24, so it never overlaps the agents' pool.
-# Run scav-server k3s authz-config --dir <dir> and add the flag it prints.
-# Load the nftables table from README.md too. It drops TCP to 6443 and 6444
-# from anywhere but this host and its pods. Without it a retired machine can
-# still reach the API server with its old certificates.
-# README.md has the commands.
+# With managed off, do all of that by hand before serve starts. README.md has
+# the commands.
 k3s:
-  # Runs k3s token create and k3s token delete.
-  binary: "k3s"
+  managed: true
+  # The k3s to run. A release build runs the one it carries and ignores
+  # this. A build without one needs it in managed mode. Unmanaged, it runs
+  # k3s token create and k3s token delete, k3s from PATH when unset.
+  # binary: "/usr/local/bin/k3s"
   kubeconfig: "/etc/rancher/k3s/k3s.yaml"
+  # The server node's own pod range. It must lie outside 10.40.0.0/13.
+  server_pod_cidr: "10.39.255.0/24"
   # Where the server's tailnet node forwards port 6443.
   api_upstream: "127.0.0.1:6443"
   # Where the authorization webhook listens. Loopback only.

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/juanfont/scavengers/deploy/bundle"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/viper"
@@ -72,7 +73,10 @@ type PortalConfig struct {
 
 // K3sConfig is how the server reaches the k3s server on this host.
 type K3sConfig struct {
-	// Binary runs `k3s token create` and `k3s token delete`.
+	// Managed makes serve set up the host and run k3s itself.
+	Managed bool `mapstructure:"managed"`
+	// Binary runs `k3s token create` and `k3s token delete`, and is the k3s
+	// that managed mode runs in a build that carries none.
 	Binary     string `mapstructure:"binary"`
 	Kubeconfig string `mapstructure:"kubeconfig"`
 	// APIUpstream is where the server's tailnet node forwards port 6443.
@@ -81,6 +85,9 @@ type K3sConfig struct {
 	AuthzListen string `mapstructure:"authz_listen"`
 	// RuntimeHandler is the containerd handler of the scav RuntimeClass.
 	RuntimeHandler string `mapstructure:"runtime_handler"`
+	// ServerPodCIDR is the server node's own pod range in managed mode,
+	// outside the agents' pool.
+	ServerPodCIDR netip.Prefix
 }
 
 // Slot is the CPU and memory that go with one GPU of a class.
@@ -131,6 +138,9 @@ type NodeReserve struct {
 }
 
 type Config struct {
+	// DataDir holds what managed mode puts on disk: the k3s this build
+	// carries, the authorization files and k3s's log.
+	DataDir          string        `mapstructure:"data_dir"`
 	ListenAddr       string        `mapstructure:"listen_addr"`
 	AdvertiseURL     string        `mapstructure:"advertise_url"`
 	AdminModeTimeout time.Duration `mapstructure:"admin_mode_timeout"`
@@ -212,7 +222,9 @@ func ReadViperConfig(path string, isFile bool) error {
 	viper.SetDefault("redis.addr", "localhost:6379")
 	viper.SetDefault("logging.level", "info")
 	viper.SetDefault("logging.format", TextLogFormat)
-	viper.SetDefault("k3s.binary", "k3s")
+	viper.SetDefault("data_dir", "/var/lib/scav-server")
+	viper.SetDefault("k3s.managed", bundle.Release)
+	viper.SetDefault("k3s.server_pod_cidr", "10.39.255.0/24")
 	viper.SetDefault("k3s.kubeconfig", "/etc/rancher/k3s/k3s.yaml")
 	viper.SetDefault("k3s.api_upstream", "127.0.0.1:6443")
 	viper.SetDefault("k3s.authz_listen", "127.0.0.1:7445")
@@ -266,6 +278,7 @@ func GetConfig() (*Config, error) {
 			},
 		},
 		Tenant:           TenantConfig{EgressCIDRs: egress},
+		DataDir:          viper.GetString("data_dir"),
 		ListenAddr:       viper.GetString("listen_addr"),
 		AdvertiseURL:     viper.GetString("advertise_url"),
 		AdminModeTimeout: viper.GetDuration("admin_mode_timeout"),
@@ -310,13 +323,25 @@ func GetConfig() (*Config, error) {
 			NodePort:   viper.GetUint16("tailnet.node_port"),
 		},
 		K3s: K3sConfig{
-			Binary:         viper.GetString("k3s.binary"),
+			Managed:        viper.GetBool("k3s.managed"),
+			Binary:         k3sBinary(),
+			ServerPodCIDR:  netip.MustParsePrefix(viper.GetString("k3s.server_pod_cidr")).Masked(),
 			Kubeconfig:     viper.GetString("k3s.kubeconfig"),
 			APIUpstream:    viper.GetString("k3s.api_upstream"),
 			AuthzListen:    viper.GetString("k3s.authz_listen"),
 			RuntimeHandler: viper.GetString("k3s.runtime_handler"),
 		},
 	}, nil
+}
+
+// k3sBinary is k3s.binary. Unmanaged, it is k3s from PATH when unset. A build
+// that carries k3s runs its own in managed mode, so then it stays empty.
+func k3sBinary() string {
+	b := viper.GetString("k3s.binary")
+	if b == "" && !viper.GetBool("k3s.managed") {
+		return "k3s"
+	}
+	return b
 }
 
 func getLogConfig() LogConfig {
@@ -418,6 +443,7 @@ func validateTailnet() string {
 	if viper.GetString("k3s.runtime_handler") == "" {
 		errorText += "k3s.runtime_handler must not be empty\n"
 	}
+	errorText += validateK3s()
 	if !LoopbackAddr(viper.GetString("k3s.authz_listen")) {
 		errorText += "k3s.authz_listen must be a loopback address with a port, like 127.0.0.1:7445\n"
 	}
@@ -425,6 +451,31 @@ func validateTailnet() string {
 		if _, err := netip.ParsePrefix(raw); err != nil {
 			errorText += fmt.Sprintf("tenant.egress_cidrs: %q is not a CIDR\n", raw)
 		}
+	}
+	return errorText
+}
+
+// agentPool is the range the server hands agents' pod ranges from,
+// enrol.ClusterCIDR.
+var agentPool = netip.MustParsePrefix("10.40.0.0/13")
+
+func validateK3s() string {
+	var errorText string
+	if viper.GetBool("k3s.managed") && !bundle.Release && viper.GetString("k3s.binary") == "" {
+		errorText += "k3s.managed needs k3s.binary in a build without k3s inside\n"
+	}
+	raw := viper.GetString("k3s.server_pod_cidr")
+	p, err := netip.ParsePrefix(raw)
+	switch {
+	case err != nil:
+		errorText += fmt.Sprintf("k3s.server_pod_cidr: %q is not a CIDR\n", raw)
+	case !p.Addr().Is4():
+		errorText += "k3s.server_pod_cidr must be IPv4\n"
+	case p.Overlaps(agentPool):
+		errorText += "k3s.server_pod_cidr overlaps the agents' pool " + agentPool.String() + "\n"
+	}
+	if viper.GetString("data_dir") == "" {
+		errorText += "data_dir must not be empty\n"
 	}
 	return errorText
 }

@@ -749,7 +749,7 @@ func percentile(d []time.Duration, p float64) time.Duration {
 // The server topology: scav-server on a k3s server, and a machine that joins
 // it with scav join while running its own Tailscale on another tailnet.
 //
-//	scav-it-srv        k3s server with the server flags, scav-server serve
+//	scav-it-srv        scav-server serve in managed mode, which runs k3s
 //	scav-it-oidc       the fake identity provider, test/integration/fakeidp,
 //	                   on scav-it-wan
 //	scav-it-client     a user's machine with kubectl and scav, on scav-it-wan,
@@ -791,7 +791,9 @@ const (
 	// none, so the server node takes a fixed range outside that pool.
 	serverPodCIDR = "10.39.255.0/24"
 
-	serverLog    = "/var/log/scav-server.log"
+	serverLog = "/var/log/scav-server.log"
+	// srvK3sLog is where managed mode writes k3s's output, in data_dir.
+	srvK3sLog    = "/var/lib/scav-server/k3s.log"
 	serverConfig = "/etc/scav-server/config.yml"
 	serverBin    = "/opt/scav/bin/scav-server"
 	donorTSLog   = "/var/log/donor-ts.log"
@@ -799,14 +801,6 @@ const (
 	machineClass = "rtx4090-24g"
 	machineOwner = "owner@example.com"
 )
-
-// srvArgs are the k3s server flags: the plan's Global Constraints, and the
-// add-ons the tests do not need turned off.
-var srvArgs = []string{
-	"--flannel-backend=none", "--advertise-address=198.18.0.1", "--tls-san=198.18.0.1", "--bind-address=198.18.0.1",
-	"--kube-controller-manager-arg=allocate-node-cidrs=false", "--cluster-cidr=10.40.0.0/13",
-	"--disable", "traefik", "--disable", "metrics-server", "--disable", "servicelb",
-}
 
 // joinedAgentArgs is how the harness runs the agent on the joined machine.
 var joinedAgentArgs = []string{scavBin, "agent", "--gpu=fake-mirror",
@@ -819,34 +813,9 @@ for p in $(cat /sys/fs/cgroup/cgroup.procs); do echo $p > /sys/fs/cgroup/init/cg
 sed -e 's/ / +/g' -e 's/^/+/' /sys/fs/cgroup/cgroup.controllers > /sys/fs/cgroup/cgroup.subtree_control
 `
 
-// srvInit is PID 1 of the server. The API server's virtual address lives on a
-// dummy interface, as in spike/net, the firewall from README.md keeps the
-// API server's ports to loopback and cni0, and the server node gets a bridge
-// on serverPodCIDR, since no CNI comes with flannel off. The API server reads
-// its authorization config at start, so scav-server writes it first.
-const srvInit = cgroupInit + `ip link add scav-vip type dummy
-ip addr add 198.18.0.1/32 dev scav-vip
-ip link set scav-vip up
-nft -f - <<'NFT'
-table inet scav-apiserver {
-  chain input {
-    type filter hook input priority filter; policy accept;
-    iifname != { "lo", "cni0" } tcp dport { 6443, 6444 } drop
-  }
-}
-NFT
-mkdir -p /etc/cni/net.d /opt/cni
-ln -sfn /var/lib/rancher/k3s/data/cni /opt/cni/bin
-cat > /etc/cni/net.d/10-island.conflist <<JSON
-{"cniVersion":"1.0.0","name":"island","plugins":[
- {"type":"bridge","bridge":"cni0","isGateway":true,"ipMasq":true,"hairpinMode":true,
-  "ipam":{"type":"host-local","ranges":[[{"subnet":"` + serverPodCIDR + `"}]],"routes":[{"dst":"0.0.0.0/0"}]}},
- {"type":"portmap","capabilities":{"portMappings":true}}]}
-JSON
-authz=$(` + serverBin + ` k3s authz-config --dir /var/lib/scav-server/authz) || exit 1
-/bin/k3s server "$@" "$authz" > /var/log/k3s.log 2>&1 &
-echo $! > ` + k3sPIDFile + `
-while :; do sleep 1; done`
+// srvInit is PID 1 of the server. scav-server serve sets up the host and
+// runs k3s itself, in managed mode.
+const srvInit = cgroupInit + `while :; do sleep 1; done`
 
 // agentInit is PID 1 of the joining machine: the fence to the server, then
 // the donor's own kernel tailscaled. k3s runs only once scav agent starts it.
@@ -1071,12 +1040,15 @@ tailnet:
   stun_addr: "0.0.0.0:3478"
 tenant:
   egress_cidrs: ["0.0.0.0/0"]
+data_dir: /var/lib/scav-server
 k3s:
+  managed: true
+  server_pod_cidr: %[7]q
   binary: /bin/k3s
   kubeconfig: /etc/rancher/k3s/k3s.yaml
   api_upstream: "127.0.0.1:6443"
   runtime_handler: runc
-`, portalPort, srvName, issuer, controlPort, idpGroupA, idpGroupB),
+`, portalPort, srvName, issuer, controlPort, idpGroupA, idpGroupB, serverPodCIDR),
 	}
 	for rel, c := range files {
 		if err := t.write(rel, c, 0o644); err != nil {
@@ -1094,7 +1066,7 @@ k3s:
 		"-v", filepath.Join(t.dir, "etc/config.yml") + ":" + serverConfig + ":ro",
 		"-v", filepath.Join(t.dir, "tls") + ":/etc/scav-server/tls:ro",
 	}, suite.src.mount()...)
-	args = append(append(args, "--entrypoint", "/bin/sh", suite.image, "-c", srvInit, "sh"), srvArgs...)
+	args = append(args, "--entrypoint", "/bin/sh", suite.image, "-c", srvInit)
 	logf("starting %s", srvName)
 	if out, err := exec.Command("docker", args...).CombinedOutput(); err != nil {
 		return fmt.Errorf("docker run %s: %v\n%s", srvName, err, out)
@@ -1113,36 +1085,29 @@ k3s:
 		return fmt.Errorf("docker run %s: %v\n%s", oidcName, err, out)
 	}
 
-	if err := waitFor(3*time.Minute, time.Second, func() bool {
-		out, err := SrvKubectl("get", "node", srvName, "--no-headers")
-		return err == nil && strings.Contains(out, " Ready")
-	}); err != nil {
-		tail, _ := Exec(srvName, "tail", "-n", "30", "/var/log/k3s.log")
-		return fmt.Errorf("waiting for the server node Ready: %w\n%s", err, tail)
-	}
-	if _, err := SrvKubectl("create", "namespace", tenantNS); err != nil {
-		return err
-	}
-	if err := installKueue(); err != nil {
-		return err
-	}
-
+	// scav-server starts k3s and waits up to 3 minutes for its node before
+	// the portal listens. Kueue goes in after, as on a real server.
 	logf("starting scav-server")
 	if _, err := run(nil, "docker", "exec", "-d", srvName, "sh", "-c",
 		fmt.Sprintf("mkdir -p /var/lib/scav-server; exec %s serve -c %s >> %s 2>&1", serverBin, serverConfig, serverLog)); err != nil {
 		return err
 	}
-	if err := waitFor(2*time.Minute, time.Second, func() bool {
+	if err := waitFor(4*time.Minute, time.Second, func() bool {
 		out, _ := Exec(srvName, "cat", serverLog)
 		return strings.Contains(out, "Portal listening") || strings.Contains(out, "\nError: ")
 	}); err != nil {
 		tail, _ := Exec(srvName, "tail", "-n", "40", serverLog)
-		return fmt.Errorf("scav-server did not start: %w\n%s", err, tail)
+		k3sTail, _ := Exec(srvName, "tail", "-n", "30", srvK3sLog)
+		return fmt.Errorf("scav-server did not start: %w\n%s\nk3s:\n%s", err, tail, k3sTail)
 	}
 	if out, _ := Exec(srvName, "cat", serverLog); !strings.Contains(out, "Portal listening") {
-		return fmt.Errorf("scav-server did not start:\n%s", out)
+		k3sTail, _ := Exec(srvName, "tail", "-n", "30", srvK3sLog)
+		return fmt.Errorf("scav-server did not start:\n%s\nk3s:\n%s", out, k3sTail)
 	}
-	return nil
+	if _, err := SrvKubectl("create", "namespace", tenantNS); err != nil {
+		return err
+	}
+	return installKueue()
 }
 
 // kueueManifest is the Kueue install manifest, relative to the repo root.

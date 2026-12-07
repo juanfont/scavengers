@@ -11,8 +11,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -285,28 +283,5 @@ func versionCmd(args []string, stdout, stderr io.Writer) int {
 }
 
 func bundleReport(stdout, stderr io.Writer, release bool, k3s, hook func() (bundle.File, bool)) int {
-	if !release {
-		fmt.Fprintln(stdout, "dev build, nothing embedded")
-		return 0
-	}
-	code := 0
-	for _, c := range []struct {
-		name string
-		fn   func() (bundle.File, bool)
-	}{{"k3s", k3s}, {join.HookName, hook}} {
-		f, ok := c.fn()
-		if !ok || len(f.Data) == 0 {
-			fmt.Fprintf(stderr, "%s is not embedded\n", c.name)
-			code = 1
-			continue
-		}
-		s := sha256.Sum256(f.Data)
-		if got := hex.EncodeToString(s[:]); got != f.SHA256 {
-			fmt.Fprintf(stderr, "%s has sha256 %s, pin %s\n", f.Name, got, f.SHA256)
-			code = 1
-			continue
-		}
-		fmt.Fprintf(stdout, "%s %s %s\n", f.Name, f.Version, f.SHA256)
-	}
-	return code
+	return bundle.Report(stdout, stderr, release, bundle.Entry{Name: "k3s", Get: k3s}, bundle.Entry{Name: join.HookName, Get: hook})
 }

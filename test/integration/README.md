@@ -76,10 +76,11 @@ docker exec scav-it-node /opt/scav/bin/scav status
 
 They run in order on one topology and each needs the ones before it:
 
-- `scav-it-srv` runs k3s server with the plan's flags and `scav-server
-  serve`. Before k3s starts, `scav-server k3s authz-config` writes the API
-  server's authorization config, so the webhook is in front of Node and RBAC
-  in every suite. The portal serves HTTPS with a CA the harness makes. Headscale
+- `scav-it-srv` runs `scav-server serve` in managed mode, with
+  `k3s.binary` set to the image's `/bin/k3s`. It sets up the host, writes
+  the API server's authorization config and starts k3s server, so the
+  webhook is in front of Node and RBAC in every suite. k3s's output is in
+  `/var/lib/scav-server/k3s.log`. The portal serves HTTPS with a CA the harness makes. Headscale
   serves plain HTTP on 8080 and DERP on 8444 through
   `HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR`. The server node's own pods use
   a bridge on 10.39.255.0/24, outside the pool the server hands out.
@@ -96,8 +97,8 @@ They run in order on one topology and each needs the ones before it:
   through Scav's tailnet.
 - `scav-it-donorhs` and `scav-it-donorpeer` are the donor's own tailnet.
 - Kueue runs on `scav-it-srv`, from `deploy/kueue/kueue-v0.21.0.yaml`. The
-  harness waits until its webhook admits a LocalQueue before scav-server
-  starts. The server's config has teams `team-a` and `team-b`, for the
+  harness applies it once scav-server's portal listens, and waits until
+  its webhook admits a LocalQueue before any test runs. The server's config has teams `team-a` and `team-b`, for the
   identity provider groups `eng-team-a` and `eng-team-b`, classes
   `rtx4090-24g` and `fake-1g`, and tenant egress to `0.0.0.0/0`, so the
   tailnet is the only range a tenant pod is kept from besides the host.
