@@ -59,3 +59,24 @@ Test 17, owner probes, p50 and max:
 ## Baseline for embedding k3s
 
 `scav` is 64 MB. Starting it and exiting takes p50 12.5 ms, p95 19.9 ms, 200 runs. `scav status`, start plus one socket round trip, p50 15.0 ms, p95 22.5 ms.
+
+## Release build rerun, 8 December 2026
+
+Same two machines, now installed from one signed `scav` v0.1.0 and one `scav-server` v0.1.0, built with `just release` and a throwaway signing key. scav-server ran its carried k3s in managed mode. The agent ran k3s and the hook from `/var/lib/scav/bin`. Default 10 minute cooldown.
+
+| # | Test | Result |
+| --- | --- | --- |
+| 1 | `scav exec` with a borrower holding 37 GiB, 20 runs | Pass, 19 of 19 with a borrower. The owner's command got 30 GiB every time. Machine yours in 305 to 342 ms, p50 322 ms. One run started before the borrower was up and is not counted |
+| 4 | A start held 6 s in the hook, then a reclaim | Pass. No tenant container ran. Reclaim took 6.22 s, settle 6.08 s, kill 135 ms, verify 3 ms |
+| 5a | The agent killed mid-reclaim | Pass. systemd started it again 2 s later, owner-held from its state file. Sampled every 100 ms, no tenant container ran. The refused start was reported as reclaimed. The client said `reclaim failed: the agent stopped before answering, check scav status` |
+| Update | Server swapped to v0.1.1, then `machine update` | Pass. The agent fetched and verified v0.1.1 over the tailnet in 74 s, pointed the base spec at `/var/lib/scav/bin/v0.1.1/scav-hook`, exited 75 and came back in cooldown. `v0.1.0` was removed. The node stayed Ready, and the next two GPU pods were admitted by the new hook. `scav update` took the user CLI from v0.1.0 to v0.1.1 |
+
+Also checked on this run:
+
+- Certificates. All server certificates are P-384 apart from k3s's RSA 2048 loopback certificate. Agent certificates, the kubelet on 10250 and service account tokens are P-384.
+- The API server refuses connections on the server's network address.
+- The device plugin applied by scav-server runs on the donor and advertises `nvidia.com/gpu: 1`. Allocatable CPU is 10 of 12, with the owner's reservation taken out.
+- `tailnet.ca_file` lets the server's tailnet node trust Headscale's private CA. The donor still needs that CA in its system roots, because `scav join --ca` covers the portal only.
+- Start and exit times, 300 runs each. `scav-hook` p50 11.2 ms, p95 17.0 ms. The 151 MB `scav` with k3s inside p50 12.2 ms, p95 20.1 ms, against the 12.5 ms baseline above.
+- `scav join` refuses a hand-written unit left from an earlier install, and `scav leave` leaves a unit and binary it didn't write.
+- No scrubbing timeouts in the guest driver on this run.
