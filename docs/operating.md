@@ -218,7 +218,7 @@ kubectl works too, through the same proxy.
 
 ### Jobs that survive a reclaim
 
-A pod killed by a reclaim, or refused by a shut gate, gets the `scav.dev/Reclaimed` condition. With this failure policy it doesn't count against `backoffLimit`. Pods killed by the reclaim an agent does at startup aren't reported, so those still count.
+When a reclaim kills a pod, or a shut gate refuses it, the server takes the pod off the Job's books and gives it the `scav.dev/Reclaimed` condition. Then it switches the Job's Kueue Workload off and on again, so the Job goes back in the queue straight away. A reclaim doesn't use a retry and doesn't add to the Job's backoff, however many times it happens. If the API server is unreachable when the agent reports, the failure policy below still keeps the retry when the mark arrives in time. Pods killed by the reclaim an agent does at startup aren't reported, so those still count.
 
 ```yaml
 spec:
@@ -234,6 +234,16 @@ spec:
 ```
 
 Submit to a team namespace. The label `kueue.x-k8s.io/queue-name: default` is added if you leave it out.
+
+### Restarts and checkpoints
+
+A reclaim kills your pod at once, with no SIGTERM and no grace period. Whatever the pod did since its last checkpoint is lost, and the next pod may run on another machine. Scavengers doesn't save or restore anything for you. Write Jobs that can restart at any moment:
+
+- Checkpoint to storage outside the pod, object storage or a shared volume, every few minutes. The pod's own disk goes with it.
+- Write each checkpoint under a new name and make it count only once complete, for example with a manifest written last. A pod killed mid-write must not leave a half checkpoint that looks finished.
+- Never overwrite or delete the checkpoint you'd restart from.
+- On start, resume from the newest complete checkpoint, by training step, not by file time.
+- Make anything else the Job does, like uploads or notifications, safe to repeat. The pod name or UID, passed in through the downward API, tells attempts apart.
 
 ### Quota
 
