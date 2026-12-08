@@ -1,0 +1,38 @@
+# The controller's layout for one team that lends both cards.
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ResourceFlavor
+metadata: {name: fake-1g}
+spec:
+  nodeLabels:
+    node-restriction.kubernetes.io/scav-gpu-class: fake-1g
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: team-a
+  labels: {scav.dev/tenant: "true", scav.dev/team: team-a}
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata: {name: team-a}
+spec:
+  cohortName: org
+  stopPolicy: None
+  namespaceSelector: {matchLabels: {scav.dev/team: team-a}}
+  preemption:
+    reclaimWithinCohort: Any
+    withinClusterQueue: LowerPriority
+  flavorFungibility: {whenCanPreempt: MayStopSearch}
+  resourceGroups:
+  - coveredResources: [cpu, memory, nvidia.com/gpu]
+    flavors:
+    - name: fake-1g
+      resources:
+      - {name: cpu, nominalQuota: "8"}
+      - {name: memory, nominalQuota: 16Gi}
+      - {name: nvidia.com/gpu, nominalQuota: "2"}
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata: {name: default, namespace: team-a}
+spec: {clusterQueue: team-a}
