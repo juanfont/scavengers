@@ -156,6 +156,7 @@ func newFake() *dynamicfake.FakeDynamicClient {
 		serviceAccountGVR:     "ServiceAccountList",
 		runtimeClassGVR:       "RuntimeClassList",
 		networkPolicyGVR:      "NetworkPolicyList",
+		workloadGVR:           "WorkloadList",
 	})
 }
 

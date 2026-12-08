@@ -156,7 +156,7 @@ func TestOnReclaimStopsWithRequest(t *testing.T) {
 	c := fake.NewSimpleClientset(reclaimPod("p", "u1", "n1"))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	OnReclaim(c, reclaimTeams)(ctx, agentapi.Seen{
+	OnReclaim(c, nil, reclaimTeams)(ctx, agentapi.Seen{
 		Report:      joinproto.Report{Reclaimed: []joinproto.PodRef{{Namespace: "team-a", Name: "p", UID: "u1"}}},
 		At:          time.Now(),
 		Incarnation: enrol.Incarnation{NodeName: "n1"},
@@ -168,7 +168,7 @@ func TestOnReclaimStopsWithRequest(t *testing.T) {
 
 func TestOnReclaimMarks(t *testing.T) {
 	c := fake.NewSimpleClientset(reclaimPod("p", "u1", "n1"))
-	OnReclaim(c, reclaimTeams)(context.Background(), agentapi.Seen{
+	OnReclaim(c, nil, reclaimTeams)(context.Background(), agentapi.Seen{
 		Report:      joinproto.Report{Reclaimed: []joinproto.PodRef{{Namespace: "team-a", Name: "p", UID: "u1"}}},
 		At:          time.Now(),
 		Incarnation: enrol.Incarnation{NodeName: "n1"},

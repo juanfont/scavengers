@@ -261,16 +261,26 @@ func (c *Controller) Run(ctx context.Context) error {
 func (c *Controller) reconcile(ctx context.Context) error {
 	now := c.now()
 	warming := now.Before(c.Reports.Started().Add(warmup))
+	// Reclaimed Workloads go back on even while warming, so one switched off
+	// just before a restart is never left off.
+	var requeueErr error
+	if c.Dynamic != nil {
+		teams := make([]string, len(c.Teams))
+		for i, t := range c.Teams {
+			teams[i] = t.Name
+		}
+		requeueErr = reactivateReclaimed(ctx, c.Dynamic, teams, now)
+	}
 	views, err := c.views(ctx)
 	if err != nil {
-		return err
+		return errors.Join(err, requeueErr)
 	}
 	c.publish(views, now, warming)
 	if warming {
-		return nil
+		return requeueErr
 	}
 
-	var errs []error
+	errs := []error{requeueErr}
 	if err := c.applyKueue(ctx, QuotaFrom(views, now), now); err != nil {
 		errs = append(errs, err)
 	}

@@ -303,7 +303,8 @@ func waitHeld(t *testing.T, timeout time.Duration) (time.Duration, error) {
 	return time.Since(start), nil
 }
 
-// jobManifest is a team-a Job that takes one card and never retries. With
+// jobManifest is a team-a Job that takes one card and never retries. It exits 1
+// once /tmp/die exists. With
 // ignoreReclaim it carries the podFailurePolicy rule that spares a reclaimed
 // pod the retry.
 func jobManifest(name string, ignoreReclaim bool) string {
@@ -331,7 +332,7 @@ spec:
         image: busybox:1.37
         imagePullPolicy: IfNotPresent
         securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
-        command: ["sh", "-c", "while true; do sleep 1; done"]
+        command: ["sh", "-c", "while [ ! -f /tmp/die ]; do sleep 1; done; exit 1"]
         resources:
           limits: {nvidia.com/gpu: 1}
 `, name, ctrlTeam, policy)
@@ -494,97 +495,145 @@ func TestQuotaFollowsLending(t *testing.T) {
 func TestReclaimCostsNoRetry(t *testing.T) {
 	beginController(t)
 
-	// A reclaim marks the pod and the Job's rule spares it the retry.
+	// One Job reclaimed again and again. Each reclaim marks the pod, takes it
+	// off the Job controller's books and requeues the Workload, so the Job
+	// keeps its retry and runs again as fast after the fifth reclaim as after
+	// the first. Before this, Kubernetes and Kueue doubled their wait each time.
 	pod := runJob(t, "spared", true)
-	lines := serverLogLines(t)
-	agentReclaim(t)
-	var pods []podState
-	if err := waitFor(10*time.Second, 200*time.Millisecond, func() bool {
-		pods, _ = jobPods("spared")
-		for _, p := range pods {
-			if p.Metadata.UID == pod.Metadata.UID {
-				st, reason := p.condition(reclaimedCond)
-				return st == "True" && reason == "Reclaimed"
-			}
-		}
-		return false
-	}); err != nil {
-		t.Fatalf("the reclaimed pod %s has no %s condition: %+v", pod.Metadata.Name, reclaimedCond, pods)
-	}
-	log := serverLogAfter(lines)
-	m := regexp.MustCompile(`marked reclaimed pod.*since_report=([0-9.]+)`).FindStringSubmatch(log)
-	if m == nil {
-		t.Fatalf("scav-server did not log marking the pod:\n%s", log)
-	}
-	t.Logf("scav-server marked the pod %s ms after it received the report", m[1])
-
-	// The machine stays held, so the replacement waits. Kueue's PodsReady
-	// recovery timeout can evict the Workload and delete the waiting pod
-	// near the 30 s mark, so the replacement is looked for throughout.
-	var replacement string
-	reclaimed := time.Now()
-	for time.Since(reclaimed) < 30*time.Second {
-		if c := jobCondition("spared", "Failed"); c != "" {
-			t.Fatalf("job spared has Failed %q %v after the reclaim", c, time.Since(reclaimed).Round(time.Second))
-		}
-		if replacement == "" {
-			pods, _ = jobPods("spared")
-			for _, p := range pods {
-				if p.Metadata.UID != pod.Metadata.UID {
-					replacement = p.Metadata.Name
-					t.Logf("replacement pod %s %v after the reclaim", replacement, time.Since(reclaimed).Round(time.Millisecond))
+	var waits []time.Duration
+	for i := 1; i <= 5; i++ {
+		lines := serverLogLines(t)
+		agentReclaim(t)
+		if i == 1 {
+			if err := waitFor(10*time.Second, 200*time.Millisecond, func() bool {
+				pods, _ := jobPods("spared")
+				for _, p := range pods {
+					if p.Metadata.UID == pod.Metadata.UID {
+						st, reason := p.condition(reclaimedCond)
+						return st == "True" && reason == "Reclaimed"
+					}
 				}
+				// Gone means Kueue suspended the Job and its pod was deleted.
+				return true
+			}); err != nil {
+				t.Fatalf("the reclaimed pod %s has no %s condition", pod.Metadata.Name, reclaimedCond)
 			}
+			log := serverLogAfter(lines)
+			m := regexp.MustCompile(`marked reclaimed pod.*since_report=([0-9.]+)`).FindStringSubmatch(log)
+			if m == nil {
+				t.Fatalf("scav-server did not log marking the pod:\n%s", log)
+			}
+			t.Logf("scav-server marked the pod %s ms after it received the report", m[1])
 		}
-		time.Sleep(time.Second)
+		// While the machine is held the Workload is requeued and waits.
+		if err := waitFor(30*time.Second, 500*time.Millisecond, func() bool {
+			on, marked := workloadState(t, "spared")
+			return on && !marked
+		}); err != nil {
+			on, marked := workloadState(t, "spared")
+			t.Fatalf("reclaim %d: workload of spared active=%v marked=%v 30 s later", i, on, marked)
+		}
+		if c := jobCondition("spared", "Failed"); c != "" {
+			t.Fatalf("reclaim %d: job spared has Failed %q", i, c)
+		}
+		agentRelease(t)
+		start := time.Now()
+		pod = waitJobRunning(t, "spared", pod.Metadata.UID, time.Minute)
+		waits = append(waits, time.Since(start))
+		t.Logf("reclaim %d: job spared running again %v after scav release", i, waits[i-1].Round(time.Millisecond))
 	}
-	if c := jobCondition("spared", "Failed"); c != "" {
-		t.Fatalf("job spared has Failed %q 30 s after the reclaim", c)
+	// Release waits out the 5 s cooldown, so 20 s leaves room for a pod start
+	// and still fails the doubling, which reached 80 s by the fifth reclaim.
+	for i, w := range waits {
+		if w > 20*time.Second {
+			t.Fatalf("reclaim %d: job spared took %v to run again, want under 20 s: %v", i+1, w, waits)
+		}
 	}
-	if replacement == "" {
-		t.Fatalf("job spared made no replacement pod in the 30 s after the reclaim: %+v", pods)
+	if f := jobFailed(t, "spared"); f != "" && f != "0" {
+		t.Fatalf("job spared counts %s failed pods after 5 reclaims", f)
 	}
-	// Given the card back, the Job runs again: the reclaim cost no retry.
+
+	// The finalizer alone keeps the retry. A Job without the rule survives a
+	// reclaim too.
+	_, err := SrvKubectl("-n", ctrlTeam, "delete", "job", "spared", "--wait=false")
+	must(t, err)
+	must(t, ctrlCleanTenants())
+	must(t, waitLends(t, time.Minute))
+	plain := runJob(t, "plain", false)
+	agentReclaim(t)
+	time.Sleep(10 * time.Second)
+	if c := jobCondition("plain", "Failed"); c != "" {
+		t.Fatalf("job plain without the rule has Failed %q after a reclaim", c)
+	}
 	agentRelease(t)
+	plain = waitJobRunning(t, "plain", plain.Metadata.UID, time.Minute)
+
+	// Positive control: the same Job fails when its own process does.
+	_, err = SrvKubectl("-n", ctrlTeam, "exec", plain.Metadata.Name, "--", "touch", "/tmp/die")
+	must(t, err)
 	start := time.Now()
-	if err := waitFor(3*time.Minute, time.Second, func() bool {
-		pods, _ = jobPods("spared")
+	if err := waitFor(time.Minute, time.Second, func() bool { return jobCondition("plain", "Failed") == "True" }); err != nil {
+		t.Fatal("positive control: job plain did not fail when its process exited 1")
+	}
+	t.Logf("positive control: job plain failed %v after its process exited 1", time.Since(start).Round(time.Millisecond))
+}
+
+// waitJobRunning waits for a pod of job other than old to run on the machine.
+func waitJobRunning(t *testing.T, job, old string, timeout time.Duration) podState {
+	t.Helper()
+	var pods []podState
+	var found podState
+	if err := waitFor(timeout, 250*time.Millisecond, func() bool {
+		pods, _ = jobPods(job)
 		for _, p := range pods {
-			if p.Metadata.UID != pod.Metadata.UID && p.Status.Phase == "Running" && p.Spec.NodeName == ctrl.node {
+			if p.Metadata.UID != old && p.Status.Phase == "Running" && p.Spec.NodeName == ctrl.node {
+				found = p
 				return true
 			}
 		}
 		return false
 	}); err != nil {
-		t.Fatalf("job spared does not run again after scav release: %+v, Failed %q", pods, jobCondition("spared", "Failed"))
+		desc, _ := SrvKubectl("-n", ctrlTeam, "describe", "job,workloads")
+		t.Fatalf("job %s does not run again: %+v, Failed %q\n%s", job, pods, jobCondition(job, "Failed"), desc)
 	}
-	t.Logf("job spared running again %v after scav release", time.Since(start).Round(time.Millisecond))
+	return found
+}
 
-	// Positive control: the same Job without the rule fails.
-	_, err := SrvKubectl("-n", ctrlTeam, "delete", "job", "spared", "--wait=false")
+// workloadState says whether the Workload of a team-a Job is active and
+// whether it carries the server's requeue mark.
+func workloadState(t *testing.T, job string) (active, marked bool) {
+	t.Helper()
+	out, err := SrvKubectl("-n", ctrlTeam, "get", "workloads", "-o", "json")
 	must(t, err)
-	must(t, ctrlCleanTenants())
-	must(t, waitLends(t, time.Minute))
-	counted := runJob(t, "counted", false)
-	agentReclaim(t)
-	start = time.Now()
-	if err := waitFor(time.Minute, time.Second, func() bool { return jobCondition("counted", "Failed") == "True" }); err != nil {
-		pods, _ := jobPods("counted")
-		t.Fatalf("positive control: job counted without the rule did not fail after the reclaim: %+v", pods)
+	var v struct {
+		Items []struct {
+			Metadata struct {
+				Annotations     map[string]string       `json:"annotations"`
+				OwnerReferences []struct{ Name string } `json:"ownerReferences"`
+			} `json:"metadata"`
+			Spec struct {
+				Active *bool `json:"active"`
+			} `json:"spec"`
+		} `json:"items"`
 	}
-	// The pod was marked as the first one was. Only the rule differs.
-	pods, err = jobPods("counted")
-	must(t, err)
-	marked := false
-	for _, p := range pods {
-		if st, _ := p.condition(reclaimedCond); p.Metadata.UID == counted.Metadata.UID && st == "True" {
-			marked = true
+	must(t, json.Unmarshal([]byte(out), &v))
+	for _, w := range v.Items {
+		for _, o := range w.Metadata.OwnerReferences {
+			if o.Name == job {
+				_, marked = w.Metadata.Annotations["scav.dev/reclaim-requeue"]
+				return w.Spec.Active == nil || *w.Spec.Active, marked
+			}
 		}
 	}
-	if !marked {
-		t.Fatalf("positive control: the reclaimed pod of job counted has no %s condition: %+v", reclaimedCond, pods)
-	}
-	t.Logf("positive control: job counted failed %v after the reclaim", time.Since(start).Round(time.Millisecond))
+	return false, false
+}
+
+// jobFailed is a Job's status.failed, empty when unset.
+func jobFailed(t *testing.T, job string) string {
+	t.Helper()
+	out, err := SrvKubectl("-n", ctrlTeam, "get", "job", job, "-o", "jsonpath={.status.failed}")
+	must(t, err)
+	return strings.TrimSpace(out)
 }
 
 func TestStaleReportTaints(t *testing.T) {

@@ -255,7 +255,7 @@ func (a *App) Run(ctx context.Context) (err error) {
 		log.Info().Str("version", rel.Version).Msg("Carrying scav for agents to update to")
 	}
 	agentAPI := agentapi.Handler(store, a.status, controller.Answers(store, a.deps.Kube, rel),
-		controller.OnReclaim(a.deps.Kube, a.config.TeamNames()), rel)
+		controller.OnReclaim(a.deps.Kube, a.deps.Dynamic, a.config.TeamNames()), rel)
 
 	router := mux.NewRouter()
 	apiApp, err := a.routes(ctx, router, store)
