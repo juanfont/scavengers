@@ -850,8 +850,11 @@ const (
 	serverRelease = "/opt/scav/bin/" + releaseName
 	donorTSLog    = "/var/log/donor-ts.log"
 	caPath        = "/ca.pem"
-	machineClass  = "rtx4090-24g"
-	machineOwner  = "owner@example.com"
+	// donorCAPath is the donor tailnet's CA, trusted only by the donor's
+	// own tailscaled.
+	donorCAPath  = "/donor-ca.pem"
+	machineClass = "rtx4090-24g"
+	machineOwner = "owner@example.com"
 )
 
 // joinedAgentArgs is how the harness runs the agent on the joined machine.
@@ -877,13 +880,17 @@ const srvInit = cgroupInit + `while :; do sleep 1; done`
 var agentInit = cgroupInit + fmt.Sprintf(`for p in %d %d %d; do iptables -t raw -A OUTPUT -d "$SRV_IP" -p tcp --dport $p -j ACCEPT; done
 iptables -t raw -A OUTPUT -d "$SRV_IP" -p tcp -j DROP
 mkdir -p /var/lib/donor-ts /var/run/tailscale
-/opt/net/tailscaled --state=/var/lib/donor-ts/state > %s 2>&1 &
+SSL_CERT_FILE=`+donorCAPath+` /opt/net/tailscaled --state=/var/lib/donor-ts/state > %s 2>&1 &
 while :; do sleep 1; done`, portalPort, controlPort, derpPort, donorTSLog)
 
-// donorHeadscale is the donor's Headscale config. It has a placeholder DERP
-// map and no DERP server, as in spike/net.
-const donorHeadscale = `server_url: http://` + donorHSName + `:8080
+// donorHeadscale is the donor's Headscale config. It serves TLS with its own
+// test CA and runs the embedded DERP server. Without a reachable DERP region
+// tailscaled's netcheck fails, it rebinds every 3 s and drops the direct path
+// it just found, which made the donor tailnet take from 17 s to over 2 min.
+const donorHeadscale = `server_url: https://` + donorHSName + `:8080
 listen_addr: 0.0.0.0:8080
+tls_cert_path: /etc/headscale/server.pem
+tls_key_path: /etc/headscale/server.key
 metrics_listen_addr: 127.0.0.1:9090
 grpc_listen_addr: 127.0.0.1:50443
 noise:
@@ -894,9 +901,15 @@ prefixes:
   allocation: sequential
 derp:
   server:
-    enabled: false
+    enabled: true
+    region_id: 999
+    region_code: donor
+    region_name: donor
+    stun_listen_addr: 0.0.0.0:3478
+    private_key_path: /var/lib/headscale/derp_server_private.key
+    automatically_add_embedded_derp_region: true
   urls: []
-  paths: [/etc/headscale/derp.yaml]
+  paths: []
   auto_update_enabled: false
 database:
   type: sqlite
@@ -911,19 +924,6 @@ unix_socket: /var/run/headscale/headscale.sock
 unix_socket_permission: "0770"
 log:
   level: info
-`
-
-const placeholderDERP = `regions:
-  900:
-    regionid: 900
-    regioncode: none
-    regionname: placeholder
-    nodes:
-      - name: 900a
-        regionid: 900
-        hostname: derp.invalid
-        stunport: 3478
-        derpport: 443
 `
 
 // unixGet is a helper the harness builds for the server: it sends a GET over
@@ -1253,7 +1253,7 @@ func (t *Topology) startDonorTailnet(netbin string) error {
 	if err := t.write("donor/headscale.yaml", donorHeadscale, 0o644); err != nil {
 		return err
 	}
-	if err := t.write("donor/derp.yaml", placeholderDERP, 0o644); err != nil {
+	if err := writeTLS(filepath.Join(t.dir, "donor"), donorHSName, "127.0.0.1"); err != nil {
 		return err
 	}
 	logf("starting the donor's tailnet")
@@ -1305,10 +1305,11 @@ func (t *Topology) startDonorTailnet(netbin string) error {
 	donorKey = key.Key
 
 	if out, err := exec.Command("docker", "run", "-d", "--name", donorPeerName, "--hostname", donorPeerName,
-		"--privileged", "--network", donorNet, "-v", netbin+":/opt/net:ro", "busybox:1.37", "sh", "-c",
+		"--privileged", "--network", donorNet, "-v", netbin+":/opt/net:ro",
+		"-v", filepath.Join(t.dir, "donor", "ca.pem")+":"+donorCAPath+":ro", "busybox:1.37", "sh", "-c",
 		`mkdir -p /var/run/tailscale /var/lib/ts /www; echo donor-tailnet-ok > /www/index.html
-/opt/net/tailscaled --state=/var/lib/ts/state --tun=userspace-networking > /tmp/ts.log 2>&1 &
-until /opt/net/tailscale up --login-server=http://`+donorHSName+`:8080 --authkey=`+donorKey+` --hostname=`+donorPeerName+`; do sleep 1; done
+SSL_CERT_FILE=`+donorCAPath+` /opt/net/tailscaled --state=/var/lib/ts/state --tun=userspace-networking > /tmp/ts.log 2>&1 &
+until /opt/net/tailscale up --login-server=https://`+donorHSName+`:8080 --authkey=`+donorKey+` --hostname=`+donorPeerName+`; do sleep 1; done
 exec httpd -f -p 8000 -h /www`).CombinedOutput(); err != nil {
 		return fmt.Errorf("docker run %s: %v\n%s", donorPeerName, err, out)
 	}
@@ -1340,6 +1341,7 @@ func (t *Topology) startAgentMachine(netbin string) error {
 		"-v", bin + ":/opt/scav/bin",
 		"-v", netbin + ":/opt/net:ro",
 		"-v", filepath.Join(t.dir, "tls", "ca.pem") + ":" + caPath + ":ro",
+		"-v", filepath.Join(t.dir, "donor", "ca.pem") + ":" + donorCAPath + ":ro",
 	}
 	args = append(args, suite.src.mount()...)
 	args = append(args, "--entrypoint", "/bin/sh", suite.image, "-c", agentInit)
@@ -1353,7 +1355,7 @@ func (t *Topology) startAgentMachine(netbin string) error {
 		return fmt.Errorf("docker start %s: %v\n%s", agentName, err, out)
 	}
 	if err := waitFor(time.Minute, time.Second, func() bool {
-		_, err := AgentExec("/opt/net/tailscale", "up", "--login-server=http://"+donorHSName+":8080",
+		_, err := AgentExec("/opt/net/tailscale", "up", "--login-server=https://"+donorHSName+":8080",
 			"--authkey="+donorKey, "--hostname="+agentName, "--timeout=10s")
 		return err == nil
 	}); err != nil {
@@ -1530,9 +1532,8 @@ echo "## rules"; ip rule show | awk -F: '$1 >= 5200 && $1 < 5300' | sort`)
 }
 
 // PeerReachable fetches the donor peer's page over the donor's tailnet from
-// the joining machine. The donor's tailscaled has no DERP and no internet,
-// so it rebinds often and a path can take a while to come up: it retries
-// for up to timeout.
+// the joining machine. It retries for up to timeout, since a fresh path
+// can take a moment.
 func (t *Topology) PeerReachable(timeout time.Duration) error {
 	var last error
 	err := waitFor(timeout, time.Second, func() bool {
