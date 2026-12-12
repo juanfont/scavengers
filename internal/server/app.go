@@ -33,6 +33,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 )
 
@@ -72,11 +73,24 @@ type App struct {
 	ready         chan struct{}
 }
 
-// New opens the database and builds the k3s client from k3s.kubeconfig.
-func New(config *types.Config) (*App, error) {
-	restConfig, err := clientcmd.BuildConfigFromFlags("", config.K3s.Kubeconfig)
+// k3sRestConfig reads kubeconfig and raises client-go's rate limit to a
+// controller's. The default, 5 requests a second with a burst of 10, is used
+// up by the controller's steady lists, and a quota change then waits seconds
+// for its own requests.
+func k3sRestConfig(kubeconfig string) (*rest.Config, error) {
+	cfg, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
 	if err != nil {
 		return nil, fmt.Errorf("reading k3s kubeconfig: %w", err)
+	}
+	cfg.QPS, cfg.Burst = 50, 100
+	return cfg, nil
+}
+
+// New opens the database and builds the k3s client from k3s.kubeconfig.
+func New(config *types.Config) (*App, error) {
+	restConfig, err := k3sRestConfig(config.K3s.Kubeconfig)
+	if err != nil {
+		return nil, err
 	}
 	kube, err := kubernetes.NewForConfig(restConfig)
 	if err != nil {

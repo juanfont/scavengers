@@ -279,3 +279,27 @@ func TestServePortalBadCert(t *testing.T) {
 		t.Fatal("Run neither failed nor got ready")
 	}
 }
+
+// The k3s clients get a controller-sized rate limit. client-go's default of
+// 5 requests a second, burst 10, made a quota change wait seconds once the
+// controller's steady lists had used the burst.
+func TestK3sRestConfigRateLimit(t *testing.T) {
+	dir := t.TempDir()
+	kc := filepath.Join(dir, "k3s.yaml")
+	if err := os.WriteFile(kc, []byte(`apiVersion: v1
+kind: Config
+clusters: [{name: k, cluster: {server: "https://127.0.0.1:6443"}}]
+users: [{name: u, user: {token: t}}]
+contexts: [{name: c, context: {cluster: k, user: u}}]
+current-context: c
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := k3sRestConfig(kc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.QPS != 50 || cfg.Burst != 100 {
+		t.Fatalf("QPS %v burst %d, want 50 and 100", cfg.QPS, cfg.Burst)
+	}
+}
