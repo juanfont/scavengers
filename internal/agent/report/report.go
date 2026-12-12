@@ -74,6 +74,8 @@ type Reporter struct {
 	// one, so the reporter never blocks on a reader.
 	answersMu sync.Mutex
 	answers   chan joinproto.ReportAnswer
+	// kick holds one pending Now.
+	kick chan struct{}
 	// answeredSeq is the Seq of the post whose answer was last delivered.
 	// An answer to an older post is dropped, so a slow post never
 	// overwrites what the server said later.
@@ -96,15 +98,26 @@ func New(cfg Config) *Reporter {
 		bootID:  rand.Text(),
 		pending: map[string]pendingPod{},
 		answers: make(chan joinproto.ReportAnswer, 1),
+		kick:    make(chan struct{}, 1),
 	}
 }
 
 // Answers delivers the server's answers. Only the latest unread one is kept.
 func (r *Reporter) Answers() <-chan joinproto.ReportAnswer { return r.answers }
 
-// Run posts a report at once and then every interval, until ctx ends. Each
-// post waits for the one before, so a hung server delays the next periodic
-// report but nothing else.
+// Now asks Run for a report at once, as after a phase change, so the
+// server's quota and taints follow within a round trip and not the next
+// tick. It never blocks. Calls during a post fold into one more post.
+func (r *Reporter) Now() {
+	select {
+	case r.kick <- struct{}{}:
+	default:
+	}
+}
+
+// Run posts a report at once and then every interval, or at once after Now,
+// until ctx ends. Each post waits for the one before, so a hung server
+// delays the next periodic report but nothing else.
 func (r *Reporter) Run(ctx context.Context) error {
 	t := time.NewTicker(r.cfg.Interval)
 	defer t.Stop()
@@ -124,6 +137,8 @@ func (r *Reporter) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-t.C:
+		case <-r.kick:
+			t.Reset(r.cfg.Interval)
 		}
 	}
 }

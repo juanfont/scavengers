@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -770,5 +771,25 @@ func TestSessionsCounts(t *testing.T) {
 	must(t, f.m.EndSession(b))
 	if n := f.m.Sessions(); n != 0 {
 		t.Fatalf("sessions %d after both ended", n)
+	}
+}
+
+// The phase callback runs once on every phase change, cooldown's end
+// included, and not when the phase stays the same.
+func TestPhaseCallback(t *testing.T) {
+	f := newFixture(t)
+	var got []state.Phase
+	f.withOptions(WithCooldown(30*time.Second), WithPhaseChange(func(p state.Phase) { got = append(got, p) }))
+	f.m.Start()
+	must(t, f.m.HoldOwner("test"))
+	must(t, f.m.HoldOwner("again"))
+	must(t, f.m.Release())
+	f.m.Tick()
+	f.now = f.now.Add(31 * time.Second)
+	f.m.Tick()
+	f.m.Tick()
+	want := []state.Phase{state.Lending, state.OwnerHeld, state.Cooldown, state.Lending}
+	if !slices.Equal(got, want) {
+		t.Fatalf("phase callbacks %v, want %v", got, want)
 	}
 }

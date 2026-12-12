@@ -47,6 +47,13 @@ func WithOrphans(f func(ctx context.Context, live map[string]bool) error) Option
 	return func(m *Machine) { m.orphans = f }
 }
 
+// WithPhaseChange runs f with the new phase whenever it changes after Start,
+// cooldown's end included. f runs under the machine's lock, so it must
+// return at once and never call back into the machine.
+func WithPhaseChange(f func(state.Phase)) Option {
+	return func(m *Machine) { m.onPhase = f }
+}
+
 const (
 	hostJobNote = "host job"
 	sessionNote = "session"
@@ -75,6 +82,9 @@ type Machine struct {
 	orphans  func(ctx context.Context, live map[string]bool) error
 	// savedExchange is the LastExchange last written to disk.
 	savedExchange time.Time
+	// onPhase runs when the phase changes, lastPhase is the one it saw.
+	onPhase   func(state.Phase)
+	lastPhase state.Phase
 }
 
 // New loads the state at path. A missing file starts from an empty state. A
@@ -447,7 +457,14 @@ func keepsHolds(cur, next state.State) bool {
 }
 
 func (m *Machine) syncGate() {
-	if m.started && !m.dirty && m.st.Phase(m.clock(), false) == state.Lending {
+	p := m.st.Phase(m.clock(), false)
+	if m.started && p != m.lastPhase {
+		m.lastPhase = p
+		if m.onPhase != nil {
+			m.onPhase(p)
+		}
+	}
+	if m.started && !m.dirty && p == state.Lending {
 		m.g.Open()
 		return
 	}

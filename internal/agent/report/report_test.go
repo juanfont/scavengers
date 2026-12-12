@@ -488,3 +488,45 @@ func TestOlderAnswerNotDelivered(t *testing.T) {
 	default:
 	}
 }
+
+// Now sends a periodic report at once instead of at the next tick, and
+// kicks that arrive during a post fold into one more post.
+func TestNowSendsAtOnce(t *testing.T) {
+	s := &server{}
+	r := start(t, Config{Interval: time.Hour, Snapshot: snapshot, Post: s.post})
+	waitPosts(t, s, 1, 5*time.Second)
+	begin := time.Now()
+	r.Now()
+	p := waitPosts(t, s, 2, 5*time.Second)
+	if took := p[1].at.Sub(begin); took > time.Second {
+		t.Fatalf("report %s after Now, want at once", took)
+	}
+	if len(p[1].rep.Reclaimed) != 0 {
+		t.Fatalf("Now's report names reclaimed pods: %+v", p[1].rep.Reclaimed)
+	}
+	for range 5 {
+		r.Now()
+	}
+	waitPosts(t, s, 3, 5*time.Second)
+	time.Sleep(100 * time.Millisecond)
+	if n := len(s.all()); n > 4 {
+		t.Fatalf("%d posts after 6 kicks, want at most 4", n)
+	}
+}
+
+// Now never blocks, before Run starts or while a post hangs.
+func TestNowNeverBlocks(t *testing.T) {
+	r := New(Config{Interval: time.Hour, Snapshot: snapshot, Post: (&server{hang: true}).post})
+	done := make(chan struct{})
+	go func() {
+		for range 10 {
+			r.Now()
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Now blocked")
+	}
+}

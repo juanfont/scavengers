@@ -80,6 +80,16 @@ func (d *daemon) snapshot(nodeName string) joinproto.Report {
 	}
 }
 
+// phaseChanged sends a report at once, so the server's quota and held taint
+// follow a reclaim, release or cooldown's end within a round trip. Before
+// the reporter starts it does nothing. It runs under the machine's lock and
+// only signals the reporter.
+func (d *daemon) phaseChanged(state.Phase) {
+	if r := d.reporter.Load(); r != nil {
+		r.Now()
+	}
+}
+
 // onTenants is reclaim's OnTenants. It copies the tenants and hands them to
 // the reporter, which maps them to pods and sends them on its own
 // goroutine. Without a reporter, on a machine that has not joined or before

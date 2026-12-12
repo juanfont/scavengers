@@ -301,7 +301,8 @@ func Run(ctx context.Context, c Config) error {
 	d := &daemon{cfg: c, ctx: ctx, g: g, rt: rt, start: c.Clock(), offers: make(chan joinproto.AgentUpdate, 1),
 		reclaimMu: newCtxMutex()}
 	m, err := machine.New(c.StatePath, g, c.Clock,
-		machine.WithCooldown(c.Cooldown), machine.WithOrphans(d.killOrphans))
+		machine.WithCooldown(c.Cooldown), machine.WithOrphans(d.killOrphans),
+		machine.WithPhaseChange(d.phaseChanged))
 	if err != nil {
 		return err
 	}
