@@ -231,6 +231,8 @@ func (a *App) registerRoutes() {
 	// credential, and the handler rate limits by client address.
 	a.router.HandleFunc("/api/machines",
 		a.sessionMiddleware.RequireAuth(a.ListMachinesHandler)).Methods("GET")
+	a.router.HandleFunc("/api/hold",
+		a.sessionMiddleware.RequireAuth(a.GlobalHoldHandler)).Methods("GET")
 	a.router.HandleFunc("/api/machines",
 		a.sessionMiddleware.RequireAuth(a.CreateMachineHandler)).Methods("POST")
 	a.router.HandleFunc("/api/teams",

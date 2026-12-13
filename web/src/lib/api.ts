@@ -173,6 +173,11 @@ export class ApiClient {
     return this.request<Machine[]>("/machines")
   }
 
+  // getGlobalHold says whether scav-server hold --all paused every machine.
+  async getGlobalHold(): Promise<{ hold: boolean }> {
+    return this.request<{ hold: boolean }>("/hold")
+  }
+
   async createMachine(machineClass: string, team: string): Promise<CreateMachineResponse> {
     return this.request<CreateMachineResponse>("/machines", {
       method: "POST",

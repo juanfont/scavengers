@@ -148,7 +148,7 @@ scav-server hold --all -c config.yml
 scav-server release --all -c config.yml
 ```
 
-Both live in the database and survive restarts.
+Both live in the database and survive restarts. While everything is held, the Machines page in the portal says so to every user.
 
 ### Updating
 

@@ -7,6 +7,7 @@ import { AddMachine } from '../components/AddMachine'
 import { MachineActions } from '../components/MachineActions'
 import { LendingState } from '../components/LendingState'
 import { JoinToken } from '../components/JoinToken'
+import { GlobalHold } from '../components/GlobalHold'
 import {
   Table,
   TableBody,
@@ -95,6 +96,7 @@ export default function Machines() {
   const [issued, setIssued] = useState<{ id: string; token: string } | null>(null)
 
   const api = getApiClient()
+  const readHold = useCallback(() => getApiClient().getGlobalHold(), [])
 
   useEffect(() => {
     setItems([{ label: 'Machines' }])
@@ -125,6 +127,8 @@ export default function Machines() {
         <h1 className="text-2xl font-bold">Machines</h1>
         {isAdminMode && <UpdateAll update={() => api.updateAllMachines()} onDone={load} />}
       </div>
+
+      <GlobalHold read={readHold} />
 
       <div className="rounded-lg border bg-card p-6">
         <AddMachine create={(c, t) => api.createMachine(c, t)} teams={teams} onAdded={load} />
