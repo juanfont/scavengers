@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -275,5 +276,18 @@ func TestUpdatePutsOldBackWhenInstalledScavFails(t *testing.T) {
 	e.unchanged(t)
 	if _, err := os.Stat(e.exe + ".old"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("exe.old after the rollback: %v", err)
+	}
+}
+
+// A server that is out of download slots or budget gets a plain message.
+func TestUpdateBusy(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		e := newUpdateEnv(t, "v0.1.0", "v0.2.0", updatetest.Scav(t, "v0.2.0"), trusted)
+		e.idp.releaseStatus = status
+		code, _, stderr := runUpdate()
+		if code != 1 || stderr != "scav update: the server is busy, try again in a minute\n" {
+			t.Fatalf("%d: code %d stderr %q", status, code, stderr)
+		}
+		e.unchanged(t)
 	}
 }

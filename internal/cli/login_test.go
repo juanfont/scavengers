@@ -56,6 +56,8 @@ type fakeIdP struct {
 	// version, sha, release and releaseSig are the scav the server carries.
 	version, sha        string
 	release, releaseSig []byte
+	// releaseStatus, when set, is the answer to the binary instead.
+	releaseStatus int
 }
 
 func (f *fakeIdP) apiServerURL() string {
@@ -171,7 +173,13 @@ func newFakeIdP(t *testing.T) *fakeIdP {
 			APIServer: f.apiServerURL(), Teams: []string{"ml", "vision"}, Classes: f.classes,
 			Version: f.version, SHA256: f.sha})
 	})
-	mux.HandleFunc(joinproto.CLIReleasePath, func(w http.ResponseWriter, _ *http.Request) { w.Write(f.release) })
+	mux.HandleFunc(joinproto.CLIReleasePath, func(w http.ResponseWriter, _ *http.Request) {
+		if f.releaseStatus != 0 {
+			http.Error(w, http.StatusText(f.releaseStatus), f.releaseStatus)
+			return
+		}
+		w.Write(f.release)
+	})
 	mux.HandleFunc(joinproto.CLIReleasePath+".sig", func(w http.ResponseWriter, _ *http.Request) { w.Write(f.releaseSig) })
 	mux.HandleFunc("/k8s/apis/batch/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
 		if f.jobs == nil {

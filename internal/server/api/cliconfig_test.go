@@ -90,3 +90,63 @@ func TestCLIReleaseServed(t *testing.T) {
 		t.Fatal("POST served the release")
 	}
 }
+
+// fakeRelease is a small signed release for the download tests.
+func fakeRelease(t *testing.T) *agentapi.Release {
+	t.Helper()
+	k, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("scav v0.2.0")
+	sig, err := k.Sign(nil, data, &mldsa.Options{Context: update.Context})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := agentapi.NewRelease("v0.2.0", data, []byte(base64.StdEncoding.EncodeToString(sig)+"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rel
+}
+
+// One address gets 30 downloads an hour, the binary and its .sig together.
+func TestCLIReleaseRateLimit(t *testing.T) {
+	e := newTestEnvWith(t, nil)
+	e.app.SetRelease(fakeRelease(t))
+	for i := range 30 {
+		p := joinproto.CLIReleasePath
+		if i%2 == 1 {
+			p += ".sig"
+		}
+		if rec := e.do(t, http.MethodGet, p, nil, nil, "192.0.2.7:1234"); rec.Code != http.StatusOK {
+			t.Fatalf("request %d: %d", i+1, rec.Code)
+		}
+	}
+	rec := e.do(t, http.MethodGet, joinproto.CLIReleasePath+".sig", nil, nil, "192.0.2.7:1234")
+	if rec.Code != http.StatusTooManyRequests || rec.Body.String() != "too many requests\n" {
+		t.Fatalf("31st: %d %q", rec.Code, rec.Body)
+	}
+	if rec := e.do(t, http.MethodGet, joinproto.CLIReleasePath, nil, nil, "192.0.2.8:1234"); rec.Code != http.StatusOK {
+		t.Fatalf("other address: %d", rec.Code)
+	}
+}
+
+// With every download slot taken the binary is refused, the .sig is not.
+func TestCLIReleaseBusy(t *testing.T) {
+	e := newTestEnvWith(t, nil)
+	e.app.SetRelease(fakeRelease(t))
+	for range cap(e.app.releaseSlots) {
+		e.app.releaseSlots <- struct{}{}
+	}
+	if cap(e.app.releaseSlots) != 4 {
+		t.Fatalf("%d download slots, want 4", cap(e.app.releaseSlots))
+	}
+	rec := e.do(t, http.MethodGet, joinproto.CLIReleasePath, nil, nil, "192.0.2.7:1234")
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "30" || rec.Body.String() != "busy, try again shortly\n" {
+		t.Fatalf("busy: %d %q %q", rec.Code, rec.Header().Get("Retry-After"), rec.Body)
+	}
+	if rec := e.do(t, http.MethodGet, joinproto.CLIReleasePath+".sig", nil, nil, "192.0.2.7:1234"); rec.Code != http.StatusOK {
+		t.Fatalf("sig while busy: %d", rec.Code)
+	}
+}

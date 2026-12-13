@@ -209,6 +209,9 @@ func get(ctx context.Context, hc *http.Client, url string) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+		return nil, errors.New("the server is busy, try again in a minute")
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("%s returned %s", req.URL.Path, resp.Status)
 	}

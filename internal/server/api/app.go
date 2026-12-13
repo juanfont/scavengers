@@ -39,7 +39,10 @@ type App struct {
 	enrol             *enrol.Store
 	enrolLimiter      *rateLimiter
 	leaveLimiter      *rateLimiter
-	onApprove         func()
+	releaseLimiter    *rateLimiter
+	// releaseSlots holds one token per binary being sent.
+	releaseSlots chan struct{}
+	onApprove    func()
 	// release is the scav served to the CLI, nil if there is none.
 	release *agentapi.Release
 	// views returns the controller's last view of each machine.
@@ -98,16 +101,18 @@ func NewApp(ctx context.Context, config *types.Config, database *database.Databa
 	}
 
 	app := &App{
-		config:       config,
-		db:           database,
-		oidcProvider: oidcProvider,
-		sessionStore: sessionStore,
-		router:       router,
-		taskClient:   taskClient,
-		enrol:        enrolStore,
-		enrolLimiter: newRateLimiter(enrolRateLimit, time.Minute, enrolRateKeys),
-		leaveLimiter: newRateLimiter(enrolRateLimit, time.Minute, enrolRateKeys),
-		logger:       log.Logger,
+		config:         config,
+		db:             database,
+		oidcProvider:   oidcProvider,
+		sessionStore:   sessionStore,
+		router:         router,
+		taskClient:     taskClient,
+		enrol:          enrolStore,
+		enrolLimiter:   newRateLimiter(enrolRateLimit, time.Minute, enrolRateKeys),
+		leaveLimiter:   newRateLimiter(enrolRateLimit, time.Minute, enrolRateKeys),
+		releaseLimiter: newReleaseLimiter(),
+		releaseSlots:   make(chan struct{}, releaseConcurrent),
+		logger:         log.Logger,
 	}
 
 	// Setup session middleware
