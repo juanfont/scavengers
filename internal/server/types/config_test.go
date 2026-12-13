@@ -325,6 +325,20 @@ func TestRuntimeHandler(t *testing.T) {
 	}
 }
 
+// Tenant pods may only run under a runtime the Scav drop-in gives the hook.
+func TestRuntimeHandlerMustBeGated(t *testing.T) {
+	t.Setenv("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR", "127.0.0.1:0")
+	for _, h := range []string{"runc", "nvidia"} {
+		if _, err := loadConfig(t, baseConfig+"k3s:\n  runtime_handler: "+h+"\n"); err != nil {
+			t.Errorf("%s: %v", h, err)
+		}
+	}
+	_, err := loadConfig(t, baseConfig+"k3s:\n  runtime_handler: crun\n")
+	if err == nil || !strings.Contains(err.Error(), "k3s.runtime_handler must be runc or nvidia, the runtimes the Scav hook covers") {
+		t.Fatalf("crun: %v", err)
+	}
+}
+
 func TestEgressCIDRs(t *testing.T) {
 	t.Setenv("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR", "127.0.0.1:0")
 	cfg, err := loadConfig(t, baseConfig+"tenant:\n  egress_cidrs: [\"10.0.0.0/24\"]\n")

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/juanfont/scavengers/internal/agent/proc"
 	"google.golang.org/grpc"
@@ -76,6 +77,18 @@ func NewCRI(socket, procRoot string, exempt map[string]bool) (*CRI, error) {
 		exempt:   exempt,
 		paths:    map[string]string{},
 	}, nil
+}
+
+// Info is containerd's CRI Status verbose info. Its "config" entry is the
+// CRI plugin config as JSON.
+func (c *CRI) Info(ctx context.Context) (map[string]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	resp, err := c.rt.Status(ctx, &runtimeapi.StatusRequest{Verbose: true})
+	if err != nil {
+		return nil, fmt.Errorf("runtime: status: %w", err)
+	}
+	return resp.GetInfo(), nil
 }
 
 // Close releases the connection.

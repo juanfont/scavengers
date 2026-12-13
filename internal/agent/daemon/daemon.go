@@ -142,6 +142,12 @@ type Config struct {
 	K3sFile, HookFile *bundle.File
 	BinDir, BaseSpec  string
 
+	// RuntimeInfo reads containerd's CRI Status verbose info for the
+	// runtime check. Unset, it comes from the Runtime when that offers
+	// Info, as the CRI client does. A fake Runtime without it, as in unit
+	// tests, runs no runtime check.
+	RuntimeInfo func(context.Context) (map[string]string, error)
+
 	// Cooldown is the quiet time after the owner leaves, default
 	// machine.Cooldown.
 	Cooldown time.Duration
@@ -385,6 +391,9 @@ func Run(ctx context.Context, c Config) error {
 	if isJoined {
 		wg.Go(d.startPodFW(jst))
 		wg.Go(d.startPodNS(jst))
+		if info := runtimeInfo(c, rt); info != nil {
+			wg.Go(d.startRuntimeCheck(info))
+		}
 		j := startJoined(ctx, c, jst, d.snapshot, d.checkCarried, d.afterK3s)
 		var answers <-chan joinproto.ReportAnswer
 		if j.rep != nil {

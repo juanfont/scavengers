@@ -124,7 +124,7 @@ k3s:
   api_upstream: "127.0.0.1:6443"
   # Where the authorization webhook listens. Loopback only.
   authz_listen: "127.0.0.1:7445"
-  # containerd handler behind the scav RuntimeClass.
+  # containerd handler behind the scav RuntimeClass, runc or nvidia.
   runtime_handler: nvidia
 
 # Ranges tenant pods may reach besides DNS. The tailnet ranges

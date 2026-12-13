@@ -1660,3 +1660,29 @@ func TestSetSpecHook(t *testing.T) {
 		t.Fatal("a spec with no hook was given one")
 	}
 }
+
+// A runtime hold is about this install's k3s, so leave drops it.
+func TestLeaveClearsRuntimeHold(t *testing.T) {
+	root := newRoot(t)
+	srv := newEnrolServer(t)
+	o, _ := options(t, root, srv)
+	if _, err := Join(context.Background(), o, token("scav_TOKEN1")); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, AgentStatePath)
+	if err := state.Save(path, state.State{Holds: map[state.Reason]state.Hold{
+		state.Runtime: {Since: time.Unix(1_000_000, 0), Note: "runtime runc runs without the Scav hook"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Leave(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	st, err := state.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.Holds[state.Runtime]; ok {
+		t.Fatalf("runtime hold kept: %+v", st.Holds)
+	}
+}

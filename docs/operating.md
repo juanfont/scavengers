@@ -265,6 +265,8 @@ Users reach the cluster at `<advertise_url>/k8s/`. The proxy checks the OIDC ID 
 
 The policies apply to users, never to `system:` identities. `scav-no-bare-pods` refuses bare Pods. `scav-pin-runtime` sets `runtimeClassName: scav`, backed by `k3s.runtime_handler`, default `nvidia`, and `dnsPolicy: Default`. `scav-job-rules` checks every Job, and a refusal starts with `scav rule <id>:`.
 
+`k3s.runtime_handler` must be `runc` or `nvidia`, the two runtimes the Scav drop-in gives the hook. Every few seconds the agent asks containerd whether both run the Scav base spec. If either doesn't, or containerd doesn't answer, it holds the machine with reason `runtime`. At boot that hold lasts until k3s is up.
+
 | Rule | Requires |
 | --- | --- |
 | `one-pod` | `parallelism` and `completions` unset or `1`, one container, no init containers |

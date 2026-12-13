@@ -27,6 +27,9 @@ const (
 	PodFW            Reason = "podfw"
 	PodNS            Reason = "podns"
 	Hook             Reason = "hook"
+	// Runtime is set while containerd runs runc or nvidia without the Scav
+	// base spec, or can't say.
+	Runtime Reason = "runtime"
 )
 
 // Hold records one reason the machine is not lent.

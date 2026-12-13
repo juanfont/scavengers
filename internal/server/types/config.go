@@ -450,8 +450,8 @@ func validateTailnet() string {
 	if viper.GetString("k3s.api_upstream") == "" {
 		errorText += "k3s.api_upstream is required\n"
 	}
-	if viper.GetString("k3s.runtime_handler") == "" {
-		errorText += "k3s.runtime_handler must not be empty\n"
+	if h := viper.GetString("k3s.runtime_handler"); h != "runc" && h != "nvidia" {
+		errorText += "k3s.runtime_handler must be runc or nvidia, the runtimes the Scav hook covers\n"
 	}
 	errorText += validateK3s()
 	if !LoopbackAddr(viper.GetString("k3s.authz_listen")) {
