@@ -49,7 +49,7 @@ Go 1.27.4 or newer. Don't bump a pin without a reason and a full test run.
 - Embedded Headscale `v0.29.1-0.20261204150413-9597398856d5` and the `tailscale.com` it pins
 - Donor-side test tailnet uses Tailscale `v1.106.4` and Headscale `v0.29.8`
 
-Headscale pins matching versions of `tailscale.com`, `wireguard-go`, and `gvisor`, so only upgrade Tailscale by upgrading Headscale. Regenerate `deploy/k3s/base-spec.json` with `deploy/k3s/gen-base-spec.sh` whenever the k3s pin moves.
+Headscale pins matching versions of `tailscale.com`, `wireguard-go`, and `gvisor`, so only upgrade Tailscale by upgrading Headscale. Regenerate `deploy/k3s/base-spec.json` whenever the k3s pin moves. CI runs `deploy/k3s/check-base-spec.sh` on every push, and it prints the command.
 
 ## Layout
 

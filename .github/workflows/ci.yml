@@ -31,6 +31,13 @@ jobs:
       - name: static build
         run: CGO_ENABLED=0 go build ./cmd/scav ./cmd/scav-server
 
+  base-spec:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: base spec matches the k3s pin
+        run: deploy/k3s/check-base-spec.sh
+
   web:
     runs-on: ubuntu-24.04
     defaults:
