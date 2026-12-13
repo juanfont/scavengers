@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"sort"
 	"strconv"
@@ -13,14 +14,18 @@ import (
 )
 
 const (
-	// releaseRateLimit is how many release downloads, binary or .sig, one
-	// address or IPv6 /64 may make an hour. releaseRateKeys caps how many
+	// releaseRateLimit is how many binaries one address or IPv6 /64 may
+	// download an hour. The .sig is not counted. releaseRateKeys caps how many
 	// addresses the limiter tracks.
 	releaseRateLimit = 30
 	releaseRateKeys  = 100000
 	// releaseConcurrent is how many binaries the server sends at once.
 	releaseConcurrent = 4
 )
+
+// cliReleaseWriteTimeout is how long one binary download may take, so a
+// client that stops reading gives its slot back. A var for tests.
+var cliReleaseWriteTimeout = 10 * time.Minute
 
 func newReleaseLimiter() *rateLimiter {
 	return newRateLimiter(releaseRateLimit, time.Hour, releaseRateKeys)
@@ -59,15 +64,13 @@ func (a *App) CLIReleaseHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "this server carries no scav", http.StatusNotFound)
 		return
 	}
-	if !a.releaseLimiter.allow(rateKey(clientip.FromRequest(r))) {
-		http.Error(w, "too many requests", http.StatusTooManyRequests)
-		return
-	}
 	body, ctype := a.release.Data, "application/octet-stream"
 	if r.URL.Path == joinproto.CLIReleasePath+".sig" {
 		body, ctype = a.release.Sig, "text/plain; charset=utf-8"
 	} else {
-		// Only the binary is big enough to need a slot.
+		// Only the binary is big enough to need a slot and a budget. A
+		// busy refusal costs no budget, so a crowd behind one address
+		// can retry.
 		select {
 		case a.releaseSlots <- struct{}{}:
 			defer func() { <-a.releaseSlots }()
@@ -75,6 +78,14 @@ func (a *App) CLIReleaseHandler(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Retry-After", "30")
 			http.Error(w, "busy, try again shortly", http.StatusServiceUnavailable)
 			return
+		}
+		if !a.releaseLimiter.allow(rateKey(clientip.FromRequest(r))) {
+			http.Error(w, "too many requests", http.StatusTooManyRequests)
+			return
+		}
+		// A client that stops reading gives the slot back at the deadline.
+		if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(cliReleaseWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			a.logger.Warn().Err(err).Msg("Cannot set the write deadline for the scav download")
 		}
 	}
 	w.Header().Set("Cache-Control", "no-store")

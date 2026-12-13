@@ -3,10 +3,16 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/juanfont/scavengers/internal/agent/api"
 	"github.com/juanfont/scavengers/internal/agent/runtime"
+	"github.com/juanfont/scavengers/internal/agent/state"
 )
 
 const testBaseSpec = "/etc/scav/base-spec.json"
@@ -80,4 +86,88 @@ func TestRuntimeInfoFromCRI(t *testing.T) {
 	if _, _ = runtimeInfo(Config{RuntimeInfo: own}, cri)(context.Background()); !called {
 		t.Fatal("RuntimeInfo given was not used")
 	}
+}
+
+// fakeInfo answers RuntimeInfo with whatever was set last.
+type fakeInfo struct {
+	mu   sync.Mutex
+	info map[string]string
+	err  error
+}
+
+func (f *fakeInfo) set(info map[string]string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.info, f.err = info, err
+}
+
+func (f *fakeInfo) read(context.Context) (map[string]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.info, f.err
+}
+
+// An ungated runtime holds the machine before the gate opens and saves the
+// hold. Gated again, only that hold clears.
+func TestRuntimeUngatedHoldsThenClears(t *testing.T) {
+	nodes(t)
+	f := newFixture(t)
+	f.joined()
+	fi := &fakeInfo{}
+	fi.set(criInfo(t, map[string]string{"runc": ""}), nil)
+	f.cfg.RuntimeInfo = fi.read
+	f.persist(state.Pause)
+	f.run()
+
+	rep := f.do(api.OpStatus)
+	if rep.Phase != string(state.Quarantined) || !slices.Contains(rep.Holds, string(state.Runtime)) {
+		t.Fatalf("status %+v, want quarantined with runtime", rep)
+	}
+	st, err := state.Load(f.cfg.StatePath)
+	must(t, err)
+	if _, ok := st.Holds[state.Runtime]; !ok {
+		t.Fatalf("runtime hold not saved: %v", st.Holds)
+	}
+
+	fi.set(criInfo(t, map[string]string{"runc": f.cfg.BaseSpec}), nil)
+	eventually(t, "the runtime hold to clear", func() bool {
+		return !slices.Contains(f.do(api.OpStatus).Holds, string(state.Runtime))
+	})
+	if rep := f.do(api.OpStatus); !slices.Equal(rep.Holds, []string{string(state.Pause)}) {
+		t.Errorf("holds %v after the clear, want only pause", rep.Holds)
+	}
+}
+
+// containerd not answering, as during an agent restart while k3s comes
+// back, must not shut the gate: the reaper would stop borrowed containers.
+func TestRuntimeUnreachableSetsNoHold(t *testing.T) {
+	nodes(t)
+	f := newFixture(t)
+	f.joined()
+	fi := &fakeInfo{}
+	fi.set(nil, errors.New("connection refused"))
+	f.cfg.RuntimeInfo = fi.read
+	f.run()
+	if rep := f.waitPhase(state.Lending); len(rep.Holds) != 0 {
+		t.Fatalf("holds %v while containerd is down", rep.Holds)
+	}
+}
+
+// A runtime hold saved by an earlier run stays while containerd doesn't
+// answer, and clears once it says both runtimes are gated.
+func TestRuntimeHoldFromEarlierRunWaitsForAnswer(t *testing.T) {
+	nodes(t)
+	f := newFixture(t)
+	f.joined()
+	fi := &fakeInfo{}
+	fi.set(nil, errors.New("connection refused"))
+	f.cfg.RuntimeInfo = fi.read
+	f.persist(state.Runtime)
+	f.run()
+	time.Sleep(2 * runtimeRetry)
+	if rep := f.do(api.OpStatus); !slices.Contains(rep.Holds, string(state.Runtime)) {
+		t.Fatalf("runtime hold dropped while containerd is down: %v", rep.Holds)
+	}
+	fi.set(criInfo(t, map[string]string{"runc": f.cfg.BaseSpec}), nil)
+	f.waitPhase(state.Lending)
 }

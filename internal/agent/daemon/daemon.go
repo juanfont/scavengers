@@ -255,6 +255,9 @@ type daemon struct {
 	// listFailing is true while refreshing the tenant list fails, so the
 	// error is logged once per transition.
 	listFailing atomic.Bool
+	// runtimeDown is true while the runtime check gets no answer from
+	// containerd, so that is logged once per transition.
+	runtimeDown atomic.Bool
 	// refreshMu serialises tenant list refreshes.
 	refreshMu sync.Mutex
 

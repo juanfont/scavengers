@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 	"time"
 
@@ -57,17 +56,21 @@ func gatedRuntimes(info map[string]string, baseSpec string) error {
 }
 
 // startRuntimeCheck checks the runtimes once before the gate can open, then
-// every DNATInterval, or every runtimeRetry while held. A failure sets the runtime hold, a pass clears it and
-// no other. Until containerd first answers, as at boot before k3s is up,
-// the machine is held for runtime.
+// every DNATInterval, or every runtimeRetry while held or while containerd
+// doesn't answer. An answer that shows an ungated runtime, or can't be
+// read, sets the runtime hold. A gated answer clears it and no other.
+//
+// containerd not answering changes nothing. That happens on every agent
+// restart until k3s is back, and a hold then would shut the gate and let
+// the reaper stop borrowed containers that are meant to survive. Nothing
+// starts while containerd is down, and a hold saved earlier stays until
+// containerd answers.
 func (d *daemon) startRuntimeCheck(info func(context.Context) (map[string]string, error)) func() {
-	d.checkRuntime(info)
+	answered := d.checkRuntime(info)
 	return func() {
 		for {
-			// While held, as at boot until k3s is up, look again every
-			// second so the hold doesn't outlast containerd's start.
 			every := d.cfg.DNATInterval
-			if d.held(state.Runtime) {
+			if !answered || d.held(state.Runtime) {
 				every = runtimeRetry
 			}
 			select {
@@ -75,35 +78,41 @@ func (d *daemon) startRuntimeCheck(info func(context.Context) (map[string]string
 				return
 			case <-time.After(every):
 			}
-			d.checkRuntime(info)
+			answered = d.checkRuntime(info)
 		}
 	}
 }
 
-func (d *daemon) checkRuntime(read func(context.Context) (map[string]string, error)) {
+// checkRuntime runs one check and reports whether containerd answered.
+func (d *daemon) checkRuntime(read func(context.Context) (map[string]string, error)) bool {
 	info, err := read(d.ctx)
-	if err == nil {
-		err = gatedRuntimes(info, d.cfg.BaseSpec)
-	} else {
-		err = fmt.Errorf("%w: %v", errRuntimeUnreadable, err)
-	}
 	if d.ctx.Err() != nil {
-		return
+		return false
 	}
 	if err != nil {
+		if !d.runtimeDown.Swap(true) {
+			log.Printf("runtime: containerd not answering, holds unchanged, asking again every %s: %v", runtimeRetry, err)
+		}
+		return false
+	}
+	if d.runtimeDown.Swap(false) {
+		log.Printf("runtime: containerd answering again")
+	}
+	if err := gatedRuntimes(info, d.cfg.BaseSpec); err != nil {
 		if !d.held(state.Runtime) {
 			log.Printf("runtime: %v, holding the machine, checking again every %s", err, runtimeRetry)
 			if herr := d.m.SetHold(state.Runtime, err.Error()); herr != nil {
 				log.Printf("runtime: hold: %v", herr)
 			}
 		}
-		return
+		return true
 	}
 	if d.held(state.Runtime) {
 		if err := d.m.ClearHold(state.Runtime); err != nil {
 			log.Printf("runtime: clear hold: %v", err)
-			return
+			return true
 		}
 		log.Printf("runtime: runc and nvidia run the Scav hook, hold cleared")
 	}
+	return true
 }

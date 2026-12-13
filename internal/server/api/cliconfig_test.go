@@ -5,9 +5,14 @@ import (
 	"crypto/mldsa"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 
@@ -91,14 +96,14 @@ func TestCLIReleaseServed(t *testing.T) {
 	}
 }
 
-// fakeRelease is a small signed release for the download tests.
-func fakeRelease(t *testing.T) *agentapi.Release {
+// fakeRelease is a signed release of size bytes for the download tests.
+func fakeRelease(t *testing.T, size int) *agentapi.Release {
 	t.Helper()
 	k, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		t.Fatal(err)
 	}
-	data := []byte("scav v0.2.0")
+	data := bytes.Repeat([]byte("s"), size)
 	sig, err := k.Sign(nil, data, &mldsa.Options{Context: update.Context})
 	if err != nil {
 		t.Fatal(err)
@@ -110,20 +115,19 @@ func fakeRelease(t *testing.T) *agentapi.Release {
 	return rel
 }
 
-// One address gets 30 downloads an hour, the binary and its .sig together.
+// One address gets 30 binaries an hour. The .sig is not counted.
 func TestCLIReleaseRateLimit(t *testing.T) {
 	e := newTestEnvWith(t, nil)
-	e.app.SetRelease(fakeRelease(t))
+	e.app.SetRelease(fakeRelease(t, 16))
 	for i := range 30 {
-		p := joinproto.CLIReleasePath
-		if i%2 == 1 {
-			p += ".sig"
+		if rec := e.do(t, http.MethodGet, joinproto.CLIReleasePath, nil, nil, "192.0.2.7:1234"); rec.Code != http.StatusOK {
+			t.Fatalf("binary %d: %d", i+1, rec.Code)
 		}
-		if rec := e.do(t, http.MethodGet, p, nil, nil, "192.0.2.7:1234"); rec.Code != http.StatusOK {
-			t.Fatalf("request %d: %d", i+1, rec.Code)
+		if rec := e.do(t, http.MethodGet, joinproto.CLIReleasePath+".sig", nil, nil, "192.0.2.7:1234"); rec.Code != http.StatusOK {
+			t.Fatalf("sig %d: %d", i+1, rec.Code)
 		}
 	}
-	rec := e.do(t, http.MethodGet, joinproto.CLIReleasePath+".sig", nil, nil, "192.0.2.7:1234")
+	rec := e.do(t, http.MethodGet, joinproto.CLIReleasePath, nil, nil, "192.0.2.7:1234")
 	if rec.Code != http.StatusTooManyRequests || rec.Body.String() != "too many requests\n" {
 		t.Fatalf("31st: %d %q", rec.Code, rec.Body)
 	}
@@ -132,21 +136,68 @@ func TestCLIReleaseRateLimit(t *testing.T) {
 	}
 }
 
-// With every download slot taken the binary is refused, the .sig is not.
+// With every download slot taken the binary is refused, the .sig is not,
+// and the refusal costs no budget.
 func TestCLIReleaseBusy(t *testing.T) {
 	e := newTestEnvWith(t, nil)
-	e.app.SetRelease(fakeRelease(t))
-	for range cap(e.app.releaseSlots) {
-		e.app.releaseSlots <- struct{}{}
-	}
+	e.app.SetRelease(fakeRelease(t, 16))
 	if cap(e.app.releaseSlots) != 4 {
 		t.Fatalf("%d download slots, want 4", cap(e.app.releaseSlots))
 	}
-	rec := e.do(t, http.MethodGet, joinproto.CLIReleasePath, nil, nil, "192.0.2.7:1234")
-	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "30" || rec.Body.String() != "busy, try again shortly\n" {
-		t.Fatalf("busy: %d %q %q", rec.Code, rec.Header().Get("Retry-After"), rec.Body)
+	for range cap(e.app.releaseSlots) {
+		e.app.releaseSlots <- struct{}{}
+	}
+	for range 40 {
+		rec := e.do(t, http.MethodGet, joinproto.CLIReleasePath, nil, nil, "192.0.2.7:1234")
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "30" || rec.Body.String() != "busy, try again shortly\n" {
+			t.Fatalf("busy: %d %q %q", rec.Code, rec.Header().Get("Retry-After"), rec.Body)
+		}
 	}
 	if rec := e.do(t, http.MethodGet, joinproto.CLIReleasePath+".sig", nil, nil, "192.0.2.7:1234"); rec.Code != http.StatusOK {
 		t.Fatalf("sig while busy: %d", rec.Code)
+	}
+	for range cap(e.app.releaseSlots) {
+		<-e.app.releaseSlots
+	}
+	if rec := e.do(t, http.MethodGet, joinproto.CLIReleasePath, nil, nil, "192.0.2.7:1234"); rec.Code != http.StatusOK {
+		t.Fatalf("after the busy spell: %d", rec.Code)
+	}
+}
+
+// A client that stops reading loses its slot at the write deadline.
+func TestCLIReleaseStalledClientFreesSlot(t *testing.T) {
+	old := cliReleaseWriteTimeout
+	cliReleaseWriteTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { cliReleaseWriteTimeout = old })
+	e := newTestEnvWith(t, nil)
+	e.app.SetRelease(fakeRelease(t, 64<<20))
+	srv := httptest.NewServer(e.router)
+	t.Cleanup(srv.Close)
+
+	var stalled []net.Conn
+	for range cap(e.app.releaseSlots) {
+		c, err := net.Dial("tcp", srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: x\r\n\r\n", joinproto.CLIReleasePath)
+		stalled = append(stalled, c)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, err := http.Get(srv.URL + joinproto.CLIReleasePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slots still taken by %d stalled clients: %s", len(stalled), resp.Status)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }

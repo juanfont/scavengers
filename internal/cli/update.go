@@ -209,8 +209,11 @@ func get(ctx context.Context, hc *http.Client, url string) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+	switch resp.StatusCode {
+	case http.StatusServiceUnavailable:
 		return nil, errors.New("the server is busy, try again in a minute")
+	case http.StatusTooManyRequests:
+		return nil, errors.New("the server limits downloads from your address, try again in an hour")
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("%s returned %s", req.URL.Path, resp.Status)

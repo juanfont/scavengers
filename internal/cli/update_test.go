@@ -279,13 +279,16 @@ func TestUpdatePutsOldBackWhenInstalledScavFails(t *testing.T) {
 	}
 }
 
-// A server that is out of download slots or budget gets a plain message.
+// A server out of download slots or out of this address's budget says so.
 func TestUpdateBusy(t *testing.T) {
-	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+	for status, want := range map[int]string{
+		http.StatusServiceUnavailable: "scav update: the server is busy, try again in a minute\n",
+		http.StatusTooManyRequests:    "scav update: the server limits downloads from your address, try again in an hour\n",
+	} {
 		e := newUpdateEnv(t, "v0.1.0", "v0.2.0", updatetest.Scav(t, "v0.2.0"), trusted)
 		e.idp.releaseStatus = status
 		code, _, stderr := runUpdate()
-		if code != 1 || stderr != "scav update: the server is busy, try again in a minute\n" {
+		if code != 1 || stderr != want {
 			t.Fatalf("%d: code %d stderr %q", status, code, stderr)
 		}
 		e.unchanged(t)
