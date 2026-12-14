@@ -4,7 +4,7 @@
 byte encoding in base64. Agents update only to a scav signed with its
 private half, with the context `scav-release-v1`.
 
-The key here is a development key. The owner makes the real pair once.
+This is the real key, made once on 2026-12-14. A new pair means every agent needs a scav built with the new key before it can update again.
 
 ```
 go run ./deploy/release/sign.go -genkey

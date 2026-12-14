@@ -168,7 +168,7 @@ sudo mv /opt/scav/bin/scav.old /opt/scav/bin/scav
 sudo systemctl restart scav-agent
 ```
 
-Users update their CLI with `scav update`, which fetches the server's `scav`, checks it, runs it once and installs it. Before the first real release, replace the development key, see [deploy/release/README.md](../deploy/release/README.md).
+Users update their CLI with `scav update`, which fetches the server's `scav`, checks it, runs it once and installs it.
 
 ### Leaving and retiring
 
